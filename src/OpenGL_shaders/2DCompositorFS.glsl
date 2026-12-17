@@ -1,4 +1,5 @@
 #version 140
+// SHARED_LAYER_COMPOSITION_RULES
 
 uniform sampler2D BGLayerTex[4];
 uniform sampler2D EnhancedBGLayerTex[4];
@@ -8,7 +9,10 @@ uniform sampler2DArray OBJLayerTex;
 uniform sampler2DArray XBRZPresentationOBJLayerTex;
 uniform sampler2DArray Capture128Tex;
 uniform sampler2DArray Capture256Tex;
-uniform isampler2D MosaicTex;
+// SHARED_PIXEL_CENTER_SAMPLING
+#define uVRAMMask uSpriteVRAMMask
+// CACHED_OBJ_ARTWORK
+#undef uVRAMMask
 uniform bool uPresentationContourPremultiplied;
 
 struct sBGConfig
@@ -29,7 +33,7 @@ layout(std140) uniform ubBGConfig
 
 struct sScanline
 {
-    ivec2 BGOffset[4];
+    ivec4 BGOffset[4];
     ivec4 BGRotscale[2];
     int BackColor;
     uint WinRegs;
@@ -60,30 +64,56 @@ layout(std140) uniform ubCompositorConfig
     ivec3 uBlendCoef;
 };
 
-uniform bool uUseScanlineCompositorState;
 uniform bool uForceOBJDisabled;
 
 ivec4 gBGPrio;
 bool gEnableOBJ;
 bool gEnable3D;
 int gBlendCnt;
+bool gWindowedSpriteBlend;
 int gBlendEffect;
 ivec3 gBlendCoef;
 
 uniform int uScaleFactor;
-uniform bool uOBJNativeResolution;
+// Ordinary draws still use DS windows, mosaic, captures and hardware blend state.
+// Only the screen-scaling paths batch per-line blend changes or probe endpoints.
+#ifdef STANDARD_COMPOSITOR
+const bool uUseScanlineCompositorState = false;
+const bool uUseScanlineBlendState = false;
+const uvec4 uIsolatedAffine = uvec4(0u);
+const ivec3 uOrdinaryUnderlay = ivec3(0);
+const int uLayerFilterMode = 0;
+const bool uLayerFilterNoWrap = false;
+const bool uAffineSourceEnhancementOnly = false;
+const int uEnhancedBGMask = 0;
+const bool uSplit3DSemantics = false;
+const bool uSharpenSplit3DCoverage = false;
+const bool uUseEnhancedOBJPresentationCoverage = false;
+const bool uUseXBRZPresentationContour = false;
+const bool uBilinearAffineBGPresentation = false;
+const bool uWindowedAffineFilterInput = false;
+const int uExplicitAlphaReconstruction = -1;
+const bool uExplicitLinearRGB = false;
+const int uEnhancedBGCoverageMask = 0;
+const int uReconstructedBGCandidateMask = 0;
+const int uAffineConstantBackdropProofMask = 0;
+const int uDirect3DEndpointMode = 0;
+#else
+uniform bool uUseScanlineCompositorState;
+uniform bool uUseScanlineBlendState;
+uniform uvec4 uIsolatedAffine;
+uniform ivec3 uOrdinaryUnderlay; // available, point RGB, point alpha
 uniform int uLayerFilterMode;
 uniform bool uLayerFilterNoWrap;
 uniform bool uAffineSourceEnhancementOnly;
 uniform int uEnhancedBGMask;
-// 0 = normal output, 1 = source-path tint, 2 = semantic selector with
-// presentation coverage blended between the selected owner and its underlay.
-uniform int uDebugTintBySource;
 uniform bool uSplit3DSemantics;
 uniform bool uSharpenSplit3DCoverage;
 uniform bool uUseEnhancedOBJPresentationCoverage;
 uniform bool uUseXBRZPresentationContour;
 uniform bool uBilinearAffineBGPresentation;
+uniform bool uWindowedAffineFilterInput;
+uniform int uWindowBackground;
 uniform int uExplicitAlphaReconstruction = -1;
 uniform bool uExplicitLinearRGB;
 uniform int uEnhancedBGCoverageMask;
@@ -92,8 +122,22 @@ uniform int uAffineConstantBackdropProofMask;
 // Strict operand reconstruction probes the completed compositor with a
 // geometry-independent Direct3D state. 0 keeps the bound texture, 1 removes
 // Direct3D, 2 supplies opaque black, and 3 supplies opaque white.
+// Modes 4 and 5 probe a sole captured BG2/BG3 instead, with scanline state.
 uniform int uDirect3DEndpointMode;
+#endif
 
+uniform sampler2D OrdinaryPresentationTex;
+uniform sampler2DArray NativeOrdinaryOBJLayerTex;
+#define RESOLVED_OBJ_LIBRARY
+#define PRESENTATION_SCALE (textureSize(OrdinaryPresentationTex, 0).x / 256)
+#define uPointRGB (uOrdinaryUnderlay.y != 0)
+#define uPointAlpha (uOrdinaryUnderlay.z != 0)
+// SHARED_RESOLVED_ORDINARY_OBJ
+
+uniform bool uOBJNativeResolution;
+// 0 = normal output, 1 = source-path tint, 2 = semantic selector with
+// presentation coverage blended between the selected owner and its underlay.
+uniform int uDebugTintBySource;
 smooth in vec4 fTexcoord;
 
 out vec4 oColor;
@@ -167,41 +211,14 @@ vec4 BG3Fetch(vec2 coord)
 
 vec3 DebugTintColor(int sourceMask, int specialType)
 {
-    if (specialType == 1)
-        return vec3(1.0, 0.0, 1.0);
-    if (sourceMask == (1 << 0))
-        return vec3(1.0, 0.35, 0.2);
-    if (sourceMask == (1 << 1))
-        return vec3(0.2, 1.0, 0.2);
-    if (sourceMask == (1 << 2))
-        return vec3(0.2, 0.7, 1.0);
-    if (sourceMask == (1 << 3))
-        return vec3(1.0, 0.75, 0.2);
-    if (sourceMask == (1 << 4))
-        return vec3(1.0, 1.0, 0.2);
-    if (sourceMask == 0x20)
-        return vec3(0.6, 0.6, 0.6);
-    return vec3(1.0, 1.0, 1.0);
+    return DiagnosticLayerColor(sourceMask, specialType);
 }
 
 vec3 DebugPathTint(int sourceMask, int specialType, int sourcePath)
 {
-    vec3 tint = DebugTintColor(sourceMask, specialType);
-
-    if (sourcePath == DebugPath_UnfilteredBG)
-        return mix(tint, vec3(1.0, 0.0, 0.0), 0.65);
-    if (sourcePath == DebugPath_CaptureBG)
-        return vec3(0.0, 1.0, 1.0);
-    if (sourcePath == DebugPath_OBJ)
-        return vec3(1.0, 1.0, 0.2);
-    if (sourcePath == DebugPath_FilteredOBJ)
-        return vec3(0.6, 1.0, 0.0);
-    if (sourcePath == DebugPath_Direct3D)
-        return vec3(1.0, 0.0, 1.0);
-    if (sourcePath == DebugPath_Backdrop)
-        return vec3(0.6, 0.6, 0.6);
-
-    return tint;
+    return DiagnosticSourceColor(sourceMask, specialType,
+        sourcePath == DebugPath_FilteredBG || sourcePath == DebugPath_FilteredOBJ,
+        sourcePath == DebugPath_CaptureBG);
 }
 
 bool ShouldFilterBGLayer(int bg)
@@ -212,7 +229,7 @@ bool ShouldFilterBGLayer(int bg)
         return true;
 
     int type = uBGConfig[bg].Type;
-    return type == 2 || type == 3 ||
+    return (type >= 2 && type <= 5) ||
            ((uEnhancedBGMask & (1 << bg)) != 0 &&
             (type == 0 || type == 1));
 }
@@ -221,7 +238,7 @@ bool ShouldUseEnhancedBGLayer(int bg)
 {
     int type = uBGConfig[bg].Type;
     return (uEnhancedBGMask & (1 << bg)) != 0 &&
-           (type >= 0 && type <= 3) &&
+           (type >= 0 && type <= 5) &&
            uLayerFilterMode != LayerFilter_Spline36;
 }
 
@@ -250,26 +267,10 @@ bool UseAnyEnhancedTextBGPresentation(int bg)
 bool UseBilinearAffineBGPresentation(int bg)
 {
     int type = uBGConfig[bg].Type;
-    int blendEffect = (gBlendCnt >> 6) & 0x3;
-    int target1Mask = gBlendCnt & 0x3F;
-    int target2Mask = (gBlendCnt >> 8) & 0x3F;
-    // Target-2-only BLDCNT state cannot initiate an ordinary color effect.
-    // Uniform target-2 membership also prevents forced 3D/OBJ alpha blending
-    // from distinguishing reconstructed BG coverage from its underlay. Mario
-    // Kart's affine course screen uses the all-target-2 form.
-    bool target1Compatible = target1Mask == 0 ||
-                             blendEffect == 2 || blendEffect == 3;
-    bool completedTarget2Compatible =
-        blendEffect == 1 &&
-        (target2Mask & (1 << bg)) != 0 &&
-        (uAffineConstantBackdropProofMask & (1 << bg)) != 0;
-    bool target2Compatible = target2Mask == 0 ||
-                             target2Mask == 0x3F ||
-                             completedTarget2Compatible;
     return uBilinearAffineBGPresentation &&
-           (target1Compatible || completedTarget2Compatible) &&
-           target2Compatible &&
-           (type == 2 || type == 3) &&
+           (gEnable3D || BGReconstructionEffectsCompatible(uint(gBlendCnt),uint(bg),
+               (uAffineConstantBackdropProofMask & (1 << bg)) != 0)) &&
+           (type >= 2 && type <= 5) &&
            (ShouldFilterBGLayer(bg) || ShouldUseEnhancedBGLayer(bg));
 }
 
@@ -282,10 +283,20 @@ ivec4 ApplyBrightnessEffect(ivec4 color, int effect, int evy)
     return color;
 }
 
+// A sprite wins ties with a background. The backdrop is below all four priorities.
+int BackgroundPriority(int mask)
+{
+    if (mask == (1 << 5)) return 4;
+    int bg = mask == 1 ? 0 : mask == 2 ? 1 : mask == 4 ? 2 : 3;
+    return gBGPrio[bg];
+}
+
 bool SupportsPresentationOBJMaterial(int specialType)
 {
     if (specialType == 2)
         return true;
+    if (specialType == 1)
+        return gBlendEffect == 0;
     if (specialType != 0)
         return false;
 
@@ -296,7 +307,7 @@ bool SupportsPresentationOBJMaterial(int specialType)
     bool objIsTarget1 = (gBlendCnt & (1 << 4)) != 0;
     bool supportedBrightness =
         gBlendEffect == 2 || gBlendEffect == 3;
-    return !objIsTarget1 || gBlendEffect == 0 || supportedBrightness;
+    return !objIsTarget1 || gBlendEffect == 0 || supportedBrightness || gWindowedSpriteBlend;
 }
 
 ivec4 CompletePresentationOBJForeground(ivec4 foreground,
@@ -305,19 +316,21 @@ ivec4 CompletePresentationOBJForeground(ivec4 foreground,
                                         int underlayMask,
                                         bool effectsEnabled)
 {
-    if (presentationSpecialType == 2 &&
+    if (presentationSpecialType != 0 &&
         (gBlendCnt & (underlayMask << 8)) != 0)
     {
-        // Bitmap OBJ alpha is authored material. Resolve that equation before
-        // presentation coverage; it replaces rather than combines with the
-        // ordinary Target-1 operation.
-        int materialAlpha = clamp(foreground.a, 0, 16);
-        return min(((foreground * materialAlpha) +
-                    (underlay * (16 - materialAlpha)) + 0x8) >> 4,
+        // Resolve forced EVA/EVB or authored bitmap alpha against the actual
+        // second target before applying geometric edge coverage.
+        int eva = presentationSpecialType == 1 ? gBlendCoef[0] : clamp(foreground.a, 0, 16);
+        int evb = presentationSpecialType == 1 ? gBlendCoef[1] : 16 - eva;
+        return min(((foreground * eva) + (underlay * evb) + 0x8) >> 4,
                    0x3F);
     }
 
     bool objIsTarget1 = (gBlendCnt & (1 << 4)) != 0;
+    if (presentationSpecialType == 0 && effectsEnabled && objIsTarget1 && gWindowedSpriteBlend &&
+        (gBlendCnt & (underlayMask << 8)) != 0)
+        return min(((foreground * gBlendCoef[0]) + (underlay * gBlendCoef[1]) + 8) >> 4, 63);
     if (effectsEnabled && objIsTarget1 &&
         (gBlendEffect == 2 || gBlendEffect == 3))
     {
@@ -370,6 +383,43 @@ bool UseAffineConstantBackdropUnderlay(int bg)
            (uAffineConstantBackdropProofMask & (1 << bg)) != 0;
 }
 
+bool UseOpaqueTextUnderlay(int bg)
+{
+    return uBGConfig[bg].Type <= 1 &&
+           (uAffineConstantBackdropProofMask & (1 << bg)) != 0;
+}
+
+ivec4 ResolveOrdinaryUnderAffine(ivec2 coord, int frontKey, ivec4 background,
+                                 ivec4 rawBG, int bgMask, bool effectsEnabled)
+{
+    int index = frontKey & 127;
+    if ((uIsolatedAffine[index >> 5] & (1u << (index & 31))) == 0u)
+        return background;
+
+    ivec2 native = coord / uScaleFactor;
+    vec4 color = texelFetch(NativeOrdinaryOBJLayerTex, ivec3(native, 0), 0);
+    vec4 flags = texelFetch(NativeOrdinaryOBJLayerTex, ivec3(native, 1), 0);
+    vec4 coverage = texelFetch(NativeOrdinaryOBJLayerTex, ivec3(native, 2), 0);
+    MergeResolvedOrdinaryOBJ(coord, color, flags, coverage);
+    if (color.a <= 0.0 || coverage.r <= 0.0)
+        return background;
+
+    int priority = int(flags.a * 255.0 + 0.5);
+    int order = int(coverage.b * 255.0 + 0.5);
+    if (priority * 128 + order <= frontKey || priority > BackgroundPriority(bgMask))
+        return background;
+
+    int mode = int(flags.r * 255.0 + 0.5);
+    ivec4 material = ivec4(color * 255.0) >> ivec4(2, 2, 2, 3);
+    material = ResolveExposedWinner(material, 16, mode == 0 ? 0 : (mode == 1 ? 2 : 3),
+                                    rawBG, bgMask, effectsEnabled);
+    return ResolvePresentationCoverage(background, material, coverage.r);
+}
+
+#ifndef STANDARD_COMPOSITOR
+// AFFINE_OBJ_STACK
+#endif
+
 int BGDebugPath(int bg, bool direct3D, bool capture)
 {
     if (direct3D)
@@ -392,247 +442,7 @@ int LayerDebugPath(int bg)
     return BGDebugPath(3, false, uBGConfig[3].Type >= 7);
 }
 
-float Spline36Weight(float x)
-{
-    x = abs(x);
-
-    if (x < 1.0)
-        return (((13.0 / 11.0 * x - 453.0 / 209.0) * x - 3.0 / 209.0) * x + 1.0);
-    else if (x < 2.0)
-        return (((-6.0 / 11.0 * x + 612.0 / 209.0) * x - 1038.0 / 209.0) * x + 540.0 / 209.0);
-    else if (x < 3.0)
-        return (((1.0 / 11.0 * x - 159.0 / 209.0) * x + 434.0 / 209.0) * x - 384.0 / 209.0);
-
-    return 0.0;
-}
-
-vec2 WrapLayerPosition(vec2 coord, ivec2 texSize)
-{
-    vec2 size = vec2(texSize);
-    return coord - (floor(coord / size) * size);
-}
-
-ivec2 WrapLayerTexel(ivec2 coord, ivec2 texSize)
-{
-    return ivec2(WrapLayerPosition(vec2(coord), texSize));
-}
-
-vec4 FetchLayerTexelFiltered(sampler2D source, ivec2 coord, ivec2 texSize, bool clampLayer)
-{
-    if (clampLayer || uLayerFilterNoWrap)
-    {
-        if (any(lessThan(coord, ivec2(0))) || any(greaterThanEqual(coord, texSize)))
-            return vec4(0.0);
-
-        return texelFetch(source, coord, 0);
-    }
-
-    ivec2 wrappedCoord = WrapLayerTexel(coord, texSize);
-    if (any(lessThan(wrappedCoord, ivec2(0))) || any(greaterThanEqual(wrappedCoord, texSize)))
-        return vec4(0.0);
-
-    return texelFetch(source, wrappedCoord, 0);
-}
-
-vec4 FetchLayerTexelForReconstruction(sampler2D source, ivec2 coord,
-                                      ivec2 texSize, bool clampLayer,
-                                      bool precomposeBackdrop,
-                                      vec3 backdropColor)
-{
-    vec4 sampleColor = FetchLayerTexelFiltered(source, coord,
-                                               texSize, clampLayer);
-    if (!precomposeBackdrop)
-        return sampleColor;
-
-    return sampleColor.a > 0.0
-        ? vec4(sampleColor.rgb, 1.0)
-        : vec4(backdropColor, 1.0);
-}
-
-float FetchLayerBilinearCoverage(sampler2D source, vec2 bgpos,
-                                 ivec2 texSize, bool clampLayer)
-{
-    vec2 filterPos = (!clampLayer && uLayerFilterNoWrap)
-        ? WrapLayerPosition(bgpos, texSize) : bgpos;
-    vec2 srcCoord = filterPos - vec2(0.5);
-    ivec2 baseCoord = ivec2(floor(srcCoord));
-    vec2 frac = fract(srcCoord);
-
-    float c00 = FetchLayerTexelFiltered(source, baseCoord,
-                                        texSize, clampLayer).a;
-    float c10 = FetchLayerTexelFiltered(source, baseCoord + ivec2(1, 0),
-                                        texSize, clampLayer).a;
-    float c01 = FetchLayerTexelFiltered(source, baseCoord + ivec2(0, 1),
-                                        texSize, clampLayer).a;
-    float c11 = FetchLayerTexelFiltered(source, baseCoord + ivec2(1, 1),
-                                        texSize, clampLayer).a;
-    return clamp(mix(mix(c00, c10, frac.x),
-                     mix(c01, c11, frac.x), frac.y), 0.0, 1.0);
-}
-
-float FetchLayerDomainTexel(ivec2 coord, ivec2 texSize, bool clampLayer)
-{
-    if (!clampLayer && !uLayerFilterNoWrap)
-        return 1.0;
-
-    return any(lessThan(coord, ivec2(0))) ||
-           any(greaterThanEqual(coord, texSize)) ? 0.0 : 1.0;
-}
-
-float FetchLayerBilinearDomainCoverage(vec2 bgpos, ivec2 texSize,
-                                       bool clampLayer)
-{
-    vec2 filterPos = (!clampLayer && uLayerFilterNoWrap)
-        ? WrapLayerPosition(bgpos, texSize) : bgpos;
-    vec2 srcCoord = filterPos - vec2(0.5);
-    ivec2 baseCoord = ivec2(floor(srcCoord));
-    vec2 frac = fract(srcCoord);
-
-    float c00 = FetchLayerDomainTexel(baseCoord, texSize, clampLayer);
-    float c10 = FetchLayerDomainTexel(baseCoord + ivec2(1, 0),
-                                      texSize, clampLayer);
-    float c01 = FetchLayerDomainTexel(baseCoord + ivec2(0, 1),
-                                      texSize, clampLayer);
-    float c11 = FetchLayerDomainTexel(baseCoord + ivec2(1, 1),
-                                      texSize, clampLayer);
-    return clamp(mix(mix(c00, c10, frac.x),
-                     mix(c01, c11, frac.x), frac.y), 0.0, 1.0);
-}
-
-vec4 FetchLayerSpline36(sampler2D source, vec2 bgpos, ivec2 texSize,
-                        bool clampLayer, bool presentationCoverage,
-                        bool precomposeBackdrop, vec3 backdropColor)
-{
-    vec4 nearestColor = texture(source, bgpos / vec2(texSize));
-    if (precomposeBackdrop && nearestColor.a <= 0.0)
-        nearestColor = vec4(backdropColor, 1.0);
-    float artCoverage = presentationCoverage && !precomposeBackdrop
-        ? FetchLayerBilinearCoverage(source, bgpos, texSize, clampLayer)
-        : nearestColor.a;
-    float domainCoverage = precomposeBackdrop
-        ? FetchLayerBilinearDomainCoverage(bgpos, texSize, clampLayer)
-        : artCoverage;
-    if (domainCoverage <= 0.0)
-        return vec4(0.0);
-    if (!precomposeBackdrop && artCoverage <= 0.0)
-        return vec4(0.0);
-
-    vec2 filterPos = (!clampLayer && uLayerFilterNoWrap) ? WrapLayerPosition(bgpos, texSize) : bgpos;
-    vec2 srcCoord = filterPos - vec2(0.5);
-    ivec2 baseCoord = ivec2(floor(srcCoord));
-    vec2 frac = fract(srcCoord);
-
-    float wx[6];
-    float wy[6];
-    float wxsum = 0.0;
-    float wysum = 0.0;
-    for (int i = 0; i < 6; i++)
-    {
-        wx[i] = Spline36Weight(float(i - 2) - frac.x);
-        wy[i] = Spline36Weight(float(i - 2) - frac.y);
-        wxsum += wx[i];
-        wysum += wy[i];
-    }
-
-    vec3 accum = vec3(0.0);
-    vec3 minColor = vec3(1.0);
-    vec3 maxColor = vec3(0.0);
-    float totalWeight = 0.0;
-
-    for (int y = 0; y < 6; y++)
-    {
-        float wyNorm = wy[y] / wysum;
-        for (int x = 0; x < 6; x++)
-        {
-            float weight = (wx[x] / wxsum) * wyNorm;
-            vec4 sampleColor = FetchLayerTexelForReconstruction(
-                source, baseCoord + ivec2(x - 2, y - 2),
-                texSize, clampLayer, precomposeBackdrop, backdropColor);
-            if (sampleColor.a <= 0.0)
-                continue;
-
-            accum += sampleColor.rgb * weight;
-            minColor = min(minColor, sampleColor.rgb);
-            maxColor = max(maxColor, sampleColor.rgb);
-            totalWeight += weight;
-        }
-    }
-
-    vec3 color = totalWeight <= 0.00001
-        ? nearestColor.rgb
-        : clamp(accum / totalWeight, minColor, maxColor);
-    color = clamp(color, 0.0, 1.0);
-    return precomposeBackdrop
-        ? vec4(color, domainCoverage)
-        : vec4(color, artCoverage);
-}
-
-ivec2 ResolveEnhancedLayerTexel(ivec2 coord, ivec2 texSize,
-                                bool clampLayer)
-{
-    if (!clampLayer && !uLayerFilterNoWrap)
-        return WrapLayerTexel(coord, texSize);
-
-    return clamp(coord, ivec2(0), texSize - ivec2(1));
-}
-
-vec4 FetchEnhancedLayerBilinear(sampler2D source, vec2 normalizedCoord,
-                                bool clampLayer)
-{
-    ivec2 enhancedSize = textureSize(source, 0);
-    vec2 texelPos = normalizedCoord * vec2(enhancedSize) - vec2(0.5);
-    ivec2 baseCoord = ivec2(floor(texelPos));
-    vec2 frac = fract(texelPos);
-
-    vec4 c00 = texelFetch(source, ResolveEnhancedLayerTexel(
-        baseCoord, enhancedSize, clampLayer), 0);
-    vec4 c10 = texelFetch(source, ResolveEnhancedLayerTexel(
-        baseCoord + ivec2(1, 0), enhancedSize, clampLayer), 0);
-    vec4 c01 = texelFetch(source, ResolveEnhancedLayerTexel(
-        baseCoord + ivec2(0, 1), enhancedSize, clampLayer), 0);
-    vec4 c11 = texelFetch(source, ResolveEnhancedLayerTexel(
-        baseCoord + ivec2(1, 1), enhancedSize, clampLayer), 0);
-
-    // Clamping RGB gives the filter valid edge color, but must not extend
-    // coverage outside a non-repeating DS background's finite rectangle.
-    if (clampLayer)
-    {
-        c00.a *= FetchLayerDomainTexel(baseCoord, enhancedSize, true);
-        c10.a *= FetchLayerDomainTexel(baseCoord + ivec2(1, 0), enhancedSize, true);
-        c01.a *= FetchLayerDomainTexel(baseCoord + ivec2(0, 1), enhancedSize, true);
-        c11.a *= FetchLayerDomainTexel(baseCoord + ivec2(1, 1), enhancedSize, true);
-    }
-
-    return mix(mix(c00, c10, frac.x),
-               mix(c01, c11, frac.x), frac.y);
-}
-
-float ConstrainReconstructedCoverage(sampler2D source, vec2 bgpos,
-                                     ivec2 texSize, bool clampLayer,
-                                     float reconstructedCoverage)
-{
-    // Neural alpha can contain very small positive/negative ringing well away
-    // from the authored contour.  Preserve its subpixel decision only where
-    // the immediate native footprint actually straddles a coverage boundary:
-    // unanimous transparent samples prove absence, and unanimous opaque
-    // samples prove full coverage.  This is a local support/plateau contract,
-    // not a magnitude threshold, so low but legitimate boundary coverage is
-    // retained while distant temporal specks cannot become layer candidates.
-    vec2 filterPos = (!clampLayer && uLayerFilterNoWrap)
-        ? WrapLayerPosition(bgpos, texSize) : bgpos;
-    ivec2 baseCoord = ivec2(floor(filterPos - vec2(0.5)));
-    float c00 = FetchLayerTexelFiltered(source, baseCoord,
-                                        texSize, clampLayer).a;
-    float c10 = FetchLayerTexelFiltered(source, baseCoord + ivec2(1, 0),
-                                        texSize, clampLayer).a;
-    float c01 = FetchLayerTexelFiltered(source, baseCoord + ivec2(0, 1),
-                                        texSize, clampLayer).a;
-    float c11 = FetchLayerTexelFiltered(source, baseCoord + ivec2(1, 1),
-                                        texSize, clampLayer).a;
-    float minimumCoverage = min(min(c00, c10), min(c01, c11));
-    float maximumCoverage = max(max(c00, c10), max(c01, c11));
-    return clamp(reconstructedCoverage, minimumCoverage, maximumCoverage);
-}
+// SHARED_BG_SOURCE_SPLINE36
 
 vec4 FetchLayerEnhanced(sampler2D source, sampler2D enhancedSource,
                          vec2 bgpos, ivec2 texSize, bool clampLayer,
@@ -702,7 +512,7 @@ vec4 BG0FetchFiltered(vec2 bgpos)
                                   uBGConfig[0].Clamp, false,
                                   UseAnyEnhancedTextBGPresentation(0),
                                   UseReconstructedBGCandidate(0),
-                                  false, vec3(0.0));
+                                  UseOpaqueTextUnderlay(0), vec3(0.0));
     if (ShouldFilterBGLayer(0) && !gEnable3D)
         return FetchLayerSpline36(BGLayerTex[0], bgpos, uBGConfig[0].Size,
                                   uBGConfig[0].Clamp,
@@ -720,7 +530,7 @@ vec4 BG1FetchFiltered(vec2 bgpos)
                                   uBGConfig[1].Clamp, false,
                                   UseAnyEnhancedTextBGPresentation(1),
                                   UseReconstructedBGCandidate(1),
-                                  false, vec3(0.0));
+                                  UseOpaqueTextUnderlay(1), vec3(0.0));
     if (ShouldFilterBGLayer(1))
         return FetchLayerSpline36(BGLayerTex[1], bgpos, uBGConfig[1].Size,
                                   uBGConfig[1].Clamp,
@@ -745,7 +555,7 @@ vec4 BG2FetchFiltered(vec2 bgpos, int line)
                                   presentationCoverage,
                                   reconstructedCoverage,
                                   reconstructedCoverage,
-                                  precomposeBackdrop, backdropColor);
+                                  precomposeBackdrop || UseOpaqueTextUnderlay(2), backdropColor);
     if (ShouldFilterBGLayer(2))
         return FetchLayerSpline36(BGLayerTex[2], bgpos, uBGConfig[2].Size,
                                   uBGConfig[2].Clamp,
@@ -770,7 +580,7 @@ vec4 BG3FetchFiltered(vec2 bgpos, int line)
                                   presentationCoverage,
                                   reconstructedCoverage,
                                   reconstructedCoverage,
-                                  precomposeBackdrop, backdropColor);
+                                  precomposeBackdrop || UseOpaqueTextUnderlay(3), backdropColor);
     if (ShouldFilterBGLayer(3))
         return FetchLayerSpline36(BGLayerTex[3], bgpos, uBGConfig[3].Size,
                                   uBGConfig[3].Clamp,
@@ -782,7 +592,7 @@ vec4 BG3FetchFiltered(vec2 bgpos, int line)
 
 vec2 BG0CalcPos(vec2 coord, int line)
 {
-    ivec2 bgoffset = uScanline[line].BGOffset[0];
+    ivec2 bgoffset = uScanline[line].BGOffset[0].xy;
     vec2 bgpos = vec2(bgoffset.xy) + coord;
 
     if (uScanline[line].BGMosaicEnable[0])
@@ -831,7 +641,7 @@ float BG0CalcAndFetchCoverage(vec2 coord, int line)
 
 vec4 BG1CalcAndFetch(vec2 coord, int line)
 {
-    ivec2 bgoffset = uScanline[line].BGOffset[1];
+    ivec2 bgoffset = uScanline[line].BGOffset[1].xy;
     vec2 bgpos = vec2(bgoffset.xy) + coord;
 
     if (uScanline[line].BGMosaicEnable[1])
@@ -842,27 +652,73 @@ vec4 BG1CalcAndFetch(vec2 coord, int line)
     return BG1FetchFiltered(bgpos);
 }
 
+vec2 AffineBGPosition(vec2 coord, int line, int layer)
+{
+    ivec4 offset = uScanline[line].BGOffset[layer];
+    ivec4 matrix = uScanline[line].BGRotscale[layer - 2];
+    // The CPU stores a compatible pair in the std140 padding of BGOffset.
+    // The continuity check covers the guest LCD's horizontal extent.
+    if (uBilinearAffineBGPresentation && uScaleFactor > 1 && (uint(offset.z) & 0x40000000u) != 0u &&
+        (uBGConfig[layer].Type >= 2 && uBGConfig[layer].Type <= 5) &&
+        coord.x >= 0.0 && coord.x < 256.0)
+    {
+        ivec2 originDelta = (offset.zw << 16) >> 16;
+        ivec2 slopeDelta = (offset.zw << 11) >> 27;
+        vec2 from = vec2(offset.xy) + coord.x * vec2(matrix.xz);
+        return (from + coord.y * (vec2(originDelta) + coord.x * vec2(slopeDelta))) / 256.0;
+    }
+    vec4 rotscale = vec4(matrix) / 256.0;
+    return vec2(offset.xy) / 256.0 + coord * mat2(rotscale.xy, rotscale.zw);
+}
+
+ivec3 WindowedAffineFilterInput(sampler2D source, ivec3 original, int line, int layer, int x)
+{
+    ivec4 offset = uScanline[line].BGOffset[layer];
+    if ((uint(offset.z) >> 30u) != 3u) return original;
+
+    ivec2 slope = uScanline[line].BGRotscale[layer - 2].xz;
+    ivec2 origin = offset.xy + x * slope;
+    ivec2 delta = (offset.zw << 16) >> 16;
+    ivec2 deltaSlope = (offset.zw << 11) >> 27;
+    ivec2 vertical = delta + x * deltaSlope;
+    ivec2 size = uBGConfig[layer].Size;
+    bool clampLayer = uBGConfig[layer].Clamp;
+    ivec3 sum = ivec3(0);
+    int count = 0;
+    for (int i = 1; i <= 3; i += 2) for (int j = 1; j <= 3; j += 2)
+    {
+        // Keep the native cell's window and layer decision. These are
+        // source texels of that layer inside the cell, as on Vulkan.
+        ivec2 point = (origin + ((4*i*slope + 4*j*vertical + i*j*deltaSlope) >> 4)) >> 8;
+        if (clampLayer && (any(lessThan(point, ivec2(0))) || any(greaterThanEqual(point, size)))) return original;
+        vec4 color = texelFetch(source, point & (size - 1), 0);
+        if (color.a == 0.0) continue;
+        ++count;
+        sum += ivec3(color.rgb * 255.0) >> 2;
+    }
+    // Native coverage already chose this layer. Average only visible samples.
+    // Keep the native colour if fewer than two taps support a replacement.
+    if (count < 2) return original;
+    return (sum + count / 2) / count;
+}
+
 vec4 BG2CalcAndFetch(vec2 coord, int line)
 {
-    ivec2 bgoffset = uScanline[line].BGOffset[2];
+    // Mosaic repeats the first screen sample of each block. The line
+    // origin already accounts for vertical mosaic.
+    if (uScanline[line].BGMosaicEnable[2])
+        coord = vec2(floor(coord.x) - float(MosaicX), 0.0);
+
     vec2 bgpos;
     if (uBGConfig[2].Type >= 2)
     {
         // rotscale BG
-        bgpos = vec2(bgoffset.xy) / 256;
-        vec4 rotscale = vec4(uScanline[line].BGRotscale[0]) / 256;
-        mat2 rsmatrix = mat2(rotscale.xy, rotscale.zw);
-        bgpos = bgpos + (coord * rsmatrix);
+        bgpos = AffineBGPosition(coord, line, 2);
     }
     else
     {
         // text-mode BG
-        bgpos = vec2(bgoffset.xy) + coord;
-    }
-
-    if (uScanline[line].BGMosaicEnable[2])
-    {
-        bgpos = floor(bgpos) - vec2(MosaicX, 0);
+        bgpos = vec2(uScanline[line].BGOffset[2].xy) + coord;
     }
 
     if (uBGConfig[2].Type >= 7)
@@ -890,25 +746,21 @@ vec4 BG2CalcAndFetch(vec2 coord, int line)
 
 vec4 BG3CalcAndFetch(vec2 coord, int line)
 {
-    ivec2 bgoffset = uScanline[line].BGOffset[3];
+    // Mosaic repeats the first screen sample of each block. The line
+    // origin already accounts for vertical mosaic.
+    if (uScanline[line].BGMosaicEnable[3])
+        coord = vec2(floor(coord.x) - float(MosaicX), 0.0);
+
     vec2 bgpos;
     if (uBGConfig[3].Type >= 2)
     {
         // rotscale BG
-        bgpos = vec2(bgoffset.xy) / 256;
-        vec4 rotscale = vec4(uScanline[line].BGRotscale[1]) / 256;
-        mat2 rsmatrix = mat2(rotscale.xy, rotscale.zw);
-        bgpos = bgpos + (coord * rsmatrix);
+        bgpos = AffineBGPosition(coord, line, 3);
     }
     else
     {
         // text-mode BG
-        bgpos = vec2(bgoffset.xy) + coord;
-    }
-
-    if (uScanline[line].BGMosaicEnable[3])
-    {
-        bgpos = floor(bgpos) - vec2(MosaicX, 0);
+        bgpos = vec2(uScanline[line].BGOffset[3].xy) + coord;
     }
 
     if (uBGConfig[3].Type >= 7)
@@ -950,20 +802,13 @@ void CalcSpriteMosaic(in ivec2 coord, out ivec4 objflags, out vec4 objcolor)
         }
         else
         {
-            int mosx = texelFetch(MosaicTex, ivec2(curpos.x, uScanline[curpos.y].MosaicSize.z), 0).r;
+            int mosx = HorizontalMosaicPhase(curpos.x, uScanline[curpos.y].MosaicSize.z);
             ivec2 objcoord = OBJTexCoordFromNative(curpos);
             vec4 color = texelFetch(OBJLayerTex, ivec3(objcoord, 0), 0);
             ivec4 flags = ivec4(texelFetch(OBJLayerTex, ivec3(objcoord, 1), 0) * 255.0);
 
-            bool latch = false;
-            if (mosx == 0)
-                latch = true;
-            else if (flags.g == 0)
-                latch = true;
-            else if (objflags.g == 0)
-                latch = true;
-            else if (flags.a < objflags.a)
-                latch = true;
+            bool latch = ShouldLatchOBJMosaic(uint(mosx),flags.g!=0,objflags.g!=0,
+                uint(flags.a),uint(objflags.a));
 
             if (latch)
             {
@@ -992,22 +837,21 @@ vec4 CompositeLayers()
         gBGPrio = uScanline[line].BGPrio;
         gEnableOBJ = uScanline[line].EnableOBJ && !uForceOBJDisabled;
         gEnable3D = uScanline[line].Enable3D;
-        gBlendCnt = uScanline[line].BlendCnt;
-        gBlendEffect = uScanline[line].BlendEffect;
-        gBlendCoef = uScanline[line].BlendCoef;
     }
     else
     {
         gBGPrio = uBGPrio;
         gEnableOBJ = uEnableOBJ && !uForceOBJDisabled;
         gEnable3D = uEnable3D;
-        gBlendCnt = uBlendCnt;
-        gBlendEffect = uBlendEffect;
-        gBlendCoef = uBlendCoef;
     }
 
+    bool scanlineBlend = uUseScanlineCompositorState || uUseScanlineBlendState;
+    gBlendCnt = scanlineBlend ? uScanline[line].BlendCnt : uBlendCnt;
+    gBlendEffect = scanlineBlend ? uScanline[line].BlendEffect : uBlendEffect;
+    gBlendCoef = scanlineBlend ? uScanline[line].BlendCoef : uBlendCoef;
+
     if (uScanline[line].MosaicSize.x > 0)
-        MosaicX = texelFetch(MosaicTex, ivec2(bgcoord.x, uScanline[line].MosaicSize.x), 0).r;
+        MosaicX = HorizontalMosaicPhase(int(bgcoord.x), uScanline[line].MosaicSize.x);
 
     ivec4 col1 = ivec4(ConvertColor(uScanline[line].BackColor), 0x20);
     int mask1 = 0x20;
@@ -1025,8 +869,16 @@ vec4 CompositeLayers()
     vec4 layercol[6];
     layercol[0] = BG0CalcAndFetch(bgcoord, line);
     layercol[1] = BG1CalcAndFetch(bgcoord, line);
-    layercol[2] = BG2CalcAndFetch(bgcoord, line);
-    layercol[3] = BG3CalcAndFetch(bgcoord, line);
+    if (uDirect3DEndpointMode == 4 || uDirect3DEndpointMode == 5)
+    {
+        // Exactly one of BG2/BG3 is enabled. Keep its priority and mask.
+        layercol[2] = layercol[3] = vec4(vec3(float(uDirect3DEndpointMode - 4)), 1.0);
+    }
+    else
+    {
+        layercol[2] = BG2CalcAndFetch(bgcoord, line);
+        layercol[3] = BG3CalcAndFetch(bgcoord, line);
+    }
 
     float direct3DVisualCoverage = BG0CalcAndFetchCoverage(bgcoord, line);
 
@@ -1065,30 +917,25 @@ vec4 CompositeLayers()
     }
 
     int winmask = uScanline[line].WinMask;
-    bool inside_win0, inside_win1;
-
-    if (xpos < uScanline[line].WinPos[0])
-        inside_win0 = ((winmask & (1<<0)) != 0);
-    else if (xpos < uScanline[line].WinPos[1])
-        inside_win0 = ((winmask & (1<<1)) != 0);
-    else
-        inside_win0 = ((winmask & (1<<2)) != 0);
-
-    if (xpos < uScanline[line].WinPos[2])
-        inside_win1 = ((winmask & (1<<3)) != 0);
-    else if (xpos < uScanline[line].WinPos[3])
-        inside_win1 = ((winmask & (1<<4)) != 0);
-    else
-        inside_win1 = ((winmask & (1<<5)) != 0);
+    // WINOUT still applies on lines outside the vertical window.
+    gWindowedSpriteBlend = uScanline[line].WinRegs != 0xffffffffu && gBlendEffect == 1;
+    bool inside_win0 = InsideWindowRegion(uint(xpos), uint(uScanline[line].WinPos[0]),
+        uint(uScanline[line].WinPos[1]), uint(winmask));
+    bool inside_win1 = InsideWindowRegion(uint(xpos), uint(uScanline[line].WinPos[2]),
+        uint(uScanline[line].WinPos[3]), uint(winmask) >> 3u);
 
     uint winregs = uScanline[line].WinRegs;
-    uint winsel = winregs;
-    if (objflags.b > 0)
-        winsel = winregs >> 8;
-    if (inside_win1)
-        winsel = winregs >> 16;
-    if (inside_win0)
-        winsel = winregs >> 24;
+    uint winsel = SelectWindowPermissions(winregs, inside_win0, inside_win1, objflags.b > 0);
+#ifndef STANDARD_COMPOSITOR
+    float windowWeight = 1.0;
+    if (uWindowBackground != 0 && layercol[4].a == 0.0 && !inside_win0 && !inside_win1 &&
+        objcoverage.r > 0.0 && objcoverage.r < 1.0)
+    {
+        // At the fringe always evaluate the visible side of the window.
+        windowWeight = (winregs & uint(uWindowBackground)) != 0u ? 1.0 - objcoverage.r : objcoverage.r;
+        winsel |= uint(uWindowBackground);
+    }
+#endif
 
     for (int prio = 3; prio >= 0; prio--)
     {
@@ -1145,43 +992,18 @@ vec4 CompositeLayers()
     ivec4 preEffectCol2 = col2;
     ivec4 preEffectCol3 = col3;
 
-    if (specialcase && (gBlendCnt & mask2) != 0)
+    uint selectedEffect = LayerColorEffect(uint(mask1), uint(mask2 >> 8),
+        uint(specialType), uint(col1.a), uint(gBlendCnt), uint(gBlendEffect),
+        uint(gBlendCoef[0]), uint(gBlendCoef[1]), uint(gBlendCoef[2]), (winsel & 32u) != 0u);
+    effect = int(selectedEffect & 7u);
+    eva = effect == 4 ? (col1.a & 31) + 1 : int((selectedEffect >> 8u) & 31u);
+    evb = effect == 4 ? 32 - eva : int((selectedEffect >> 16u) & 31u);
+
+    // The native pixel supplies coverage, the window mask and blend operands.
+    if (uWindowedAffineFilterInput)
     {
-        if (mask1 == (1<<0))
-        {
-            // 3D layer blending
-            effect = 4;
-            eva = (col1.a & 0x1F) + 1;
-            evb = 32 - eva;
-        }
-        else if (objflags.r == 1)
-        {
-            // semi-transparent sprite
-            effect = 1;
-            eva = gBlendCoef[0];
-            evb = gBlendCoef[1];
-        }
-        else //if (objflags.r == 2)
-        {
-            // bitmap sprite
-            effect = 1;
-            eva = col1.a;
-            evb = 16 - eva;
-        }
-    }
-    else if (((gBlendCnt & mask1) != 0) && ((winsel & (1u << 5)) != 0u))
-    {
-        effect = gBlendEffect;
-        if (effect == 1)
-        {
-            if ((gBlendCnt & mask2) != 0)
-            {
-                eva = gBlendCoef[0];
-                evb = gBlendCoef[1];
-            }
-            else
-                effect = 0;
-        }
+        if (mask1 == (1 << 2)) col1.rgb = WindowedAffineFilterInput(BGLayerTex[2], col1.rgb, line, 2, xpos);
+        if (mask1 == (1 << 3)) col1.rgb = WindowedAffineFilterInput(BGLayerTex[3], col1.rgb, line, 3, xpos);
     }
 
     if (effect == 1)
@@ -1206,19 +1028,40 @@ vec4 CompositeLayers()
         col1 = ((col1 * eva) + (col2 * evb) + 0x10) >> 5;
     }
 
+    // When a translucent polygon covers an affine BG, its second
+    // operand changes to the backdrop outside the BG silhouette.
+    if (gEnable3D && mask1 == 1 && (mask2 & 0xC00) != 0 &&
+        visualCoverage2 < 1.0 && uBilinearAffineBGPresentation && !uSplit3DSemantics)
+    {
+        ivec4 exposed = ResolveExposedWinner(preEffectCol1, 1, 1, preEffectCol3, mask3,
+            (winsel & 32u) != 0u);
+        col1 = ResolvePresentationCoverage(exposed, col1, visualCoverage2);
+    }
+
     if (uSplit3DSemantics)
     {
-        bool direct3DTopBrightnessEffect = mask1 == (1 << 0) && (effect == 2 || effect == 3);
-        if (mask1 == (1 << 0) && !direct3DTopBrightnessEffect)
-        {
-            vec4 mixed = mix(vec4(preEffectCol2), vec4(col1), Split3DCoverageWeight(visualCoverage1));
-            col1 = ivec4(clamp(mixed + vec4(0.5), vec4(0.0), vec4(63.0)));
-        }
-        else if (mask2 == (1 << 8) && effect != 0)
-        {
-            vec4 mixed = mix(vec4(preEffectCol1), vec4(col1), Split3DCoverageWeight(visualCoverage2));
-            col1 = ivec4(clamp(mixed + vec4(0.5), vec4(0.0), vec4(63.0)));
-        }
+        col1 = ResolveSplit3DCoverage(preEffectCol1, preEffectCol2, col1,
+            uint(mask1), uint(mask2 >> 8), uint(effect), visualCoverage1,
+            visualCoverage2, uSharpenSplit3DCoverage);
+    }
+
+    if (uDirect3DEndpointMode == 6 || uDirect3DEndpointMode == 7)
+    {
+        // The white sample would clip in additive blends. Emit the weight
+        // of the selected captured operand directly, before saturation.
+        int layer = 1 << (uDirect3DEndpointMode - 4);
+        int weight = mask1 == layer ? 16 : 0;
+        if (effect == 1)
+            weight = mask1 == layer ? eva : (mask2 >> 8) == layer ? evb : 0;
+        else if (mask1 == layer && (effect == 2 || effect == 3))
+            weight = 16 - evy;
+        oPresentation = vec4(float(winsel & 63u) / 255.0);
+        oPresentationUnderlay = vec4(vec3(float(min(weight * 16, 252)) / 255.0), 1.0);
+        // The synthetic black bitmap contributes zero. Keep the other
+        // operand's fractional bits until the actual background is known.
+        if (effect == 1 && (mask1 == layer || (mask2 >> 8) == layer))
+            return vec4(vec3(preEffectCol1.rgb * eva + preEffectCol2.rgb * evb) / (4.0 * 255.0), 1.0);
+        return vec4(vec3(col1.rgb << 2) / 255.0, 1.0);
     }
 
     oOverlapSemantic = vec4(vec3(col1.rgb << 2) / 255.0, 1.0);
@@ -1230,18 +1073,39 @@ vec4 CompositeLayers()
     bool ordinaryOBJCoverageCompleted =
         uUseEnhancedOBJPresentationCoverage && mask1 == (1 << 4) &&
         objcoverage.g <= 0.5 && objcoverage.a > 0.5;
+    ivec4 ordinaryForeground = col1;
+    int exposedBGPriority = -1;
     if (ordinaryOBJCoverageCompleted)
     {
         ivec4 presentationUnderlay = ResolveExposedWinner(
             preEffectCol2, mask2 >> 8, specialType2,
             preEffectCol3, mask3, (winsel & (1u << 5)) != 0u);
+        // At a partially covered ordinary sprite, a lower affine sprite can
+        // still be visible in front of the next background.
+        if (visualCoverage1 < 1.0 && objflags.r == 0)
+            exposedBGPriority = BackgroundPriority(mask2 >> 8);
         oPresentation = vec4(vec3(col1.rgb << 2) / 255.0,
                              clamp(visualCoverage1, 0.0, 1.0));
         oPresentationUnderlay = vec4(
             vec3(presentationUnderlay.rgb << 2) / 255.0, 1.0);
-        vec4 mixed = mix(vec4(presentationUnderlay), vec4(col1),
-                         clamp(visualCoverage1, 0.0, 1.0));
-        col1 = ivec4(clamp(mixed + vec4(0.5), vec4(0.0), vec4(63.0)));
+        col1 = ResolvePresentationCoverage(presentationUnderlay, col1, visualCoverage1);
+    }
+
+    // Fractional affine coverage can expose an ordinary sprite. Keep that
+    // visual operand separate from the native BG used for DS material effects.
+    bool contourMayExposeUnderlay = uUseXBRZPresentationContour &&
+        (presentationContour2x || xbrzPresentationColor.a <= 0.0 ||
+         (uPresentationContourPremultiplied ? xbrzPresentationColor.a : xbrzPresentationCoverage.r) < 1.0);
+    bool affineOverOrdinary = uOrdinaryUnderlay.x != 0 && mask1 == (1 << 4) &&
+        objcoverage.g > 0.5 && (contourMayExposeUnderlay || visualCoverage1 < 1.0);
+    ivec4 lowerOBJColor = ivec4(0);
+    if (affineOverOrdinary)
+    {
+        bool fx = (winsel & (1u << 5)) != 0u;
+        ivec4 bg = ResolveExposedWinner(preEffectCol2, mask2 >> 8, specialType2,
+                                        preEffectCol3, mask3, fx);
+        int frontKey = objflags.a * 128 + int(objcoverage.b * 255.0 + 0.5);
+        lowerOBJColor = ResolveOrdinaryUnderAffine(coord, frontKey, bg, preEffectCol2, mask2 >> 8, fx);
     }
 
     bool usedXBRZPresentationContour = false;
@@ -1269,6 +1133,7 @@ vec4 CompositeLayers()
             preEffectCol3,
             mask3,
             presentationEffectsEnabled);
+        if (affineOverOrdinary) completedSemanticUnderlay = lowerOBJColor;
         oOverlapUnderlay = vec4(vec3(completedSemanticUnderlay.rgb << 2) / 255.0, 1.0);
         vec4 noCandidateColor = replaceableSemanticAffineTop
             ? vec4(completedSemanticUnderlay) : vec4(col1);
@@ -1348,13 +1213,11 @@ vec4 CompositeLayers()
             }
             else if (candidateWins && (mask1 & 0xF) != 0)
             {
-                int topBG = mask1 == (1 << 0) ? 0 :
-                            mask1 == (1 << 1) ? 1 :
-                            mask1 == (1 << 2) ? 2 : 3;
-                candidateWins = candidatePriority <= gBGPrio[topBG];
+                candidateWins = candidatePriority <= BackgroundPriority(mask1);
             }
 
-            if (!candidateWins)
+            bool behindOrdinary = blockedBySemanticOBJ && candidatePriority <= exposedBGPriority;
+            if (!candidateWins && !behindOrdinary)
             {
                 oOverlapDecisions[tap] = (blockedBySemanticOBJ ? 5.0 : 6.0) / 255.0;
                 resolvedSum += vec4(col1);
@@ -1374,16 +1237,17 @@ vec4 CompositeLayers()
                 presentationRGB /= max(presentationWeight, 0.00001);
             }
             ivec4 presentationForeground = ivec4(
-                vec4(clamp(presentationRGB, 0.0, 1.0), 1.0) * 255.0) >>
+                vec4(clamp(presentationRGB, 0.0, 1.0), presentationColor.a) * 255.0) >>
                 ivec4(2, 2, 2, 3);
+            bool overExposedBG = behindOrdinary || (sameSemanticAffineOBJ && mask1 == (1 << 4));
             ivec4 presentationMaterialUnderlay =
-                sameSemanticAffineOBJ && mask1 == (1 << 4)
+                overExposedBG
                     ? preEffectCol2 : preEffectCol1;
             ivec4 presentationUnderlay =
-                sameSemanticAffineOBJ && mask1 == (1 << 4)
+                overExposedBG
                     ? completedSemanticUnderlay : col1;
             int presentationUnderlayMask =
-                sameSemanticAffineOBJ && mask1 == (1 << 4)
+                overExposedBG
                     ? (mask2 >> 8) : mask1;
             presentationForeground = CompletePresentationOBJForeground(
                 presentationForeground,
@@ -1391,11 +1255,10 @@ vec4 CompositeLayers()
                 presentationMaterialUnderlay,
                 presentationUnderlayMask,
                 presentationEffectsEnabled);
-            vec4 mixed = mix(vec4(presentationUnderlay),
-                             vec4(presentationForeground),
-                             presentationWeight);
-            resolvedSum += vec4(ivec4(clamp(
-                mixed + vec4(0.5), vec4(0.0), vec4(63.0))));
+            ivec4 sampleColor = ResolvePresentationCoverage(presentationUnderlay, presentationForeground, presentationWeight);
+            if (behindOrdinary)
+                sampleColor = ResolvePresentationCoverage(sampleColor, ordinaryForeground, visualCoverage1);
+            resolvedSum += vec4(sampleColor);
             anyAdmittedCandidate = true;
         }
 
@@ -1444,13 +1307,11 @@ vec4 CompositeLayers()
         }
         else if (candidateWins && (mask1 & 0xF) != 0)
         {
-            int topBG = mask1 == (1 << 0) ? 0 :
-                        mask1 == (1 << 1) ? 1 :
-                        mask1 == (1 << 2) ? 2 : 3;
-            candidateWins = candidatePriority <= gBGPrio[topBG];
+            candidateWins = candidatePriority <= BackgroundPriority(mask1);
         }
 
-        if (candidateWins)
+        bool behindOrdinary = supportedMaterial && blockedBySemanticOBJ && candidatePriority <= exposedBGPriority;
+        if (candidateWins || behindOrdinary)
         {
             bool presentationEffectsEnabled =
                 (winsel & (1u << 5)) != 0u;
@@ -1461,22 +1322,24 @@ vec4 CompositeLayers()
                 preEffectCol3,
                 mask3,
                 presentationEffectsEnabled);
+            if (affineOverOrdinary) completedSemanticUnderlay = lowerOBJColor;
             vec3 presentationRGB = xbrzPresentationColor.rgb;
             if (uPresentationContourPremultiplied)
             {
                 presentationRGB /= max(xbrzPresentationColor.a, 0.00001);
             }
             ivec4 presentationForeground = ivec4(
-                vec4(clamp(presentationRGB, 0.0, 1.0), 1.0) * 255.0) >>
+                vec4(clamp(presentationRGB, 0.0, 1.0), xbrzPresentationColor.a) * 255.0) >>
                 ivec4(2, 2, 2, 3);
+            bool overExposedBG = behindOrdinary || (sameSemanticAffineOBJ && mask1 == (1 << 4));
             ivec4 presentationMaterialUnderlay =
-                sameSemanticAffineOBJ && mask1 == (1 << 4)
+                overExposedBG
                     ? preEffectCol2 : preEffectCol1;
             ivec4 presentationUnderlay =
-                sameSemanticAffineOBJ && mask1 == (1 << 4)
+                overExposedBG
                     ? completedSemanticUnderlay : col1;
             int presentationUnderlayMask =
-                sameSemanticAffineOBJ && mask1 == (1 << 4)
+                overExposedBG
                     ? (mask2 >> 8) : mask1;
             presentationForeground = CompletePresentationOBJForeground(
                 presentationForeground,
@@ -1489,16 +1352,19 @@ vec4 CompositeLayers()
                     ? xbrzPresentationColor.a
                     : xbrzPresentationCoverage.r,
                 0.0, 1.0);
-            oPresentation = vec4(
-                vec3(presentationForeground.rgb << 2) / 255.0,
-                presentationWeight);
-            oPresentationUnderlay = vec4(
-                vec3(presentationUnderlay.rgb << 2) / 255.0, 1.0);
-            vec4 mixed = mix(vec4(presentationUnderlay),
-                             vec4(presentationForeground),
-                             presentationWeight);
-            col1 = ivec4(clamp(mixed + vec4(0.5),
-                               vec4(0.0), vec4(63.0)));
+            col1 = ResolvePresentationCoverage(presentationUnderlay, presentationForeground, presentationWeight);
+            if (behindOrdinary)
+            {
+                // Keep the ordinary sprite as the foreground in both the
+                // displayed color and the exported coverage/underlay pair.
+                oPresentationUnderlay = vec4(vec3(col1.rgb << 2) / 255.0, 1.0);
+                col1 = ResolvePresentationCoverage(col1, ordinaryForeground, visualCoverage1);
+            }
+            else
+            {
+                oPresentation = vec4(vec3(presentationForeground.rgb << 2) / 255.0, presentationWeight);
+                oPresentationUnderlay = vec4(vec3(presentationUnderlay.rgb << 2) / 255.0, 1.0);
+            }
             usedXBRZPresentationContour = true;
         }
     }
@@ -1514,7 +1380,7 @@ vec4 CompositeLayers()
         SupportsPresentationOBJMaterial(objflags.r) &&
         (!uPresentationContourPremultiplied || objflags.r == 0))
     {
-        col1 = ResolveExposedWinner(
+        col1 = affineOverOrdinary ? lowerOBJColor : ResolveExposedWinner(
             preEffectCol2, mask2 >> 8, specialType2,
             preEffectCol3, mask3, (winsel & (1u << 5)) != 0u);
         usedXBRZPresentationContour = true;
@@ -1533,7 +1399,7 @@ vec4 CompositeLayers()
         // been evaluated. This also serves the unified ordinary-OBJ surface:
         // layer 2.a marks reconstructed presentation coverage without
         // changing semantic presence or the authored mode-1/bitmap alpha.
-        ivec4 presentationUnderlay = ResolveExposedWinner(
+        ivec4 presentationUnderlay = affineOverOrdinary ? lowerOBJColor : ResolveExposedWinner(
             preEffectCol2,
             mask2 >> 8,
             specialType2,
@@ -1544,9 +1410,7 @@ vec4 CompositeLayers()
                              clamp(visualCoverage1, 0.0, 1.0));
         oPresentationUnderlay = vec4(
             vec3(presentationUnderlay.rgb << 2) / 255.0, 1.0);
-        vec4 mixed = mix(vec4(presentationUnderlay), vec4(col1),
-                         clamp(visualCoverage1, 0.0, 1.0));
-        col1 = ivec4(clamp(mixed + vec4(0.5), vec4(0.0), vec4(63.0)));
+        col1 = ResolvePresentationCoverage(presentationUnderlay, col1, visualCoverage1);
     }
 
     // Cheap affine-BG presentation experiment. Fractional native-alpha
@@ -1580,10 +1444,28 @@ vec4 CompositeLayers()
             preEffectCol3,
             mask3,
             (winsel & (1u << 5)) != 0u);
-        vec4 mixed = mix(vec4(presentationUnderlay), vec4(col1),
-                         clamp(visualCoverage1, 0.0, 1.0));
-        col1 = ivec4(clamp(mixed + vec4(0.5), vec4(0.0), vec4(63.0)));
+        col1 = ResolvePresentationCoverage(presentationUnderlay, col1, visualCoverage1);
     }
+
+#ifndef STANDARD_COMPOSITOR
+    if (windowWeight < 1.0)
+        col1 = ResolvePresentationCoverage(ivec4(ConvertColor(uScanline[line].BackColor), 0x20),
+                                           col1, windowWeight);
+
+    if (uStackSettings.x > 0 && gEnableOBJ && (winsel & 16u) != 0u &&
+        uScanline[line].MosaicSize.z == 0 && uDirect3DEndpointMode == 0 &&
+        all(greaterThanEqual(ivec2(xpos, line), uStackBounds.xy)) &&
+        all(lessThan(ivec2(xpos, line), uStackBounds.zw)))
+    {
+        vec3 completed;
+        if (ResolveAffineStack(coord, presentationContour2x, layercol, winsel, ConvertColor(uScanline[line].BackColor), completed))
+        {
+            col1.rgb = ivec3(completed);
+            oPresentation = vec4(vec3(col1.rgb << 2) / 255.0, 1.0);
+            oPresentationUnderlay = vec4(0);
+        }
+    }
+#endif
 
     if (uDirect3DEndpointMode != 0)
     {
@@ -1617,8 +1499,7 @@ vec4 CompositeLayers()
     else if (uDebugTintBySource == 1)
     {
         vec3 tint = DebugPathTint(mask1, specialType, debugPath1);
-        float luma = dot(finalColor, vec3(0.299, 0.587, 0.114));
-        finalColor = mix(finalColor * 0.2, tint * max(luma, 0.35), 0.85);
+        finalColor = ApplyDiagnosticTint(finalColor, tint);
     }
 
     return vec4(finalColor, 1);

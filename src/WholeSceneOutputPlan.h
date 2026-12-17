@@ -794,6 +794,7 @@ struct WholeSceneScaleCandidateInputs
     StrictAffineHighResBlockReason StrictAffineBlockReason =
         StrictAffineHighResBlockReason::FeatureDisabled;
     bool SourceACaptureReplacementAvailable = false;
+    bool SourceACaptureWindowMask = false;
     bool OverlayOperatorAvailable = false;
     bool FinalNativeAvailable = false;
     bool ConservativeHybridMode = false;
@@ -805,15 +806,8 @@ struct WholeSceneOutputPlanInputs
 {
     int YStart = 0;
     int YEnd = 0;
-    bool SelectPathFromFacts = false;
     WholeScenePathDecisionInputs PathDecisionInputs;
-    // Transitional direct injection remains available to focused policy tests
-    // until the final authority-cleanup slice migrates those fixtures.
-    WholeScenePathDecision PathDecision;
-    bool SelectScaleFromFacts = false;
     WholeSceneScaleCandidateInputs ScaleCandidateInputs;
-    bool HasScaleDecision = false;
-    WholeSceneScaleDecision ScaleDecision;
     u32 ConsideredRepresentationMask = 0;
     bool SelectorConfigured = false;
     HybridSourceDecision HybridDecision;
@@ -826,6 +820,7 @@ struct WholeSceneOutputPlanInputs
     int OutputScale = 1;
     u64 RepresentationSourceGeneration = 0;
     u64 RepresentationRowEpochIdentity = 0;
+    bool HighResCaptureAffineOBJReady = false;
     u64 RequiredChannels = 0;
     u16 BlendCnt = 0;
     u8 EVA = 0;

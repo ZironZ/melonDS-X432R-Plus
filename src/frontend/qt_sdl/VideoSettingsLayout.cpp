@@ -4,7 +4,9 @@
 #include "VideoSettingsDialog.h"
 #include "ui_VideoSettingsDialog.h"
 #include "Window.h"
+#include "EmuInstance.h"
 #include "RendererSettings.h"
+#include "RendererBackend.h"
 #include <QFormLayout>
 #include <QLabel>
 #include <QScrollArea>
@@ -23,13 +25,18 @@ QString WrappedHelp(const QString& text)
     return QStringLiteral("<p>%1</p>").arg(text.toHtmlEscaped().replace(QLatin1Char('\n'), QStringLiteral("<br>")));
 }
 
-void SetHelp(QWidget* widget, const QString& text)
+QString FormattedHelp(const QString& text)
 {
     // Qt otherwise chooses different wrapping widths for tooltips and '?'.
     // Keep an existing wrapper when copying help to labels or refreshing it.
     const QString prefix = QStringLiteral("<qt><table width=\"360\" cellspacing=\"0\" cellpadding=\"0\"><tr><td>");
-    const QString help = text.isEmpty() || text.startsWith(prefix) ? text
+    return text.isEmpty() || text.startsWith(prefix) ? text
         : prefix + WrappedHelp(text) + QStringLiteral("</td></tr></table></qt>");
+}
+
+void SetHelp(QWidget* widget, const QString& text)
+{
+    const QString help = FormattedHelp(text);
     widget->setWhatsThis(help);
     widget->setToolTip(help);
     for (auto* label : widget->window()->findChildren<QLabel*>())
@@ -60,7 +67,7 @@ void MoveLayout(QLayout* source, QLayout* item, QBoxLayout* destination)
 QString AlgorithmHint(int value)
 {
     using Algorithm = melonDS::RendererSettings::GLScaleAlgorithm;
-    switch (melonDS::RendererSettings::GetGLScaleAlgorithm(value))
+    switch (melonDS::RendererSettings::GetScaleAlgorithm(value))
     {
     case Algorithm::ArtCNNDN: return VideoSettingsDialog::tr("Gives a smoother, cleaner look, sometimes at the expense of fine detail.");
     case Algorithm::ArtCNN: return VideoSettingsDialog::tr("Gives a sharp, detailed look, but can make noisy textures and rough edges stand out.");
@@ -95,6 +102,36 @@ void VideoSettingsDialog::setControlHelp(QWidget* widget, const QString& text)
     SetHelp(widget, text);
 }
 
+// Keep the longer What's This description when only the hover text changes.
+void VideoSettingsDialog::setControlToolTip(QWidget* widget, const QString& text)
+{
+    widget->setToolTip(FormattedHelp(text));
+}
+
+void VideoSettingsDialog::setItemHelp(QComboBox* combo, int index, const QString& text)
+{
+    const QString help = FormattedHelp(text);
+    combo->setItemData(index, help, Qt::ToolTipRole);
+    combo->setItemData(index, help, Qt::WhatsThisRole);
+}
+
+void VideoSettingsDialog::updateScreenModeHelp(bool postOnly)
+{
+    // Repopulating the list blocks index changes, including during renderer
+    // switches. Refresh both the selected method and the individual choices.
+    auto* combo = ui->cbxWholeScene2DScaleMode;
+    auto* model = qobject_cast<QStandardItemModel*>(combo->model());
+    for (int i = 0; i < combo->count(); ++i)
+    {
+        const int mode = combo->itemData(i).toInt();
+        const bool available = !postOnly || mode == int(melonDS::RendererSettings::WholeScene2DScaleMode::FinalNativeUpscale);
+        if (model) model->item(i)->setEnabled(available);
+        setItemHelp(combo, i, available ? ModeHelp(mode) :
+            tr("Choose a resolution above 1× to use this method. At 1×, Vulkan uses Postprocessing."));
+    }
+    SetHelp(combo, combo->currentData(Qt::ToolTipRole).toString());
+}
+
 void VideoSettingsDialog::setupTabbedLayout(QGroupBox* widescreenGroup)
 {
     // Keep the controls, signal connections, and config bindings. Only their
@@ -105,12 +142,12 @@ void VideoSettingsDialog::setupTabbedLayout(QGroupBox* widescreenGroup)
     ui->btnRecommendedDefaults->setText(tr("Recommended settings"));
     ui->btnRecommendedDefaults->setAutoDefault(false);
     SetHelp(ui->btnRecommendedDefaults, tr("Apply a balanced starting point: 4x resolution, Hybrid screen upscaling with Spline36, screen filtering, and 4x texture filtering. Turns texture upscaling and Reduce 2D texture artifacts off.\n\nAlso resets advanced controls, enables sprite and background enhancements, and extends widescreen masks and transitions.\n\nKeeps your renderer, texture upscaling algorithm, widescreen aspect ratio and display selection, sharpening, and LCD ghosting. Cancel restores your previous settings."));
-    ui->cbAdvancedVideoSettings->setWhatsThis(tr("Show detailed controls, Compatibility, and Experiments. Turning this off only hides controls; it does not change their values."));
+    ui->cbAdvancedVideoSettings->setWhatsThis(tr("Show detailed controls and the Compatibility and Rendering adjustments tabs. Hiding these controls keeps your settings."));
     toolbar->addWidget(ui->btnRecommendedDefaults);
     toolbar->addStretch();
     toolbar->addWidget(ui->cbAdvancedVideoSettings);
     root->addLayout(toolbar);
-    Hint(tr("Start with the recommended settings, then adjust each enhancement to suit your game."), root);
+    Hint(tr("Adjust each enhancement to suit your game. Unsupported options explain their limits in tooltips."), root);
 
     settingsTabs = new QTabWidget(this);
     settingsTabs->setObjectName("videoSettingsTabs");
@@ -143,23 +180,26 @@ void VideoSettingsDialog::setupTabbedLayout(QGroupBox* widescreenGroup)
     auto* compatibility = page(tr("Compatibility"), "videoCompatibilityPage",
         tr("Adjust how enhancements interact with the game's original rendering."));
     compatibilityPage = settingsTabs->widget(settingsTabs->count() - 1);
-    auto* experiments = page(tr("Experiments"), "videoExperimentsPage",
-        tr("Optional renderer experiments and diagnostic controls. Recommended settings also configures these; you do not need to tune them for normal use."));
+    auto* experiments = page(tr("Rendering adjustments"), "videoExperimentsPage",
+        tr("Fine-tune how the renderer handles edges, transparency, and overlapping layers. Use Recommended settings to restore the defaults for normal play."));
     experimentsPage = settingsTabs->widget(settingsTabs->count() - 1);
-
     auto* rendering = new QGroupBox(tr("Rendering"));
     auto* renderingLayout = new QGridLayout(rendering);
     // The original button group retains renderer IDs, change handling, and
     // platform restrictions. Present it as a compact selector on this page.
     auto* renderer = new QComboBox;
     renderer->setObjectName("cbxVideoRenderer");
-    const QList<QRadioButton*> renderers = {ui->rb3DCompute, ui->rb3DOpenGL, ui->rb3DSoftware};
+    QList<QRadioButton*> renderers = {ui->rb3DCompute, ui->rb3DOpenGL, ui->rb3DSoftware};
+#ifdef VULKANRENDERER_ENABLED
+    renderers.append(ui->rb3DVulkan);
+#endif
     for (auto* button : renderers)
     {
         const int index = renderer->count();
         renderer->addItem(button->text(), grp3DRenderer->id(button));
         auto* model = qobject_cast<QStandardItemModel*>(renderer->model());
         model->item(index)->setEnabled(button->isEnabled());
+        setItemHelp(renderer, index, button->toolTip());
         if (button->isChecked()) renderer->setCurrentIndex(index);
         connect(button, &QRadioButton::toggled, renderer, [renderer, index, button](bool checked) {
             if (!checked) return;
@@ -179,19 +219,20 @@ void VideoSettingsDialog::setupTabbedLayout(QGroupBox* widescreenGroup)
     ui->cbxGLResolution->setMaximumWidth(QWIDGETSIZE_MAX);
     renderingLayout->addWidget(ui->label_3, 1, 0);
     renderingLayout->addWidget(ui->cbxGLResolution, 1, 1);
-    const QString rendererHint = ui->rb3DCompute->isEnabled()
-        ? tr("Compute is the suggested starting point. Higher resolution needs more GPU power.")
-        : tr("Compute is unavailable here. Higher resolution needs more GPU power.");
-    auto* resolutionHint = new QLabel(rendererHint);
+    auto* resolutionHint = new QLabel(tr("Higher resolution needs more GPU power."));
     resolutionHint->setWordWrap(true);
     resolutionHint->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     renderingLayout->addWidget(ui->cbGLMSAA, 2, 0, 1, 2);
     renderingLayout->addWidget(resolutionHint, 3, 0, 1, 2);
     general->addWidget(rendering);
 
-    auto* timing = new QGroupBox(tr("Display timing"));
+    auto* timing = new QGroupBox(tr("Display"));
     auto* timingLayout = new QGridLayout(timing);
-    timingLayout->addWidget(ui->cbGLDisplay, 0, 0, 1, 2);
+    auto* displayLabel = new QLabel(tr("Display method:"));
+    displayLabel->setBuddy(ui->cbxDisplayMethod);
+    SetHelp(ui->cbxDisplayMethod, tr("Automatic uses a native Vulkan window where supported, OpenGL for other GPU display paths, and Qt for software rendering."));
+    timingLayout->addWidget(displayLabel, 0, 0);
+    timingLayout->addWidget(ui->cbxDisplayMethod, 0, 1);
     timingLayout->addWidget(ui->cbVSync, 1, 0, 1, 2);
     timingLayout->addWidget(ui->label_2, 2, 0);
     timingLayout->addWidget(ui->sbVSyncInterval, 2, 1);
@@ -327,19 +368,43 @@ void VideoSettingsDialog::setupTabbedLayout(QGroupBox* widescreenGroup)
     addAlgorithmHelp(ui->cbxWholeScene2DScaleAlgorithm, ui->lblWholeScene2DScaleAlgorithm);
     ui->gridLayoutWholeScene2DScaling->addWidget(
         ui->cbWholeScene2DScaleFinalUpscaleRender3DNative, 8, 0, 1, 3);
-    auto updateModeHelp = [this]() {
-        SetHelp(ui->cbxWholeScene2DScaleMode,
-                ModeHelp(ui->cbxWholeScene2DScaleMode->currentData().toInt()));
-    };
-    updateModeHelp();
-    connect(ui->cbxWholeScene2DScaleMode, qOverload<int>(&QComboBox::currentIndexChanged),
-            this, [updateModeHelp](int) { updateModeHelp(); });
-    // Recommended settings changes the selection with signals blocked.
-    connect(ui->btnRecommendedDefaults, &QPushButton::clicked,
-            this, updateModeHelp);
     // Avoid deeply nested panels; each enhancement has its own section.
     screen->addWidget(affineGroup);
-    Hint(tr("Hybrid preserves sharp 3D where possible. If it has visual problems, try Postprocessing; 3D will look softer. Enable Advanced settings to fine-tune sprites, sampling, and assembly."), screen);
+    cutsceneGroup = new QGroupBox(tr("Cutscene video"));
+    auto* cutscenes = new QFormLayout(cutsceneGroup);
+    cutsceneScaler = new QComboBox(cutsceneGroup);
+    cutsceneScaler->setObjectName("cbxCutsceneScaler");
+    cutsceneScaler->addItem(tr("Off"), 0);
+    cutsceneScaler->addItem(tr("Auto"), melonDS::RendererSettings::CutsceneAuto);
+    const auto* algorithms = ui->cbx3DTextureScalingAlgorithm;
+    for (int i = 0; i < algorithms->count(); ++i)
+    {
+        const auto algorithm = melonDS::RendererSettings::GetScaleAlgorithm(algorithms->itemData(i).toInt());
+        cutsceneScaler->addItem(algorithms->itemText(i), melonDS::RendererSettings::CutsceneScalerIndex(algorithm));
+    }
+    oldCutsceneScaler = emuInstance->getGlobalConfig().GetInt("3D.GL.CutsceneScaler");
+    cutsceneScaler->setCurrentIndex(cutsceneScaler->findData(oldCutsceneScaler));
+    cutscenes->addRow(tr("Video scaler"), cutsceneScaler);
+    SetHelp(cutsceneScaler, tr("Scale detected cutscenes separately in Hybrid. Auto uses the current Hybrid screen scaler. When available, full color is automatic and can reduce banding in gradients. Showing complete video frames can fix tearing in some games. On OpenGL versions below 4.3, neural scalers use Spline36."));
+    cutsceneTextures = new QCheckBox(tr("Enhance video on 3D surfaces"), cutsceneGroup);
+    cutsceneTextures->setObjectName("cbCutsceneTextures");
+    oldCutsceneTextures = emuInstance->getGlobalConfig().GetBool("3D.GL.CutsceneTextures");
+    cutsceneTextures->setChecked(oldCutsceneTextures);
+    cutsceneTextures->setEnabled(oldCutsceneScaler != 0);
+    SetHelp(cutsceneTextures, tr("Apply the video scaler to movies shown on 3D surfaces, such as in-game monitors. Turn this off to use regular texture scaling instead. Full-screen and letterboxed cutscenes are unaffected."));
+    cutscenes->addRow(cutsceneTextures);
+    connect(cutsceneTextures, &QCheckBox::toggled, this, [this](bool checked) {
+        emuInstance->getGlobalConfig().SetBool("3D.GL.CutsceneTextures", checked);
+        emit updateVideoSettings(false);
+    });
+    connect(cutsceneScaler, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int index) {
+        const int scaler = cutsceneScaler->itemData(index).toInt();
+        cutsceneTextures->setEnabled(scaler != 0);
+        emuInstance->getGlobalConfig().SetInt("3D.GL.CutsceneScaler", scaler);
+        emit updateVideoSettings(false);
+    });
+    screen->addWidget(cutsceneGroup);
+    screenScalingHint = Hint(tr("Hybrid preserves sharp 3D where possible. If it has visual problems, try Postprocessing; 3D will look softer. Enable Advanced settings to fine-tune sprites, sampling, and assembly."), screen);
     compatibility->addWidget(compatibilityGroup);
     auto* rendererCompatibility = new QGroupBox(tr("Renderer options"));
     auto* rendererOptions = new QVBoxLayout(rendererCompatibility);
@@ -348,7 +413,12 @@ void VideoSettingsDialog::setupTabbedLayout(QGroupBox* widescreenGroup)
     compatibility->addWidget(rendererCompatibility);
     general->addWidget(ui->groupBox_2);
     experiments->addWidget(experimentsGroup);
-    experimentsGroup->setTitle(tr("Renderer experiments"));
+    experimentsGroup->setTitle(tr("Rendering and diagnostics"));
+    vulkanSceneGroup = new QGroupBox(tr("Vulkan"));
+    vulkanSceneGroup->setObjectName("groupVulkanScene");
+    auto* vulkanOptions = new QVBoxLayout(vulkanSceneGroup);
+    vulkanOptions->addWidget(ui->cbVulkanHighResolutionCapture);
+    experiments->addWidget(vulkanSceneGroup);
 
     // Use one description for hover and '?' help, including label buddies.
     for (auto* widget : findChildren<QWidget*>())
@@ -381,13 +451,15 @@ void VideoSettingsDialog::updateTabVisibility(bool advanced)
             settingsTabs->removeTab(index);
         }
         else if (advanced && index < 0)
-            settingsTabs->addTab(page, page == compatibilityPage ? tr("Compatibility") : tr("Experiments"));
+            settingsTabs->addTab(page, page == compatibilityPage ? tr("Compatibility") : tr("Rendering adjustments"));
     }
     advancedTextureGroup->setVisible(advanced);
-    ui->cbGLDisplay->setVisible(advanced);
+    vulkanSceneGroup->setVisible(advanced && ui->rb3DVulkan->isChecked());
+    ui->groupBoxWholeScene2DScaling->setVisible(true);
     ui->label_2->setVisible(advanced);
     ui->sbVSyncInterval->setVisible(advanced);
     updateWidescreenControls();
-    presentationGroup->setEnabled(UsesGL());
+    presentationGroup->setEnabled(UsesGL() || emuInstance->usesVulkanPresentation());
+    setVsyncControlEnable(UsesGL());
     ui->groupBox_2->setVisible(ui->rb3DSoftware->isChecked());
 }

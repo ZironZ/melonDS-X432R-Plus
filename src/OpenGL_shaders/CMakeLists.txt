@@ -1,4 +1,16 @@
 set(OPENGL_SHADER_FILES
+    ../LayerCompositionRules.h
+    ../PixelCenterSampling.h
+    ../OBJSourceLayout.h
+    ../EngineACapturePixel.h
+    ../WideBorderRepair.h
+    Spline36Weights.glsl
+    OBJSourceSpline36.glsl
+    OBJSourceContour.glsl
+    TransparentRGBPadding.glsl
+    BGSourceSpline36.glsl
+    BGSourceTexel.glsl
+    BGSourceCoverage.glsl
     2DLayerPreVS.glsl
     2DLayerPreFS.glsl
     2DSpritePreVS.glsl
@@ -6,8 +18,11 @@ set(OPENGL_SHADER_FILES
     2DSpriteVS.glsl
     2DSpriteFS.glsl
     2DCompositorVS.glsl
+    CachedOBJArtwork.glsl
+    AffineOBJStack.glsl
     2DCompositorFS.glsl
     2DNativePrepassFS.glsl
+    2DFilterInputChangeFS.glsl
     2DNativeUpscaleFS.glsl
     2DNativeBoundaryGuardFS.glsl
     2DNativeResolveFS.glsl
@@ -27,6 +42,7 @@ set(OPENGL_SHADER_FILES
     2DFullscreenPassVS.glsl
     2DRGBAToYUVAFS.glsl
     2DSpline36FS.glsl
+    2DSpline36PassFS.glsl
     2DArtCNN_YUVAToRGBA2xFS.glsl
     2DAlphaReplaceFS.glsl
     2DMidpointAlphaFS.glsl
@@ -68,6 +84,7 @@ set(OPENGL_SHADER_FILES
     CaptureFS.glsl
     CaptureDownscaleVS.glsl
     CaptureDownscaleFS.glsl
+    CaptureGuestEditsFS.glsl
 
     3DClearVS.glsl
     3DClearFS.glsl
@@ -79,6 +96,12 @@ set(OPENGL_SHADER_FILES
     3DFinalPassEdgeFS.glsl
     3DFinalPassFogFS.glsl
 )
+if (NOT ENABLE_OGLRENDERER)
+    # Vulkan uses these same filter kernels without the OpenGL renderer.
+    list(FILTER OPENGL_SHADER_FILES INCLUDE REGEX
+        "(^(Spline36Weights|OBJSourceSpline36|OBJSourceContour|TransparentRGBPadding|BGSourceSpline36|BGSourceCoverage|BGSourceTexel|3DTexcacheRepackFS|3DAlphaAwareMipFS|2D(NativeBoundaryGuardFS|Native3DResolveFS|NativeUpscaleFS|MidpointAlphaFS|Spline36FS|NNEDI3_.*CS|CuNNy4x32_.*CS|XBRZ_.*FS|ArtCNN_.*|RGBAToYUVAFS))[.]glsl$|LayerCompositionRules[.]h$|PixelCenterSampling[.]h$|EngineACapturePixel[.]h$|OBJSourceLayout[.]h$|WideBorderRepair[.]h$)")
+    list(APPEND OPENGL_SHADER_FILES 2DNativeResolveFS.glsl 2DOverlayCompositeFS.glsl 2DReconstructionAlphaFS.glsl 2DResolvedOBJMergeFS.glsl 2DStrictAffineMaskedOBJMLAAFS.glsl)
+endif()
 
 foreach(SH_INPUT ${OPENGL_SHADER_FILES})
     get_filename_component(SH_NAME ${SH_INPUT} NAME_WE)

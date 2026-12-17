@@ -188,6 +188,8 @@ FileHandle* OpenLocalFile(const std::string& path, FileMode mode);
 /// Returns true if the given file exists.
 bool FileExists(const std::string& name);
 bool LocalFileExists(const std::string& name);
+// Publish a complete local file, creating its parent directory if needed.
+bool WriteLocalFileAtomically(const std::string& name, const void* data, size_t length);
 
 // Returns true if we have permission to write to the file.
 // Warning: Also creates the file if not present!

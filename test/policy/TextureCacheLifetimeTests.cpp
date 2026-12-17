@@ -2,10 +2,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "PolicyTestHarness.h"
 #include "GPU3D_TextureCacheLifetime.h"
+#include "TexturePromotionPolicy.h"
 #include <algorithm>
 #include <unordered_map>
 
 using namespace melonDS;
+
+POLICY_TEST(TexturePromotionRequiresReuseAndStableSourceAge)
+{
+    CHECK(!TexturePromotion::Ready(1, 10, 100));
+    CHECK(!TexturePromotion::Ready(2, 10, 17));
+    CHECK(TexturePromotion::Ready(2, 10, 18));
+    CHECK(TexturePromotion::Ready(100, 10, 100));
+    CHECK(!TexturePromotion::Ready(100, 100, 99));
+    CHECK_EQ(TexturePromotion::Budget, 1u);
+}
 
 namespace
 {

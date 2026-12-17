@@ -124,7 +124,7 @@ QString AlgorithmLabel(int algorithmIndex)
 {
     using ScaleAlgorithm = melonDS::RendererSettings::GLScaleAlgorithm;
 
-    switch (melonDS::RendererSettings::GetGLScaleAlgorithm(algorithmIndex))
+    switch (melonDS::RendererSettings::GetScaleAlgorithm(algorithmIndex))
     {
     case ScaleAlgorithm::Spline36: return "Spline36 (GPU)";
     case ScaleAlgorithm::ArtCNNDN: return "ArtCNN DN (GPU)";

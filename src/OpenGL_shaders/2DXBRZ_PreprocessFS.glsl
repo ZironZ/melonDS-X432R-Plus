@@ -47,10 +47,41 @@
 
 #version 140
 
+#ifdef VULKAN_XBRZ_PREPROCESS
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, binding = XBRZ_NATIVE_BINDING) readonly buffer NativePixels { uint nativeBGRA[]; };
+layout(std430, binding = XBRZ_INFO_BINDING) writeonly buffer XbrzInfo { uint packedInfo[]; };
+
+#ifdef VULKAN_XBRZ_ARTWORK
+layout(push_constant)uniform Artwork{ivec2 size;uint inputOffset,outputOffset;}work;
+#define XBRZ_SOURCE_SIZE work.size
+#else
+#define XBRZ_SOURCE_SIZE ivec2(256, 192)
+#endif
+#define XBRZ_COORD ivec2(gl_GlobalInvocationID.xy)
+
+uint XbrzIndex(ivec2 p)
+{
+    return gl_GlobalInvocationID.z * uint(XBRZ_SOURCE_SIZE.x*XBRZ_SOURCE_SIZE.y) + uint(p.y * XBRZ_SOURCE_SIZE.x + p.x);
+}
+
+vec4 LoadSource(ivec2 p)
+{
+#ifdef VULKAN_XBRZ_ARTWORK
+    return unpackUnorm4x8(nativeBGRA[work.inputOffset+XbrzIndex(p)]);
+#else
+    return unpackUnorm4x8(nativeBGRA[XBRZ_NATIVE_OFFSET + XbrzIndex(p)] & 0xFFFCFCFCu).bgra;
+#endif
+}
+#else
 uniform sampler2D Source;
 
 smooth in vec2 fTexcoord;
 out vec4 oColor;
+#define XBRZ_SOURCE_SIZE textureSize(Source, 0)
+#define XBRZ_COORD ivec2(gl_FragCoord.xy)
+#define LoadSource(p) texelFetch(Source, p, 0)
+#endif
 
 const int BLEND_NONE = 0;
 const int BLEND_NORMAL = 1;
@@ -73,11 +104,15 @@ bool EqualKey(ivec4 a, ivec4 b)
 
 vec4 FetchSource(ivec2 center, ivec2 offset)
 {
-    ivec2 size = textureSize(Source, 0);
+    ivec2 size = XBRZ_SOURCE_SIZE;
     ivec2 pos = clamp(center + offset, ivec2(0), size - ivec2(1));
-    return texelFetch(Source, pos, 0);
+    return LoadSource(pos);
 }
 
+// A fused multiply-add can change which edge wins a near tie.
+#ifdef XBRZ_TEXTURE_RGBA8
+precise
+#endif
 float DistYCbCr(vec4 pixA, vec4 pixB)
 {
     const vec3 w = vec3(0.2627, 0.6780, 0.0593);
@@ -100,8 +135,11 @@ bool IsPixEqual(vec4 pixA, vec4 pixB)
 
 void main()
 {
-    ivec2 size = textureSize(Source, 0);
-    ivec2 center = clamp(ivec2(gl_FragCoord.xy), ivec2(0), size - ivec2(1));
+    ivec2 size = XBRZ_SOURCE_SIZE;
+#ifdef VULKAN_XBRZ_ARTWORK
+    if(any(greaterThanEqual(XBRZ_COORD,size)))return;
+#endif
+    ivec2 center = clamp(XBRZ_COORD, ivec2(0), size - ivec2(1));
 
     vec4 A = FetchSource(center, ivec2(-1, -1));
     vec4 B = FetchSource(center, ivec2( 0, -1));
@@ -242,5 +280,10 @@ void main()
             info.x += 64.0;
     }
 
+#ifdef VULKAN_XBRZ_PREPROCESS
+    uvec4 value = uvec4(info);
+    packedInfo[XbrzIndex(center)] = value.x | (value.y << 8u) | (value.z << 16u) | (value.w << 24u);
+#else
     oColor = info / 255.0;
+#endif
 }

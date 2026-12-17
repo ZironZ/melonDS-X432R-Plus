@@ -95,6 +95,14 @@ void SoftRenderer3D::EnableRenderThread()
     }
 }
 
+void SoftRenderer3D::ResumeRenderThreadAfterStateIO(bool sceneValid)
+{
+    // PreSavestate reset the scanline semaphores. A failed read must release
+    // the waiting scanout without sending partially loaded geometry to the worker.
+    if (!sceneValid) FrameIdentical = true;
+    EnableRenderThread();
+}
+
 SoftRenderer3D::SoftRenderer3D(melonDS::GPU3D& gpu3D, SoftRenderer& parent) noexcept
     : Renderer3D(gpu3D), Parent(parent)
 {

@@ -65,6 +65,7 @@ void SetScreenPresentationTimingEnabled(bool enabled);
 void ResetScreenPresentationTiming();
 u64 GetScreenPresentationSwapUS();
 u32 GetScreenPresentationSwapCount();
+void RecordScreenPresentationSwap(melonDS::u64 durationUS);
 }
 
 
@@ -91,6 +92,9 @@ public:
     void osdAddMessage(unsigned int color, const char* msg);
 
     virtual void drawScreen() {}// = 0;
+    virtual void releasePresentation() {}
+    // Rendering-thread diagnostic; caller keeps the renderer/context current.
+    virtual bool capturePresentedWindow(QImage&) { return false; }
 
 private slots:
     void onScreenLayoutChanged();
@@ -112,7 +116,7 @@ protected:
     bool integerScaling;
     int screenAspectTop, screenAspectBot;
 
-    int autoScreenSizing;
+    int autoScreenSizing = screenSizing_Even;
 
     ScreenLayout layout;
     float screenMatrix[kMaxScreenTransforms][6];
@@ -151,6 +155,7 @@ protected:
     void loadConfig();
 
     virtual void setupScreenLayout();
+    std::optional<WindowInfo> nativeWindowInfo() const;
 
     void resizeEvent(QResizeEvent* event) override;
 
@@ -193,11 +198,6 @@ protected:
 private:
     void setupScreenLayout() override;
 
-    QMutex bufferLock;
-    bool hasBuffers;
-    void* topBuffer;
-    void* bottomBuffer;
-
     QImage screen[2];
     QTransform screenTrans[kMaxScreenTransforms];
 };
@@ -229,6 +229,7 @@ public:
     void transferLayout();
     // Call with this panel's GL context borrowed from the emulation thread.
     bool captureFinalDisplays(std::array<QImage, 2>& images, QString* error);
+    bool capturePresentedWindow(QImage& image) override;
 protected:
 
     qreal devicePixelRatioFromScreen() const;
@@ -245,6 +246,8 @@ private:
 
     GLuint screenVertexBuffer, screenVertexArray;
     GLuint screenTexture;
+    int cpuTextureWidth = 256;
+    int cpuTextureHeight = 192;
     GLuint screenShaderProgram;
     GLint screenShaderTransformULoc, screenShaderScreenSizeULoc;
     GLint screenShaderSharpenAmountULoc;

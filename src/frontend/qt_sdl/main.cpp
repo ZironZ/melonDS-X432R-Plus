@@ -36,6 +36,10 @@
 #include <QVector>
 #include <QCommandLineParser>
 #include <QStandardPaths>
+#ifdef BUILD_VIDEO_SETTINGS_TESTS
+#include <QTemporaryDir>
+#include <QTimer>
+#endif
 #ifndef _WIN32
 #include <QGuiApplication>
 #include <QSocketNotifier>
@@ -64,8 +68,193 @@
 #include "CLI.h"
 #include "RendererTest.h"
 
+#ifdef BUILD_VIDEO_SETTINGS_TESTS
+int RunVideoSettingsTests(MainWindow* window);
+#ifdef VULKANRENDERER_ENABLED
+int RunVulkanWindowLifecycleTests(MainWindow* window);
+#endif
+#endif
+#ifdef BUILD_NATIVE_CAPTURE_RENDERER_TESTS
+int RunNativeCaptureRendererTests();
+#ifdef VULKANRENDERER_ENABLED
+int RunVulkanRasterTests(bool captureTexturesOnly);
+int RunVulkanHighResolutionTests();
+int RunVulkanSlowdownSettingsTests();
+int RunVulkanSourceTintSettingsTests();
+int RunVulkanEnhancedEngineATests();
+int RunVulkanResolveSettingsTests();
+int RunVulkanTextureChangeTests(bool neuralOnly=false);
+int RunVulkanUpscaleTests(bool highResolution = false);
+int RunVulkanCuNNyTests();
+int RunVulkanOBJReconstructionTests();
+int RunVulkanOBJFractionalTests();
+int RunVulkanCachedOBJScaleTests();
+int RunVulkanBackdropPreparationTests();
+int RunVulkanBackdropCacheTests();
+int RunVulkanLargeConnectedOBJTests(bool native);
+int RunVulkanJoinedFractionalTests();
+int RunVulkanLargeOBJReconstructionTests();
+int RunVulkanLargeNeuralOBJNativeTests();
+int RunVulkanLargeSquareOBJTests(bool native);
+int RunVulkanArtworkRevisionReuseTests();
+int RunVulkanBackdropSceneTests();
+int RunVulkanOBJFractionalNativeTests();
+int RunVulkanOBJModelTests();
+int RunVulkanOBJNeuralMaskTests();
+int RunVulkanOBJNeuralMaskNativeTests();
+int RunVulkanOBJModelNativeTests();
+int RunVulkanBGReconstructionTests();
+int RunVulkanBGMaskTests();
+int RunVulkanBGFractionalTests();
+int RunVulkanCachedBGScaleTests();
+int RunVulkanCachedBGPlacementTests();
+int RunVulkanXBRZBGMaskPlacementTests();
+int RunVulkanBGFractionalNativeTests();
+int RunVulkanResolvedBlendNativeTests();
+int RunVulkanBackdropNativeTests();
+int RunVulkanCombinedFractionalNativeTests();
+int RunVulkanBGNeuralMaskNativeTests();
+int RunVulkanArtworkModelTests();
+int RunVulkanTiledNativeLayerTests();
+int RunVulkanNativeLayerUpscaleTests(bool strict);
+int RunVulkanNativeLayerModelTests(bool strict);
+int RunVulkanNative3DResolveTests(bool strict);
+int RunVulkanNativeSceneTests();
+int RunVulkanHybridTests(bool strict);
+int RunVulkanHybridSettingsTests();
+int RunVulkanPostprocessingTests();
+int RunVulkanGuestCaptureTests();
+int RunVulkanCaptureCompanionTests();
+int RunVulkanScanoutTests();
+int RunRendererClockProbe(int argc,char** argv);
+int RunVulkanExpandedRasterTests();
+int RunVulkanWideCutoutTests();
+int RunVulkanWidePresentationTests();
+int RunVulkanWideFrameIntegrationTests();
+int RunVulkanOrdinaryLayerTests();
+int RunVulkanNeuralLayerNativeTests();
+int RunVulkanScanoutOrdinaryLayerTests();
+int RunVulkanWideOBJReconstructionTests();
+int RunVulkanWideConnectedOBJTests(bool native);
+int RunVulkanXBRZMaskTests();
+int RunVulkanXBRZOBJMaskTests();
+int RunVulkanXBRZOBJMaskFractionalTests();
+int RunVulkanXBRZOBJMaskNativeTests(bool,bool);
+int RunVulkanXBRZArtworkTests();
+int RunVulkanSplineArtworkTests();
+int RunVulkanSplineMaskTests();
+int RunVulkanSimpleMaskTests();
+int RunVulkanNativeArtworkRGBTests();
+int RunVulkanBackgroundRGBRoleTests();
+int RunVulkanPremultipliedArtworkTests();
+int RunVulkanPremultipliedOBJFractionalTests();
+int RunVulkanPremultipliedOBJTests(bool strictBinary);
+int RunVulkanPremultipliedBGTests(bool strictBinary);
+int RunVulkanSharedArtworkSettingsTests(bool cachedRGB,bool background,bool premultipliedRGB=false,melonDS::u32 scale=2,bool mixed=false,bool companion=false,bool nnediRGB=false,bool bgBlendOrdinary=false,bool highRes=false,bool affineBGMask=false);
+int RunVulkanHighResSceneSettingsTests();
+int RunVulkanHighResLiveSettingsTests();
+int RunVulkanSharedOrdinaryNNEDISettingsTests();
+int RunVulkanSharedCompanionTextSettingsTests();
+int RunVulkanSharedBGBlendOrdinarySettingsTests();
+int RunVulkanSharedAffineBGEdgeSettingsTests();
+int RunVulkanSharedHighScaleArtworkSettingsTests();
+int RunVulkanResolvedOBJTests();
+int RunVulkanResolvedOBJSceneTests(bool effects=false,bool backgroundBlend=false,bool live3D=false);
+int RunVulkanMaskedEdgeSmoothingTests();
+int RunVulkanMaskedBGSmoothingTests();
+int RunVulkanCombinedEdgeSmoothingTests();
+int RunVulkanAffineBGEdgeSmoothingTests();
+int RunVulkanCompleteNativeStackTests();
+int RunVulkanHybridCleanLegacyTests();
+int RunVulkanCleanLegacySettingsTests();
+int RunVulkanNativeStackSettingsTests();
+int RunVulkanNativeForegroundSettingsTests();
+int RunVulkanNative3DProducerSettingsTests();
+int RunVulkanSharedLiveOBJSettingsTests();
+int RunVulkanHybridHighScaleTests();
+int RunVulkanHybridLateOrdinaryTests();
+int RunVulkanOverlayTests();
+int RunVulkanOverlayDebugTintTests();
+int RunVulkanRawUnderlayTests(bool strict,bool singleChannel=false);
+int RunVulkanRawUnderlaySettingsTests();
+int RunVulkanOverlaySettingsTests();
+int RunVulkanOBJSuperSamplingTests();
+int RunVulkanMaterialOBJCompositionTests();
+int RunVulkanHybridMaterialSettingsTests();
+int RunVulkanBitmapOBJStackTests();
+int RunVulkanScanoutBitmapOBJStackTests();
+int RunVulkanCapturedUISettingsTests();
+int RunVulkanScanoutCapturedUISettingsTests();
+int RunVulkanCapturedUITransportTests();
+int RunVulkanCapturedOBJUISettingsTests();
+int RunVulkanScanoutCapturedOBJUISettingsTests();
+int RunVulkanCapturedOBJUITransportTests();
+int RunVulkanHybridPremultipliedBlendSettingsTests();
+int RunVulkanSimpleOBJMaskTests();
+int RunVulkanSimpleOBJMaskNativeTests();
+int RunVulkanSimpleBGMaskNativeTests();
+int RunVulkanSplineOBJMaskTests();
+int RunVulkanSplineOBJMaskNativeTests();
+int RunVulkanSplineBGMaskNativeTests();
+int RunVulkanXBRZOBJTests();
+int RunVulkanSplineOBJTests();
+int RunVulkanSplineOBJNativeTests();
+int RunVulkanXBRZBGNativeTests();
+int RunVulkanXBRZBGMaskNativeTests(bool,bool);
+int RunVulkanXBRZOBJNativeTests();
+int RunVulkanBGContourNativeTests();
+int RunVulkanBGModelNativeTests();
+int RunVulkanSplineBGNativeTests();
+int RunVulkanNeuralBGNativeTests();
+int RunVulkanOBJReconstructionNativeTests();
+int RunVulkanLayersTests();
+int RunVulkanOBJSourceTests();
+int RunVulkanFilteredOBJTests(bool exact = false);
+int RunVulkanFilteredOBJNativeTests();
+int RunVulkanConnectedOBJTests(bool native = false, bool assemblies = false);
+int RunVulkanNestedOBJTests();
+int BenchmarkVulkanConnectedOBJ(int mode = 0);
+int RunVulkanBitmapTests();
+int RunVulkanFilteredBGTests(bool fractional = false,melonDS::u32 onlyScale=0);
+int RunVulkanFilteredBGNativeTests();
+int RunVulkanTextBGTests(bool connectedSeams = false, bool exact = true);
+int RunVulkanTextBGNativeTests();
+int RunVulkanBitmapNativeTests();
+int RunVulkanLargeBitmapNativeTests();
+int RunVulkanTiledBGNativeTests();
+int RunVulkanOBJTimingTests();
+int RunVulkanOBJMosaicTests();
+int RunVulkanOBJWindowTests();
+int RunVulkanTextureCacheTests();
+int RunVulkanCaptureInputLifetimeTests();
+int RunVulkanTextureInsetTests();
+int RunVulkanWindowHistoryTests(int qualification=0);
+int RunVulkanWindowHistoryEncodingTests(int qualification=0);
+int RunVulkanTextureMipTests(bool strictMulticolor);
+int RunVulkanTextureAlphaMipTests(int mode);
+int RunVulkanConnectedTextureTests(int diagnosticContextScale,bool legacy=false);
+int RunVulkanDeferredTextureTests();
+int RunVulkanDynamicCuNNyTests();
+int RunVulkanTextureModelTests(int alphaMode=0,bool padTransparentRGB=true);
+int RunVulkanTextureModelCacheTests();
+int RunVulkanTextureAlphaCacheTests();
+int RunVulkanTextureXbrzAlphaCacheTests();
+int RunVulkanTextureNeuralAlphaCacheTests();
+int RunVulkanScalarAlphaTests();
+int RunVulkanTextureScalingTests(bool exact);
+int RunVulkanBGMosaicTests();
+int RunVulkanWindowTests();
+int RunVulkanWindowIntervalTests();
+int RunVulkanWindowSharpenTests(int mode=0);
+int RunVulkanWindowMinificationDiagnostic();
+int RunVulkanTexture2DTests();
+int RunVulkanWindowEncodingTests(int mode=0);
+#endif
+#endif
 #ifdef BUILD_GL_LIFETIME_TESTS
-int RunGLRendererLifetimeTests();
+int RunGLRendererLifetimeTests(bool checkpointOnly);
+int RunLCDRouteTests(int api, bool partial = false);
+int RunGLScreenShaderTests();
 #endif
 #ifdef BUILD_JIT_TESTS
 int RunJITRegressionTests(const char* group);
@@ -341,16 +530,405 @@ int main(int argc, char** argv)
         if (!strncmp(argv[i], "--test-jit-regressions=", 23))
             return RunJITRegressionTests(argv[i] + 23);
 #endif
+#ifdef BUILD_NATIVE_CAPTURE_RENDERER_TESTS
+    for (int i = 1; i < argc; ++i)
+    {
+        if (!strcmp(argv[i], "--test-native-capture"))
+            return RunNativeCaptureRendererTests();
+#ifdef VULKANRENDERER_ENABLED
+        if (!strcmp(argv[i], "--test-vulkan-raster"))
+            return RunVulkanRasterTests(false);
+        if (!strcmp(argv[i], "--test-vulkan-source-tint-settings"))return RunVulkanSourceTintSettingsTests();
+        if (!strcmp(argv[i], "--test-vulkan-slowdown-settings"))return RunVulkanSlowdownSettingsTests();
+        if (!strcmp(argv[i], "--test-vulkan-high-resolution"))
+            return RunVulkanHighResolutionTests();
+        if (!strcmp(argv[i], "--test-vulkan-enhanced-engine-a"))
+            return RunVulkanEnhancedEngineATests();
+        if (!strcmp(argv[i], "--test-vulkan-resolve-settings"))
+            return RunVulkanResolveSettingsTests();
+        if (!strcmp(argv[i], "--test-vulkan-texture-changes"))
+            return RunVulkanTextureChangeTests();
+        if (!strcmp(argv[i], "--test-vulkan-texture-change-model"))
+            return RunVulkanTextureChangeTests(true);
+        if (!strcmp(argv[i], "--test-vulkan-capture-textures"))
+            return RunVulkanRasterTests(true);
+        if (!strcmp(argv[i], "--test-vulkan-upscale"))
+            return RunVulkanUpscaleTests();
+        if (!strcmp(argv[i], "--test-vulkan-high-resolution-models"))
+            return RunVulkanUpscaleTests(true);
+        if (!strcmp(argv[i], "--test-vulkan-cunny"))
+            return RunVulkanCuNNyTests();
+        if (!strcmp(argv[i], "--test-vulkan-obj-models-native"))
+            return RunVulkanOBJModelNativeTests();
+        if (!strcmp(argv[i], "--test-vulkan-obj-neural-mask"))
+            return RunVulkanOBJNeuralMaskTests();
+        if (!strcmp(argv[i], "--test-vulkan-obj-neural-mask-native"))
+            return RunVulkanOBJNeuralMaskNativeTests();
+        if (!strcmp(argv[i], "--test-vulkan-obj-models"))
+            return RunVulkanOBJModelTests();
+        if (!strcmp(argv[i], "--test-vulkan-obj-reconstruction"))
+            return RunVulkanOBJReconstructionTests();
+        if (!strcmp(argv[i], "--test-vulkan-neural-bg-native"))
+            return RunVulkanNeuralBGNativeTests();
+        if (!strcmp(argv[i], "--test-vulkan-bg-model-native"))
+            return RunVulkanBGModelNativeTests();
+        if (!strcmp(argv[i], "--test-vulkan-bg-contour-native"))
+            return RunVulkanBGContourNativeTests();
+        if (!strcmp(argv[i], "--test-vulkan-xbrz-bg-native"))
+            return RunVulkanXBRZBGNativeTests();
+        if (!strcmp(argv[i], "--test-vulkan-xbrz-obj-native"))
+            return RunVulkanXBRZOBJNativeTests();
+        if (!strcmp(argv[i], "--test-vulkan-spline-bg-native"))
+            return RunVulkanSplineBGNativeTests();
+        if (!strcmp(argv[i], "--test-vulkan-spline-obj-mask-native"))return RunVulkanSplineOBJMaskNativeTests();
+        if (!strcmp(argv[i], "--test-vulkan-spline-bg-mask-native"))return RunVulkanSplineBGMaskNativeTests();
+        if (!strcmp(argv[i], "--test-vulkan-obj-supersampling"))return RunVulkanOBJSuperSamplingTests();
+        if (!strcmp(argv[i], "--test-vulkan-shared-cached-artwork-settings"))return RunVulkanSharedArtworkSettingsTests(true,false);
+        if (!strcmp(argv[i], "--test-vulkan-shared-bg-settings"))return RunVulkanSharedArtworkSettingsTests(false,true);
+        if (!strcmp(argv[i], "--test-vulkan-shared-cached-bg-settings"))return RunVulkanSharedArtworkSettingsTests(true,true);
+        if (!strcmp(argv[i], "--test-vulkan-shared-premultiplied-artwork-settings"))return RunVulkanSharedArtworkSettingsTests(true,false,true);
+        if (!strcmp(argv[i], "--test-vulkan-shared-premultiplied-bg-settings"))return RunVulkanSharedArtworkSettingsTests(true,true,true);
+        if (!strcmp(argv[i], "--test-vulkan-shared-artwork-settings"))return RunVulkanSharedArtworkSettingsTests(false,false);
+        if (!strcmp(argv[i], "--test-vulkan-shared-high-scale-artwork-settings"))return RunVulkanSharedHighScaleArtworkSettingsTests();
+        if (!strcmp(argv[i], "--test-vulkan-resolved-obj"))return RunVulkanResolvedOBJTests();
+        if (!strcmp(argv[i], "--test-vulkan-resolved-obj-scene"))return RunVulkanResolvedOBJSceneTests();
+        if (!strcmp(argv[i], "--test-vulkan-resolved-obj-live-scene"))return RunVulkanResolvedOBJSceneTests(false,false,true);
+        if (!strcmp(argv[i], "--test-vulkan-resolved-obj-background-blend"))return RunVulkanResolvedOBJSceneTests(false,true);
+        if (!strcmp(argv[i], "--test-vulkan-resolved-obj-effects"))return RunVulkanResolvedOBJSceneTests(true);
+        if (!strcmp(argv[i], "--test-vulkan-masked-edge-smoothing"))return RunVulkanMaskedEdgeSmoothingTests();
+        if (!strcmp(argv[i], "--test-vulkan-combined-edge-smoothing"))return RunVulkanCombinedEdgeSmoothingTests();
+        if (!strcmp(argv[i], "--test-vulkan-affine-bg-edge-smoothing"))return RunVulkanAffineBGEdgeSmoothingTests();
+        if (!strcmp(argv[i], "--test-vulkan-masked-bg-smoothing"))return RunVulkanMaskedBGSmoothingTests();
+        if (!strcmp(argv[i], "--test-vulkan-complete-native-stack"))return RunVulkanCompleteNativeStackTests();
+        if (!strcmp(argv[i], "--test-vulkan-hybrid-clean-legacy"))return RunVulkanHybridCleanLegacyTests();
+        if (!strcmp(argv[i], "--test-vulkan-native-3d-producer-settings"))return RunVulkanNative3DProducerSettingsTests();
+        if (!strcmp(argv[i], "--test-vulkan-shared-live-obj-settings"))return RunVulkanSharedLiveOBJSettingsTests();
+        if (!strcmp(argv[i], "--test-vulkan-native-stack-settings"))return RunVulkanNativeStackSettingsTests();
+        if (!strcmp(argv[i], "--test-vulkan-native-foreground-settings"))return RunVulkanNativeForegroundSettingsTests();
+        if (!strcmp(argv[i], "--test-vulkan-clean-legacy-settings"))return RunVulkanCleanLegacySettingsTests();
+        if (!strcmp(argv[i], "--test-vulkan-shared-mixed-artwork-settings"))return RunVulkanSharedArtworkSettingsTests(false,false,false,2,true);
+        if (!strcmp(argv[i], "--test-vulkan-shared-ordinary-bg-settings"))return RunVulkanSharedArtworkSettingsTests(true,true,false,4,true);
+        if (!strcmp(argv[i], "--test-vulkan-shared-ordinary-nnedi-settings"))return RunVulkanSharedOrdinaryNNEDISettingsTests();
+        if (!strcmp(argv[i], "--test-vulkan-shared-bg-blend-ordinary-settings"))return RunVulkanSharedBGBlendOrdinarySettingsTests();
+        if (!strcmp(argv[i], "--test-vulkan-shared-affine-bg-edge-settings"))return RunVulkanSharedAffineBGEdgeSettingsTests();
+        if (!strcmp(argv[i], "--test-vulkan-highres-scene-settings"))return RunVulkanHighResSceneSettingsTests();
+        if (!strcmp(argv[i], "--test-vulkan-highres-live-settings"))return RunVulkanHighResLiveSettingsTests();
+        if (!strcmp(argv[i], "--test-vulkan-material-obj-composition"))return RunVulkanMaterialOBJCompositionTests();
+        if (!strcmp(argv[i], "--test-vulkan-hybrid-material-settings"))return RunVulkanHybridMaterialSettingsTests();
+        if (!strcmp(argv[i], "--test-vulkan-bitmap-obj-stack")) return RunVulkanBitmapOBJStackTests();
+        if (!strcmp(argv[i], "--test-vulkan-scanout-bitmap-obj-stack")) return RunVulkanScanoutBitmapOBJStackTests();
+        if (!strcmp(argv[i], "--test-vulkan-captured-ui-settings"))return RunVulkanCapturedUISettingsTests();
+        if (!strcmp(argv[i], "--test-vulkan-scanout-captured-ui-settings"))return RunVulkanScanoutCapturedUISettingsTests();
+        if (!strcmp(argv[i], "--test-vulkan-captured-ui-transport"))return RunVulkanCapturedUITransportTests();
+        if (!strcmp(argv[i], "--test-vulkan-captured-obj-ui-settings"))return RunVulkanCapturedOBJUISettingsTests();
+        if (!strcmp(argv[i], "--test-vulkan-scanout-captured-obj-ui-settings"))return RunVulkanScanoutCapturedOBJUISettingsTests();
+        if (!strcmp(argv[i], "--test-vulkan-captured-obj-ui-transport"))return RunVulkanCapturedOBJUITransportTests();
+        if (!strcmp(argv[i], "--test-vulkan-hybrid-premultiplied-blend-settings"))return RunVulkanHybridPremultipliedBlendSettingsTests();
+        if (!strcmp(argv[i], "--test-vulkan-shared-companion-text-settings"))return RunVulkanSharedCompanionTextSettingsTests();
+        if (!strcmp(argv[i], "--test-vulkan-hybrid-high-scale"))return RunVulkanHybridHighScaleTests();
+        if (!strcmp(argv[i], "--test-vulkan-hybrid-late-ordinary"))return RunVulkanHybridLateOrdinaryTests();
+        if (!strcmp(argv[i], "--test-vulkan-overlay"))return RunVulkanOverlayTests();
+        if (!strcmp(argv[i], "--test-vulkan-overlay-debug-tint"))return RunVulkanOverlayDebugTintTests();
+        if (!strcmp(argv[i], "--test-vulkan-raw-underlay"))return RunVulkanRawUnderlayTests(false);
+        if (!strcmp(argv[i], "--test-vulkan-raw-underlay-strict"))return RunVulkanRawUnderlayTests(true);
+        if (!strcmp(argv[i], "--test-vulkan-raw-underlay-single-channel"))return RunVulkanRawUnderlayTests(false,true);
+        if (!strcmp(argv[i], "--test-vulkan-raw-underlay-settings"))return RunVulkanRawUnderlaySettingsTests();
+        if (!strcmp(argv[i], "--test-vulkan-overlay-settings"))return RunVulkanOverlaySettingsTests();
+        if (!strcmp(argv[i], "--test-vulkan-premultiplied-obj-strict"))return RunVulkanPremultipliedOBJTests(true);
+        if (!strcmp(argv[i], "--test-vulkan-premultiplied-bg-strict"))return RunVulkanPremultipliedBGTests(true);
+        if (!strcmp(argv[i], "--test-vulkan-premultiplied-obj"))return RunVulkanPremultipliedOBJTests(false);
+        if (!strcmp(argv[i], "--test-vulkan-premultiplied-bg"))return RunVulkanPremultipliedBGTests(false);
+        if (!strcmp(argv[i], "--test-vulkan-premultiplied-obj-material-strict"))return RunVulkanPremultipliedOBJFractionalTests();
+        if (!strcmp(argv[i], "--test-vulkan-premultiplied-obj-fractional"))return RunVulkanPremultipliedOBJFractionalTests();
+        if (!strcmp(argv[i], "--test-vulkan-premultiplied-artwork"))return RunVulkanPremultipliedArtworkTests();
+        if (!strcmp(argv[i], "--test-vulkan-native-artwork-rgb"))return RunVulkanNativeArtworkRGBTests();
+        if (!strcmp(argv[i], "--test-vulkan-bg-rgb-roles"))return RunVulkanBackgroundRGBRoleTests();
+        if (!strcmp(argv[i], "--test-vulkan-simple-masks"))return RunVulkanSimpleMaskTests();
+        if (!strcmp(argv[i], "--test-vulkan-simple-obj-masks"))return RunVulkanSimpleOBJMaskTests();
+        if (!strcmp(argv[i], "--test-vulkan-simple-obj-mask-native"))return RunVulkanSimpleOBJMaskNativeTests();
+        if (!strcmp(argv[i], "--test-vulkan-simple-bg-mask-native"))return RunVulkanSimpleBGMaskNativeTests();
+        if (!strcmp(argv[i], "--test-vulkan-spline-masks"))return RunVulkanSplineMaskTests();
+        if (!strcmp(argv[i], "--test-vulkan-spline-obj-masks"))return RunVulkanSplineOBJMaskTests();
+        if (!strcmp(argv[i], "--test-vulkan-spline-artwork"))
+            return RunVulkanSplineArtworkTests();
+        if (!strcmp(argv[i], "--test-vulkan-xbrz-artwork"))
+            return RunVulkanXBRZArtworkTests();
+        if (!strcmp(argv[i], "--test-vulkan-spline-obj-native"))
+            return RunVulkanSplineOBJNativeTests();
+        if (!strcmp(argv[i], "--test-vulkan-spline-obj"))
+            return RunVulkanSplineOBJTests();
+        if (!strcmp(argv[i], "--test-vulkan-xbrz-obj"))
+            return RunVulkanXBRZOBJTests();
+        if (!strcmp(argv[i], "--test-vulkan-xbrz-obj-mask-native"))return RunVulkanXBRZOBJMaskNativeTests(false,false);
+        if (!strcmp(argv[i], "--test-vulkan-xbrz-obj-mask-fractional-native"))return RunVulkanXBRZOBJMaskNativeTests(false,true);
+        if (!strcmp(argv[i], "--test-vulkan-xbrz-large-obj-mask-native"))return RunVulkanXBRZOBJMaskNativeTests(true,false);
+        if (!strcmp(argv[i], "--test-vulkan-xbrz-large-obj-mask-fractional-native"))return RunVulkanXBRZOBJMaskNativeTests(true,true);
+        if (!strcmp(argv[i], "--test-vulkan-xbrz-bg-mask-native"))return RunVulkanXBRZBGMaskNativeTests(false,false);
+        if (!strcmp(argv[i], "--test-vulkan-xbrz-bg-mask-fractional-native"))return RunVulkanXBRZBGMaskNativeTests(false,true);
+        if (!strcmp(argv[i], "--test-vulkan-xbrz-text-mask-native"))return RunVulkanXBRZBGMaskNativeTests(true,false);
+        if (!strcmp(argv[i], "--test-vulkan-xbrz-text-mask-fractional-native"))return RunVulkanXBRZBGMaskNativeTests(true,true);
+        if (!strcmp(argv[i], "--test-vulkan-xbrz-obj-mask-fractional"))return RunVulkanXBRZOBJMaskFractionalTests();
+        if (!strcmp(argv[i], "--test-vulkan-xbrz-masks"))return RunVulkanXBRZMaskTests();
+        if (!strcmp(argv[i], "--test-vulkan-xbrz-obj-masks"))return RunVulkanXBRZOBJMaskTests();
+        if (!strcmp(argv[i], "--test-vulkan-ordinary-layers")) return RunVulkanOrdinaryLayerTests();
+        if (!strcmp(argv[i], "--test-vulkan-native-3d-resolve")) return RunVulkanNative3DResolveTests(true);
+        if (!strcmp(argv[i], "--test-vulkan-native-scene")) return RunVulkanNativeSceneTests();
+        if (!strcmp(argv[i], "--test-vulkan-hybrid")) return RunVulkanHybridTests(false);
+        if (!strcmp(argv[i], "--test-vulkan-hybrid-strict")) return RunVulkanHybridTests(true);
+        if (!strcmp(argv[i], "--test-vulkan-hybrid-settings")) return RunVulkanHybridSettingsTests();
+        if (!strcmp(argv[i], "--test-vulkan-gpu-scanout")) return RunVulkanScanoutTests();
+        if (!strcmp(argv[i], "--test-vulkan-guest-capture")) return RunVulkanGuestCaptureTests();
+        if (!strcmp(argv[i], "--test-vulkan-scanout-guest-capture")) return RunVulkanGuestCaptureTests();
+        if (!strcmp(argv[i], "--test-vulkan-scanout-capture-companion")) return RunVulkanCaptureCompanionTests();
+        if (!strcmp(argv[i], "--test-vulkan-postprocessing")) return RunVulkanPostprocessingTests();
+        if (!strcmp(argv[i], "--test-renderer-clocks")) return RunRendererClockProbe(argc-i-1,argv+i+1);
+        if (!strcmp(argv[i], "--test-vulkan-expanded-raster")) return RunVulkanExpandedRasterTests();
+        if (!strcmp(argv[i], "--test-vulkan-wide-cutout")) return RunVulkanWideCutoutTests();
+        if (!strcmp(argv[i], "--test-vulkan-wide-presentation")) return RunVulkanWidePresentationTests();
+        if (!strcmp(argv[i], "--test-vulkan-wide-frame")) return RunVulkanWideFrameIntegrationTests();
+        if (!strcmp(argv[i], "--test-vulkan-native-3d-resolve-qualification")) return RunVulkanNative3DResolveTests(false);
+        if (!strcmp(argv[i], "--test-vulkan-tiled-native-layers")) return RunVulkanTiledNativeLayerTests();
+        if (!strcmp(argv[i], "--test-vulkan-native-layer-upscale-qualification")) return RunVulkanNativeLayerUpscaleTests(false);
+        if (!strcmp(argv[i], "--test-vulkan-native-layer-upscale"))return RunVulkanNativeLayerUpscaleTests(true);
+        if (!strcmp(argv[i], "--test-vulkan-native-layer-models-qualification"))return RunVulkanNativeLayerModelTests(false);
+        if (!strcmp(argv[i], "--test-vulkan-native-layer-models"))return RunVulkanNativeLayerModelTests(true);
+        if (!strcmp(argv[i], "--test-vulkan-neural-layer-native"))return RunVulkanNeuralLayerNativeTests();
+        if (!strcmp(argv[i], "--test-vulkan-scanout-ordinary-layers"))return RunVulkanScanoutOrdinaryLayerTests();
+        if (!strcmp(argv[i], "--test-vulkan-wide-obj-reconstruction"))return RunVulkanWideOBJReconstructionTests();
+        if (!strcmp(argv[i], "--test-vulkan-wide-connected-obj"))return RunVulkanWideConnectedOBJTests(false);
+        if (!strcmp(argv[i], "--test-vulkan-wide-connected-obj-native"))return RunVulkanWideConnectedOBJTests(true);
+        if (!strcmp(argv[i], "--test-vulkan-artwork-models"))
+            return RunVulkanArtworkModelTests();
+        if (!strcmp(argv[i], "--test-vulkan-bg-neural-mask-native"))
+            return RunVulkanBGNeuralMaskNativeTests();
+        if (!strcmp(argv[i], "--test-vulkan-bg-fractional-native"))
+            return RunVulkanBGFractionalNativeTests();
+        if (!strcmp(argv[i], "--test-vulkan-backdrop-native"))
+            return RunVulkanBackdropNativeTests();
+        if (!strcmp(argv[i], "--test-vulkan-combined-fractional-native"))
+            return RunVulkanCombinedFractionalNativeTests();
+        if (!strcmp(argv[i], "--test-vulkan-resolved-bg-blend-native"))
+            return RunVulkanResolvedBlendNativeTests();
+        if (!strcmp(argv[i], "--test-vulkan-xbrz-bg-mask-placement"))
+            return RunVulkanXBRZBGMaskPlacementTests();
+        if (!strcmp(argv[i], "--test-vulkan-cached-bg-placement"))
+            return RunVulkanCachedBGPlacementTests();
+        if (!strcmp(argv[i], "--test-vulkan-cached-bg-scale"))
+            return RunVulkanCachedBGScaleTests();
+        if (!strcmp(argv[i], "--test-vulkan-bg-fractional"))
+            return RunVulkanBGFractionalTests();
+        if (!strcmp(argv[i], "--test-vulkan-cached-obj-scale"))
+            return RunVulkanCachedOBJScaleTests();
+        if (!strcmp(argv[i], "--test-vulkan-obj-fractional"))
+            return RunVulkanOBJFractionalTests();
+        if (!strcmp(argv[i], "--test-vulkan-backdrop-preparation"))
+            return RunVulkanBackdropPreparationTests();
+        if (!strcmp(argv[i], "--test-vulkan-large-connected-obj"))
+            return RunVulkanLargeConnectedOBJTests(false);
+        if (!strcmp(argv[i], "--test-vulkan-large-obj-reconstruction"))
+            return RunVulkanLargeOBJReconstructionTests();
+        if (!strcmp(argv[i], "--test-vulkan-large-neural-obj-native"))
+            return RunVulkanLargeNeuralOBJNativeTests();
+        if (!strcmp(argv[i], "--test-vulkan-large-square-obj"))
+            return RunVulkanLargeSquareOBJTests(false);
+        if (!strcmp(argv[i], "--test-vulkan-artwork-revision-reuse"))
+            return RunVulkanArtworkRevisionReuseTests();
+        if (!strcmp(argv[i], "--test-vulkan-large-square-obj-native"))
+            return RunVulkanLargeSquareOBJTests(true);
+        if (!strcmp(argv[i], "--test-vulkan-joined-fractional"))
+            return RunVulkanJoinedFractionalTests();
+        if (!strcmp(argv[i], "--test-vulkan-large-connected-obj-native"))
+            return RunVulkanLargeConnectedOBJTests(true);
+        if (!strcmp(argv[i], "--test-vulkan-backdrop-cache"))
+            return RunVulkanBackdropCacheTests();
+        if (!strcmp(argv[i], "--test-vulkan-backdrop-scenes"))
+            return RunVulkanBackdropSceneTests();
+        if (!strcmp(argv[i], "--test-vulkan-obj-fractional-native"))
+            return RunVulkanOBJFractionalNativeTests();
+        if (!strcmp(argv[i], "--test-vulkan-bg-mask"))
+            return RunVulkanBGMaskTests();
+        if (!strcmp(argv[i], "--test-vulkan-bg-reconstruction"))
+            return RunVulkanBGReconstructionTests();
+        if (!strcmp(argv[i], "--test-vulkan-obj-reconstruction-native"))
+            return RunVulkanOBJReconstructionNativeTests();
+        if (!strcmp(argv[i], "--test-vulkan-layers"))
+            return RunVulkanLayersTests();
+        if (!strcmp(argv[i], "--test-vulkan-obj-sources"))
+            return RunVulkanOBJSourceTests();
+        if (!strcmp(argv[i], "--test-vulkan-filtered-obj"))
+            return RunVulkanFilteredOBJTests();
+        if (!strcmp(argv[i], "--test-vulkan-filtered-obj-exact"))
+            return RunVulkanFilteredOBJTests(true);
+        if (!strcmp(argv[i], "--test-vulkan-filtered-obj-native"))
+            return RunVulkanFilteredOBJNativeTests();
+        if (!strcmp(argv[i], "--test-vulkan-connected-obj"))
+            return RunVulkanConnectedOBJTests();
+        if (!strcmp(argv[i], "--test-vulkan-connected-obj-native"))
+            return RunVulkanConnectedOBJTests(true);
+        if (!strcmp(argv[i], "--test-vulkan-sprite-assemblies"))
+            return RunVulkanConnectedOBJTests(false,true);
+        if (!strcmp(argv[i], "--test-vulkan-sprite-assemblies-native"))
+            return RunVulkanConnectedOBJTests(true,true);
+        if (!strcmp(argv[i], "--test-vulkan-nested-obj"))
+            return RunVulkanNestedOBJTests();
+        if (!strcmp(argv[i], "--benchmark-vulkan-connected-obj"))
+            return BenchmarkVulkanConnectedOBJ();
+        if (!strcmp(argv[i], "--benchmark-vulkan-sprite-assemblies"))
+            return BenchmarkVulkanConnectedOBJ(1);
+        if (!strcmp(argv[i], "--benchmark-vulkan-nested-obj"))
+            return BenchmarkVulkanConnectedOBJ(2);
+        if (!strcmp(argv[i], "--test-vulkan-bitmaps"))
+            return RunVulkanBitmapTests();
+        if (!strcmp(argv[i], "--test-vulkan-filtered-bg"))
+            return RunVulkanFilteredBGTests();
+        if (!strcmp(argv[i], "--test-vulkan-filtered-bg-3x"))
+            return RunVulkanFilteredBGTests(true);
+        if (!strcmp(argv[i], "--test-vulkan-filtered-bg-8x"))return RunVulkanFilteredBGTests(false,8);
+        if (!strcmp(argv[i], "--test-vulkan-filtered-bg-native"))
+            return RunVulkanFilteredBGNativeTests();
+        if (!strcmp(argv[i], "--test-vulkan-text-bg"))
+            return RunVulkanTextBGTests();
+        if (!strcmp(argv[i], "--test-vulkan-connected-bg"))
+            return RunVulkanTextBGTests(true,false);
+        if (!strcmp(argv[i], "--test-vulkan-connected-bg-exact"))
+            return RunVulkanTextBGTests(true);
+        if (!strcmp(argv[i], "--test-vulkan-text-bg-native"))
+            return RunVulkanTextBGNativeTests();
+        if (!strcmp(argv[i], "--test-vulkan-bitmap-native"))
+            return RunVulkanBitmapNativeTests();
+        if (!strcmp(argv[i], "--test-vulkan-large-bitmap-native"))
+            return RunVulkanLargeBitmapNativeTests();
+        if (!strcmp(argv[i], "--test-vulkan-tiled-bg-native"))
+            return RunVulkanTiledBGNativeTests();
+        if (!strcmp(argv[i], "--test-vulkan-obj-timing"))
+            return RunVulkanOBJTimingTests();
+        if (!strcmp(argv[i], "--test-vulkan-obj-mosaic"))
+            return RunVulkanOBJMosaicTests();
+        if (!strcmp(argv[i], "--test-vulkan-obj-window"))
+            return RunVulkanOBJWindowTests();
+        if (!strcmp(argv[i], "--test-vulkan-texture-inset"))
+            return RunVulkanTextureInsetTests();
+        if (!strcmp(argv[i], "--test-vulkan-window-history"))
+            return RunVulkanWindowHistoryTests();
+        if (!strcmp(argv[i], "--diagnose-vulkan-window-combined-effects"))return RunVulkanWindowHistoryTests(2);
+        if (!strcmp(argv[i], "--test-vulkan-window-combined-effects"))return RunVulkanWindowHistoryTests(1);
+        if (!strcmp(argv[i], "--test-vulkan-window-history-encoding"))
+            return RunVulkanWindowHistoryEncodingTests();
+        if (!strcmp(argv[i], "--test-vulkan-window-combined-encoding"))return RunVulkanWindowHistoryEncodingTests(1);
+        if (!strcmp(argv[i], "--diagnose-vulkan-window-combined-encoding"))return RunVulkanWindowHistoryEncodingTests(2);
+        if (!strcmp(argv[i], "--test-vulkan-texture-mips"))
+            return RunVulkanTextureMipTests(false);
+        if (!strcmp(argv[i], "--test-vulkan-native-alpha-mips"))
+            return RunVulkanTextureAlphaMipTests(0);
+        if (!strcmp(argv[i], "--test-vulkan-scaled-alpha-mips"))
+            return RunVulkanTextureAlphaMipTests(1);
+        if (!strcmp(argv[i], "--test-vulkan-atlas-crops"))
+            return RunVulkanTextureAlphaMipTests(2);
+        if (!strcmp(argv[i], "--diagnose-vulkan-connected-context-3x"))
+            return RunVulkanConnectedTextureTests(3);
+        if (!strcmp(argv[i], "--diagnose-vulkan-connected-context-4x"))
+            return RunVulkanConnectedTextureTests(4);
+        if (!strcmp(argv[i], "--test-vulkan-connected-textures"))
+            return RunVulkanConnectedTextureTests(0);
+        if (!strcmp(argv[i], "--test-vulkan-legacy-connected-textures"))return RunVulkanConnectedTextureTests(0,true);
+        if (!strcmp(argv[i], "--test-vulkan-texture-margins"))
+            return RunVulkanTextureAlphaMipTests(4);
+        if (!strcmp(argv[i], "--test-vulkan-source-mips-no-alpha"))
+            return RunVulkanTextureAlphaMipTests(5);
+        if (!strcmp(argv[i], "--test-vulkan-source-mips"))
+            return RunVulkanTextureAlphaMipTests(3);
+        if (!strcmp(argv[i], "--test-vulkan-source-mip-overrides"))return RunVulkanTextureAlphaMipTests(6);
+        if (!strcmp(argv[i], "--diagnose-vulkan-cropped-source-mips-strict"))return RunVulkanTextureAlphaMipTests(13);
+        if (!strcmp(argv[i], "--diagnose-vulkan-unpadded-texture-strict"))return RunVulkanTextureAlphaMipTests(14);
+        if (!strcmp(argv[i], "--test-vulkan-cropped-source-mips"))return RunVulkanTextureAlphaMipTests(7);
+        if (!strcmp(argv[i], "--test-vulkan-many-atlas-variants"))return RunVulkanTextureAlphaMipTests(8);
+        if (!strcmp(argv[i], "--test-vulkan-native-texture-filter"))return RunVulkanTextureAlphaMipTests(9);
+        if (!strcmp(argv[i], "--test-vulkan-legacy-texture-alpha"))return RunVulkanTextureAlphaMipTests(10);
+        if (!strcmp(argv[i], "--test-vulkan-legacy-alpha-mip-fallback"))return RunVulkanTextureAlphaMipTests(11);
+        if (!strcmp(argv[i], "--test-vulkan-legacy-source-mip-fallback"))return RunVulkanTextureAlphaMipTests(12);
+        if (!strcmp(argv[i], "--test-vulkan-texture-unpadded-models"))
+            return RunVulkanTextureModelTests(0,false);
+        if (!strcmp(argv[i], "--diagnose-vulkan-texture-mips-multicolor"))
+            return RunVulkanTextureMipTests(true);
+        if (!strcmp(argv[i], "--test-vulkan-dynamic-cunny"))
+            return RunVulkanDynamicCuNNyTests();
+        if (!strcmp(argv[i], "--test-vulkan-scalar-alpha"))
+            return RunVulkanScalarAlphaTests();
+        if (!strcmp(argv[i], "--test-vulkan-texture-neural-alpha-cache"))
+            return RunVulkanTextureNeuralAlphaCacheTests();
+        if (!strcmp(argv[i], "--test-vulkan-texture-neural-alpha"))
+            return RunVulkanTextureModelTests(2);
+        if (!strcmp(argv[i], "--test-vulkan-texture-xbrz-alpha-cache"))
+            return RunVulkanTextureXbrzAlphaCacheTests();
+        if (!strcmp(argv[i], "--test-vulkan-texture-xbrz-alpha"))
+            return RunVulkanTextureModelTests(3);
+        if (!strcmp(argv[i], "--test-vulkan-texture-alpha-cache"))
+            return RunVulkanTextureAlphaCacheTests();
+        if (!strcmp(argv[i], "--test-vulkan-texture-spline-alpha"))
+            return RunVulkanTextureModelTests(true);
+        if (!strcmp(argv[i], "--test-vulkan-texture-models"))
+            return RunVulkanTextureModelTests();
+        if (!strcmp(argv[i], "--test-vulkan-texture-model-cache"))
+            return RunVulkanTextureModelCacheTests();
+        if (!strcmp(argv[i], "--test-vulkan-texture-cache"))
+            return RunVulkanTextureCacheTests();
+        if (!strcmp(argv[i], "--test-vulkan-capture-input-lifetime"))
+            return RunVulkanCaptureInputLifetimeTests();
+        if (!strcmp(argv[i], "--test-vulkan-deferred-textures"))
+            return RunVulkanDeferredTextureTests();
+        if (!strcmp(argv[i], "--test-vulkan-texture-scaling"))
+            return RunVulkanTextureScalingTests(false);
+        if (!strcmp(argv[i], "--test-vulkan-texture-scaling-exact"))
+            return RunVulkanTextureScalingTests(true);
+        if (!strcmp(argv[i], "--test-vulkan-bg-mosaic"))
+            return RunVulkanBGMosaicTests();
+        if (!strcmp(argv[i], "--test-vulkan-window-intervals"))return RunVulkanWindowIntervalTests();
+        if (!strcmp(argv[i], "--test-vulkan-window"))
+            return RunVulkanWindowTests();
+        if (!strcmp(argv[i], "--test-vulkan-window-sharpen"))return RunVulkanWindowSharpenTests();
+        if (!strcmp(argv[i], "--diagnose-vulkan-window-minification"))return RunVulkanWindowMinificationDiagnostic();
+        if (!strcmp(argv[i], "--diagnose-vulkan-window-linear-sharpen"))return RunVulkanWindowSharpenTests(1);
+        if (!strcmp(argv[i], "--test-vulkan-window-linear-sharpen"))return RunVulkanWindowSharpenTests(2);
+        if (!strcmp(argv[i], "--test-vulkan-window-fractional-nearest-sharpen"))return RunVulkanWindowSharpenTests(5);
+        if (!strcmp(argv[i], "--test-vulkan-window-fractional-sharpen"))return RunVulkanWindowSharpenTests(4);
+        if (!strcmp(argv[i], "--diagnose-vulkan-window-fractional-sharpen"))return RunVulkanWindowSharpenTests(3);
+        if (!strcmp(argv[i], "--test-vulkan-texture-2d"))return RunVulkanTexture2DTests();
+        if (!strcmp(argv[i], "--test-vulkan-window-encoding"))return RunVulkanWindowEncodingTests();
+        if (!strcmp(argv[i], "--test-vulkan-window-linear-encoding"))return RunVulkanWindowEncodingTests(1);
+        if (!strcmp(argv[i], "--diagnose-vulkan-window-linear-encoding"))return RunVulkanWindowEncodingTests(2);
+#endif
+    }
+#endif
     MelonApplication melon(argc, argv);
 #ifdef BUILD_GL_LIFETIME_TESTS
     // The synthetic lifetime test needs Qt and a GL context, but no user config,
     // ROM, audio device, or emulator window.
+    if (melon.arguments().contains("--test-lcd-partial-classic")) return RunLCDRouteTests(1, true);
+    if (melon.arguments().contains("--test-lcd-partial-compute")) return RunLCDRouteTests(2, true);
+    if (melon.arguments().contains("--test-lcd-partial-vulkan")) return RunLCDRouteTests(3, true);
+    if (melon.arguments().contains("--test-lcd-routes-classic")) return RunLCDRouteTests(1);
+    if (melon.arguments().contains("--test-lcd-routes-compute")) return RunLCDRouteTests(2);
+    if (melon.arguments().contains("--test-lcd-routes-vulkan")) return RunLCDRouteTests(3);
     if (melon.arguments().contains("--test-gl-lifetime"))
-        return RunGLRendererLifetimeTests();
+        return RunGLRendererLifetimeTests(false);
+    if (melon.arguments().contains("--test-checkpoint-feedback"))
+        return RunGLRendererLifetimeTests(true);
+    if (melon.arguments().contains("--test-gl-screen-shader"))
+        return RunGLScreenShaderTests();
 #endif
     pathInit();
 
     CLI::CommandLineOptions* options = CLI::ManageArgs(melon);
+#ifdef BUILD_VIDEO_SETTINGS_TESTS
+    std::unique_ptr<QTemporaryDir> videoSettingsDirectory;
+    if (options->videoSettingsTest || options->vulkanWindowLifecycleTest)
+    {
+        videoSettingsDirectory = std::make_unique<QTemporaryDir>();
+        if (!videoSettingsDirectory->isValid())
+            return 1;
+        emuDirectory = videoSettingsDirectory->path();
+    }
+#endif
 
     // http://stackoverflow.com/questions/14543333/joystick-wont-work-using-sdl
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
@@ -389,6 +967,17 @@ int main(int argc, char** argv)
                               "melonDS",
                               "Unable to write to config.\nPlease check the write permissions of the folder you placed melonDS in.");
 
+#ifdef BUILD_VIDEO_SETTINGS_TESTS
+    if (options->videoSettingsTest || options->vulkanWindowLifecycleTest)
+    {
+        auto cfg = Config::GetGlobalTable();
+        cfg.SetInt("3D.Renderer", qEnvironmentVariableIsSet("MELONDS_TEST_NO_VULKAN")
+            ? renderer3D_Vulkan : renderer3D_Software);
+        cfg.SetInt("3D.GL.WidescreenWidth", 256);
+        cfg.SetInt("3D.GL.WidescreenHeight", 192);
+        cfg.SetBool("3D.GL.WidescreenCustom", false);
+    }
+#endif
     WideMelon::Configure(Config::GetGlobalTable().GetInt("3D.GL.WidescreenWidth"),
         Config::GetGlobalTable().GetInt("3D.GL.WidescreenDisplay"),
         Config::GetGlobalTable().GetInt("3D.GL.WidescreenHeight"),
@@ -401,7 +990,8 @@ int main(int argc, char** argv)
         Config::GetGlobalTable().GetInt("3D.GL.WidescreenMethod"),
         Config::GetGlobalTable().GetInt("3D.GL.WidescreenPatchAspectWidth"),
         Config::GetGlobalTable().GetInt("3D.GL.WidescreenPatchAspectHeight"),
-        Config::GetGlobalTable().GetBool("3D.GL.WidescreenGameFixes"));
+        Config::GetGlobalTable().GetBool("3D.GL.WidescreenGameFixes"),
+        Config::GetGlobalTable().GetBool("3D.GL.WidescreenLoadWiderMaps"));
 
     camStarted[0] = false;
     camStarted[1] = false;
@@ -430,6 +1020,23 @@ int main(int argc, char** argv)
     NetInit();
 
     createEmuInstance();
+
+#ifdef BUILD_VIDEO_SETTINGS_TESTS
+    if (options->videoSettingsTest || options->vulkanWindowLifecycleTest)
+    {
+        QTimer::singleShot(0, [&melon, options] {
+            int result;
+#ifdef VULKANRENDERER_ENABLED
+            if (options->vulkanWindowLifecycleTest)
+                result = RunVulkanWindowLifecycleTests(emuInstances[0]->getMainWindow());
+            else
+#endif
+                result = RunVideoSettingsTests(emuInstances[0]->getMainWindow());
+            deleteAllEmuInstances();
+            melon.exit(result);
+        });
+    }
+#endif
 
     RendererTestRunner* rendererTest = nullptr;
     if (options->rendererTestPath.has_value())

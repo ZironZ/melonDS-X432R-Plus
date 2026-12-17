@@ -6,6 +6,7 @@
 #include "OpenGLSupport.h"
 #include "RendererSettings.h"
 
+#include <array>
 #include <string>
 #include <vector>
 
@@ -21,9 +22,19 @@ public:
     TexcacheOpenGLLoader(bool compute) : IsCompute(compute), PreferredOutput(outputFmt_RGB6A5) {}
     ~TexcacheOpenGLLoader();
 
+    // Logical bytes of intermediate GL textures, excluding finished layers.
+    struct WorkspaceStats
+    {
+        u64 ActiveBytes = 0, IdleBytes = 0, PeakBytes = 0;
+        u64 Created = 0, Reused = 0, Released = 0, Failed = 0;
+    };
+    const WorkspaceStats& GetWorkspaceStats() const { return ScratchStats; }
+    void AdvanceWorkspaceFrame();
+    void ReleaseWorkspaces();
+
     GLuint GenerateTexture(u32 width, u32 height, u32 layers, u32 scaleFactor);
-    void UploadTexture(GLuint handle, u32 width, u32 height, u32 layer, void* data);
-    void UploadTextureLevel(GLuint handle, u32 width, u32 height, u32 layer, u32 level, void* data);
+    void UploadTexture(GLuint handle, u32 width, u32 height, u32 layer, const void* data);
+    void UploadTextureLevel(GLuint handle, u32 width, u32 height, u32 layer, u32 level, const void* data);
     void DeleteTexture(GLuint handle);
     void FlushPendingMipmaps();
     int PreferredOutputFormat() const { return PreferredOutput; }
@@ -146,13 +157,21 @@ public:
 private:
     int ArtCNNModelIndex() const;
     int CuNNyModelIndex() const;
-    bool EnsureArtCNNPrograms();
+    struct ScaleProgram
+    {
+        GLuint Id = 0;
+        bool Failed = false;
+        bool Ensure(const char* name, const char* fragment, const char* secondSampler = nullptr);
+    };
+    bool EnsureScalePrograms();
+    bool EnsureRepackProgram();
     bool EnsureArtCNNComputePrograms();
     bool EnsureCuNNyPrograms();
     bool EnsureNNEDI3ComputePrograms();
     bool EnsureArtCNNBuffers();
     bool EnsureArtCNNTextures(u32 width, u32 height, u32 scaleFactor);
-    bool EnsureCuNNyWorkTexture(int index, u32 width, u32 height);
+    bool EnsureScratch(GLuint& texture, GLenum format, u32 width, u32 height);
+    void SelectWorkspace(u32 width, u32 height, u32 scale);
     void DeleteArtCNNResources();
     std::string BuildTexcacheRepackShaderSource(bool filterable) const;
     void RenderFullscreenPass(GLuint shader, GLuint outputTex, int width, int height, GLuint source0, GLuint source1,
@@ -202,10 +221,8 @@ private:
     bool LegacyAlphaHandling = false;
     bool QualityAlphaHandling = false;
     RendererSettings::TextureAlpha Alpha = RendererSettings::TextureAlpha::Bilinear;
-    bool ArtCNNProgramsReady = false;
-    bool ArtCNNProgramsFailed = false;
-    bool ArtCNNComputeProgramsReady = false;
-    bool ArtCNNComputeProgramsFailed = false;
+    std::array<bool, RendererSettings::GLArtCNNModelCount> ArtCNNComputeProgramsReady {};
+    std::array<bool, RendererSettings::GLArtCNNModelCount> ArtCNNComputeProgramsFailed {};
     bool CuNNyProgramsReady = false;
     bool CuNNyProgramsFailed = false;
     bool NNEDI3ComputeProgramsReady = false;
@@ -215,47 +232,42 @@ private:
     GLuint FullscreenPassVAO = 0;
     GLuint ArtCNNOutputFB = 0;
 
-    GLuint RGBAToYUVAShader = 0;
-    GLuint ArtCNNRepackShader = 0;
-    GLuint ArtCNNRepackFilterableShader = 0;
+    ScaleProgram RGBAToYUVAShader;
+    ScaleProgram ArtCNNRepackShader;
+    ScaleProgram ArtCNNRepackFilterableShader;
     GLuint ArtCNNConvShaders[RendererSettings::GLArtCNNModelCount][7] {};
     GLuint ArtCNNDepthToSpaceShaders[RendererSettings::GLArtCNNModelCount] {};
-    GLuint Spline36Shader = 0;
-    GLuint ArtCNNYUVAToRGBA2xShader = 0;
-    GLuint AlphaReplaceShader = 0;
-    GLuint MidpointAlphaShader = 0;
-    GLuint AlphaAwareMipShader = 0;
+    ScaleProgram Spline36Shader;
+    ScaleProgram ArtCNNYUVAToRGBA2xShader;
+    ScaleProgram AlphaReplaceShader;
+    ScaleProgram MidpointAlphaShader;
+    ScaleProgram AlphaAwareMipShader;
     GLuint NNEDI3VerticalComputeShader = 0;
     GLuint NNEDI3HorizontalComputeShader = 0;
-    GLuint XBRZPreprocessShader = 0;
-    GLuint XBRZFreescaleShader = 0;
+    ScaleProgram XBRZPreprocessShader;
+    ScaleProgram XBRZFreescaleShader;
     GLuint CuNNyInShaders[RendererSettings::GLCuNNyModelCount] {};
     GLuint CuNNyConvShaders[RendererSettings::GLCuNNyModelCount][RendererSettings::GLCuNNyMaxConvPasses] {};
     GLuint CuNNyOutShaders[RendererSettings::GLCuNNyModelCount] {};
 
-    GLuint ArtCNNSourceTex = 0;
-    GLuint ArtCNNYUVTex = 0;
-    GLuint ArtCNNConv0Tex = 0;
-    GLuint ArtCNNConvWorkTex[2] {};
-    GLuint ArtCNNPackedTex = 0;
-    GLuint NNEDI3VerticalTex = 0;
-    GLuint NNEDI3Vertical4xTex = 0;
-    GLuint ArtCNNLuma2xTex = 0;
-    GLuint NNEDI3Luma4xTex = 0;
-    GLuint ArtCNNYUVA2xTex = 0;
-    GLuint ArtCNNRGBA2xTex = 0;
-    GLuint ArtCNNAlphaXBRZOutputTex = 0;
-    GLuint ArtCNNOutputWorkTex = 0;
-    GLuint ArtCNNOutputTex = 0;
-    GLuint XBRZInfoTex = 0;
-    GLuint CuNNyWorkTex[2] {};
-    u32 CuNNyWorkTexWidth[2] {};
-    u32 CuNNyWorkTexHeight[2] {};
+    struct ScaleWorkspace
+    {
+        u32 Width = 0, Height = 0, Scale = 0;
+        u64 Bytes = 0, LastUse = 0;
+        GLuint Source = 0, YUV = 0, Conv0 = 0, Conv1 = 0, Conv2 = 0, Packed = 0;
+        GLuint Vertical = 0, Vertical4x = 0, Luma2x = 0, Luma4x = 0;
+        GLuint YUVA2x = 0, RGBA2x = 0, AlphaOutput = 0, ColorOutput = 0;
+        GLuint Output = 0, XBRZInfo = 0;
+        GLuint CuNNy[2] = {};
+        std::array<GLuint, 16> Mips{};
+    };
+    void DestroyWorkspace(ScaleWorkspace& workspace);
+    ScaleWorkspace Work;
+    std::vector<ScaleWorkspace> Idle;
+    WorkspaceStats ScratchStats;
+    u64 ScratchFrame = 0;
     std::vector<GLuint> PendingMipmapTextures;
 
-    u32 ArtCNNWidth = 0;
-    u32 ArtCNNHeight = 0;
-    u32 ArtCNNScaleFactor = 0;
 };
 
 using TexcacheOpenGL = Texcache<TexcacheOpenGLLoader, GLuint>;

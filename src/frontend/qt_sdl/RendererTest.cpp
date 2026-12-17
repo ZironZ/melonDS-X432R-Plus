@@ -22,6 +22,7 @@
 #include <QTimer>
 #include <QTimeZone>
 
+#include "GPU_Soft.h"
 #include "RendererTest.h"
 #include "RendererTestAssertions.h"
 #include "EmuInstance.h"
@@ -134,6 +135,9 @@ constexpr NamedDebugView DebugViews[] = {
     RENDERER_TEST_DEBUG_VIEW(MainVRAMDisplayEpochBank1),
     RENDERER_TEST_DEBUG_VIEW(MainVRAMDisplayEpochBank2),
     RENDERER_TEST_DEBUG_VIEW(MainVRAMDisplayEpochBank3),
+    RENDERER_TEST_DEBUG_VIEW(FinalUpscaleInputTop),
+    RENDERER_TEST_DEBUG_VIEW(FinalUpscaleInputBottom),
+    RENDERER_TEST_DEBUG_VIEW(Expanded3D),
 };
 #undef RENDERER_TEST_DEBUG_VIEW
 
@@ -236,6 +240,7 @@ RendererTestRunner* RendererTestRunner::fromManifest(const QString& manifestPath
         return nullptr;
     }
 
+    runner->vulkanScreenFixture = root.value("vulkanScreenFixture").toObject();
     runner->warmupFrames = root.value("warmupFrames").toInt(0);
     if (runner->warmupFrames < 0)
         runner->warmupFrames = 0;
@@ -332,6 +337,12 @@ RendererTestRunner* RendererTestRunner::fromManifest(const QString& manifestPath
     }
 
     const QJsonObject captures = root.value("captures").toObject();
+    runner->traceLCDRoutes = captures.value("lcdRoutes").toBool(false);
+    const bool hybridDemand = captures.value("hybridDemand").toBool(false);
+    if (runner->traceLCDRoutes || hybridDemand)
+        runner->routeShadow = std::make_unique<melonDS::LCDRouteShadow>();
+    if (hybridDemand)
+        runner->routeShadow->hybridDemand = std::make_unique<melonDS::HybridDemandShadow>();
     runner->captureWholeSceneCsv = captures.value("wholeSceneCsv").toBool(true);
     runner->rollingDumpAtEnd = captures.value("rollingDump").toBool(false);
     runner->profileDebugReads = captures.value("profileDebugReads").toBool(false);
@@ -412,6 +423,8 @@ RendererTestRunner* RendererTestRunner::fromManifest(const QString& manifestPath
                 capture.finalTop = true;
             else if (surface == "finalBottom")
                 capture.finalBottom = true;
+            else if (surface == "window")
+                capture.window = true;
             else
             {
                 errorstr = QString("Manifest %1 exact frame %2 has unknown surface \"%3\".")
@@ -452,7 +465,7 @@ RendererTestRunner* RendererTestRunner::fromManifest(const QString& manifestPath
             }
         }
 
-        if (!capture.finalTop && !capture.finalBottom && capture.debugViews.isEmpty())
+        if (!capture.finalTop && !capture.finalBottom && !capture.window && capture.debugViews.isEmpty())
         {
             errorstr = QString("Manifest %1 exact frame %2 requests no surfaces or debug views.")
                 .arg(manifestPath)
@@ -517,6 +530,19 @@ RendererTestRunner* RendererTestRunner::fromManifest(const QString& manifestPath
     }
 
     return runner;
+}
+
+// Historical A/B profiles exercise backend passes independently of the video menu.
+void RendererTestRunner::applyVulkanScreenFixture(melonDS::RendererSettings& settings) const
+{
+    if (vulkanScreenFixture.isEmpty()) return;
+    using Settings = melonDS::RendererSettings;
+    settings.VulkanFinalNativeUpscale = vulkanScreenFixture.value("finalImage").toBool();
+    settings.VulkanFinal3DResolve = vulkanScreenFixture.value("resolve3D").toBool();
+    settings.VulkanOrdinaryLayerReconstruction = vulkanScreenFixture.value("ordinaryLayers").toBool();
+    settings.VulkanOrdinaryLayerAlgorithm = Settings::GetScaleAlgorithm(vulkanScreenFixture.value("ordinaryFilter").toInt());
+    settings.VulkanFinalUpscaleAlgorithm = Settings::GetScaleAlgorithm(vulkanScreenFixture.value("finalFilter").toInt());
+    settings.VulkanSceneMode = Settings::GetVulkanSceneMode(vulkanScreenFixture.value("mode").toInt());
 }
 
 void RendererTestRunner::begin(EmuInstance* inst)
@@ -607,13 +633,102 @@ void RendererTestRunner::armExactFrameCapture(EmuInstance* inst, qulonglong fram
         capture->error = QString::fromStdString(status);
 }
 
+void RendererTestRunner::writeHybridDemand(qulonglong frame)
+{
+    using Shadow = melonDS::LCDRouteShadow;
+    const auto& hybrid = *routeShadow->hybridDemand;
+    QByteArray data;
+    if (!hybridFile.isOpen())
+    {
+        hybridFile.setFileName(outputDir + "/hybrid-demand.csv");
+        if (!hybridFile.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        {
+            fail(hybridFile.errorString());
+            return;
+        }
+        data = "frame,lcd,first,end,engine,requested,effective,route,presentation,history_write,diagnostic,offered,checked,ordinary,base_enabled,legacy_wins_base,guest_capture\n";
+    }
+    for (unsigned lcd = 0; lcd < 2; ++lcd)
+    {
+        const auto observe = [&](unsigned y)
+        {
+            const auto engine = routeShadow->Requested(lcd, y).engine;
+            if (hybrid.logical && engine > 1) return melonDS::HybridDemandShadow::Row{};
+            return hybrid.rows[hybrid.logical ? engine : lcd][y];
+        };
+        for (unsigned y = 0; y < 192;)
+        {
+            const auto row = observe(y);
+            const auto request = routeShadow->Requested(lcd, y);
+            const auto effective = routeShadow->Observed(Shadow::Phase::Presentation, lcd, y).source;
+            unsigned end = y + 1;
+            while (end < 192 && observe(end) == row && hybrid.guestCapture[y] == hybrid.guestCapture[end] &&
+                   routeShadow->Requested(lcd, end) == request &&
+                   routeShadow->Observed(Shadow::Phase::Presentation, lcd, end).source == effective) ++end;
+            const auto field = [&](qulonglong value) { data += QByteArray::number(value); data += ','; };
+            field(frame); field(lcd); field(y); field(end); field(request.engine); field(unsigned(request.source));
+            field(unsigned(effective)); field(unsigned(row.route)); field(row.Presentation()); field(row.historyWrite);
+            field(row.diagnostic); field(row.offered); field(row.checked);
+            field(row.ordinary); field(row.baseEnabled); field(row.legacyWinsBase);
+            data += QByteArray::number(request.engine == 0 ? hybrid.guestCapture[y] : 0); data += '\n';
+            y = end;
+        }
+    }
+    if (hybridFile.write(data) != data.size()) fail(hybridFile.errorString());
+}
+
+void RendererTestRunner::writeLCDRoutes(qulonglong frame)
+{
+    using Shadow = melonDS::LCDRouteShadow;
+    QByteArray rows;
+    if (!routeFile.isOpen())
+    {
+        routeFile.setFileName(outputDir + "/lcd-routes.csv");
+        if (!routeFile.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        {
+            fail(routeFile.errorString());
+            return;
+        }
+        rows = "frame,phase,lcd,first,end,request_engine,request_source,request_bank,request_brightness,"
+               "enabled,forced_blank,engine,source,bank,brightness_owner,brightness,generation,replacement,vcount_offset,capture_state,requested_event,requested_origin_delta,selected_event,selected_origin_delta,capture_verdict,verdict\n";
+    }
+    for (unsigned phase = 0; phase < unsigned(Shadow::Phase::Count); ++phase)
+    for (unsigned lcd = 0; lcd < 2; ++lcd)
+        routeShadow->Visit(Shadow::Phase(phase), lcd, [&](unsigned first, unsigned end, auto request, auto result)
+        {
+            const auto field = [&](qulonglong value) { rows += QByteArray::number(value); rows += ','; };
+            field(frame); field(phase); field(lcd); field(first); field(end);
+            field(request.engine); field(unsigned(request.source)); field(request.bank); field(request.brightness);
+            field(request.enabled); field(request.forcedBlank); field(result.engine); field(unsigned(result.source));
+            field(result.bank); field(unsigned(result.owner)); field(result.brightness); field(result.generation);
+            field(unsigned(result.replacement));
+            rows += QByteArray::number(request.vcountOffset); rows += ',';
+            field(unsigned(request.capture.state)); field(request.capture.event);
+            rows += QByteArray::number(request.capture.origin); rows += ',';
+            field(result.capture.event);
+            rows += QByteArray::number(result.capture.origin); rows += ',';
+            field(unsigned(Shadow::CompareCapture(request, result)));
+            rows += QByteArray::number(unsigned(Shadow::Compare(request, result)));
+            rows += '\n';
+        });
+    if (routeFile.write(rows) != rows.size()) fail(routeFile.errorString());
+}
+
 void RendererTestRunner::onFramePresented(EmuInstance* inst,
                                           qulonglong timingFrame,
                                           bool timingFrameValid)
 {
-    if (armed.load(std::memory_order_acquire) && !scheduleDone.load() &&
-        !validateFrameEnvironment(inst))
+    // Startup can present an untimed frame numbered zero before the replay
+    // loads its state. Leave the frame-zero request armed for the actual run.
+    if (!armed.load(std::memory_order_acquire))
         return;
+    if (!scheduleDone.load() && !validateFrameEnvironment(inst))
+        return;
+    if (routeShadow && timingFrameValid)
+    {
+        if (traceLCDRoutes) writeLCDRoutes(timingFrame);
+        if (routeShadow->hybridDemand) writeHybridDemand(timingFrame);
+    }
     RendererTestFrameCapture* capture = captureForFrame(timingFrame);
     if (!capture || capture->frameObserved)
         return;
@@ -635,11 +750,45 @@ void RendererTestRunner::onFramePresented(EmuInstance* inst,
     auto& renderer = inst->getNDS()->GPU.GetRenderer();
     bool ok = true;
 
+    if (capture->window && !inst->getMainWindow()->capturePresentedWindow(capture->windowImage))
+    {
+        ok = false;
+        capture->error = "Synchronous window capture is unavailable for this presenter.";
+    }
+
     if (capture->finalTop || capture->finalBottom)
     {
         std::string status;
-        capture->finalCaptured =
-            renderer.ReadWholeScene2DCurrentFinalDebugFrame(capture->finalFrame, &status);
+        void* top = nullptr;
+        void* bottom = nullptr;
+        auto& frame = capture->finalFrame;
+        capture->finalCaptured = renderer.GetPresentationFramebuffers(
+            &top, &bottom, frame.Width, frame.Height) && top && bottom;
+        if (capture->finalCaptured)
+        {
+            frame.TimingFrame = timingFrame;
+            frame.TimingFrameValid = true;
+            frame.Serial = timingFrame;
+            const auto copyBGRA = [&frame](const void* buffer, auto& rgba) {
+                const auto* bgra = static_cast<const melonDS::u32*>(buffer);
+                rgba.resize(frame.Width * frame.Height);
+                for (size_t i = 0; i < rgba.size(); ++i)
+                {
+                    const auto pixel = bgra[i];
+                    rgba[i] = (pixel & 0xFF00FF00) | ((pixel & 0x00FF0000) >> 16) |
+                              ((pixel & 0x000000FF) << 16);
+                }
+            };
+            if (capture->finalTop)
+                copyBGRA(top, frame.TopRGBA);
+            if (capture->finalBottom)
+                copyBGRA(bottom, frame.BottomRGBA);
+        }
+        else
+        {
+            capture->finalCaptured =
+                renderer.ReadWholeScene2DCurrentFinalDebugFrame(capture->finalFrame, &status);
+        }
         if (!capture->finalCaptured)
         {
             capture->error = QString::fromStdString(status);
@@ -753,12 +902,13 @@ bool RendererTestRunner::advanceStep(EmuInstance* inst)
     if (!step.checkpoint.isEmpty())
     {
         const auto path = (outputDir + "/replay-checkpoint.state").toStdString();
-        const bool ok = step.checkpoint == "save" ? inst->saveState(path) : inst->loadState(path);
+        QString error;
+        const bool ok = step.checkpoint == "save" ? inst->saveState(path) : inst->loadState(path, error);
         printf("[renderer-test] checkpoint %s at frame %d: %s\n",
                step.checkpoint.toUtf8().constData(), framesRun.load(), ok ? "PASS" : "FAIL");
         if (!ok)
         {
-            fail("Replay checkpoint " + step.checkpoint + " failed.");
+            fail(error.isEmpty() ? "Replay checkpoint " + step.checkpoint + " failed." : error);
             return false;
         }
     }
@@ -794,14 +944,30 @@ void RendererTestRunner::onEmuStart()
         return;
     }
 
-    // Load and arm as one paused operation. Otherwise the emulation thread can
-    // run extra unscheduled frames between loadState() and armed.store().
-    emuThread->emuPause(false);
+    // Pause at the same frame boundary as a synchronous pause. The first frame
+    // can compile graphics pipelines, so let Qt paint while awaiting its reply.
+    disconnect(emuThread, &EmuThread::windowEmuStart, this, &RendererTestRunner::onEmuStart);
+    const auto reply = emuThread->sendMessage(EmuThread::msg_EmuPause);
+    auto* timer = new QTimer(this);
+    connect(timer, &QTimer::timeout, this, [this, timer, reply] {
+        if (!reply->isComplete()) return;
+        timer->stop();
+        timer->deleteLater();
+        if (!finished) armPausedReplay();
+    });
+    timer->start(16);
+}
+
+void RendererTestRunner::armPausedReplay()
+{
+    EmuThread* emuThread = emuInstance->getEmuThread();
+    // Load the state and arm the schedule under the same uninterrupted pause.
     if (!savestate.isEmpty())
     {
-        if (!emuThread->loadState(savestate))
+        QString error;
+        if (!emuThread->loadState(savestate, error))
         {
-            fail(QString("Failed to load savestate %1.").arg(savestate));
+            fail(error.isEmpty() ? QString("Failed to load savestate %1.").arg(savestate) : error);
             emuThread->emuUnpause(false);
             finishRun();
             return;
@@ -1156,6 +1322,11 @@ void RendererTestRunner::writeExactFrameCaptures()
 
         saveFinal(capture.finalTop, "final-top.png", capture.finalFrame.TopRGBA);
         saveFinal(capture.finalBottom, "final-bottom.png", capture.finalFrame.BottomRGBA);
+        if (capture.window) {
+            const QString path = frameDir.filePath("window.png");
+            if (capture.windowImage.isNull() || !capture.windowImage.save(path)) ok = false;
+            else capture.exportedFiles.push_back(runDir.relativeFilePath(path));
+        }
 
         for (RendererTestCapturedDebugView& view : capture.capturedDebugViews)
         {
@@ -1329,6 +1500,7 @@ void RendererTestRunner::writeVerdict()
             surfaces.push_back("finalTop");
         if (capture.finalBottom)
             surfaces.push_back("finalBottom");
+        if (capture.window) surfaces.push_back("window");
         item["surfaces"] = surfaces;
 
         QJsonArray debugViews;

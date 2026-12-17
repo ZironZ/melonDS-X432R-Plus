@@ -2,12 +2,120 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "PolicyTestHarness.h"
+#include "LocalizedOBJPresentation.h"
 #include "WholeSceneCompositorInput.h"
 
 using namespace melonDS;
 
 namespace
 {
+
+POLICY_TEST(LocalizedTextUnderlayMustBeBehindEverySprite)
+{
+    CHECK_EQ(FindLocalizedTextUnderlay(0b1011,0b11111100),3u);
+    CHECK_EQ(FindLocalizedTextUnderlay(0b0011,0b11111100),1u);
+    CHECK_EQ(FindLocalizedTextUnderlay(0b0001,0b11111100),4u);
+    CHECK_EQ(FindLocalizedTextUnderlay(0,0xff),4u);
+}
+
+POLICY_TEST(AffineTextUnderlayRequiresOneBackmostTextLayer)
+{
+    CHECK_EQ(FindAffineTextUnderlay(0b1100,0b0100,0b00110000,3),2u);
+    CHECK_EQ(FindAffineTextUnderlay(0b1101,0b0101,0b00110011,3),4u);
+    CHECK_EQ(FindAffineTextUnderlay(0b1100,0b0000,0b00110000,3),4u);
+    CHECK_EQ(FindAffineTextUnderlay(0b1100,0b0100,0b00100000,3),4u);
+    CHECK_EQ(FindAffineTextUnderlay(0b1000,0b0100,0b00110000,3),4u);
+    CHECK_EQ(FindAffineTextUnderlay(0b1100,0b0100,0b00110000,4),4u);
+}
+
+POLICY_TEST(LocalizedSpriteFootprintKeepsIdentityThroughScanlineChanges)
+{
+    std::array<u16,512> oam {};
+    for (int i=0;i<128;++i) oam[4*i]=0x200;
+    oam[0]=0x100|40;
+    oam[1]=128;
+    oam[3]=oam[15]=256;
+    oam[4]=16;
+    oam[5]=220;
+
+    LocalizedOBJFootprint fixed;
+    CHECK(fixed.Include(oam.data(),0,192));
+    CHECK(fixed.Ordinary);
+    CHECK_EQ(fixed.Left,128);
+    CHECK_EQ(fixed.Right,136);
+    CHECK_EQ(fixed.Top,40);
+    CHECK_EQ(fixed.Bottom,48);
+
+    // A late movement cannot shift the already scanned part of the marker.
+    LocalizedOBJFootprint split;
+    CHECK(split.Include(oam.data(),0,44));
+    CHECK_EQ(split.Bottom,44);
+    oam[1]=132;
+    CHECK(split.Include(oam.data(),44,192));
+    CHECK_EQ(split.Left,128);
+    CHECK_EQ(split.Right,140);
+    CHECK_EQ(split.Bottom,48);
+
+    // The new position has already passed. It contributes no additional rows.
+    LocalizedOBJFootprint late;
+    CHECK(late.Include(oam.data(),48,192));
+    CHECK(late.Left>=late.Right);
+}
+
+POLICY_TEST(LocalizedSpriteFootprintClipsWrappedRowsAndRejectsSpecialLayers)
+{
+    std::array<u16,512> oam {};
+    for (int i=0;i<128;++i) oam[4*i]=0x200;
+    oam[0]=0x100|252;
+    oam[1]=509;
+    oam[3]=oam[15]=256;
+    LocalizedOBJFootprint bounds;
+    CHECK(bounds.Include(oam.data(),0,192));
+    CHECK_EQ(bounds.Left,0);
+    CHECK_EQ(bounds.Right,5);
+    CHECK_EQ(bounds.Top,0);
+    CHECK_EQ(bounds.Bottom,4);
+    for (u16 flags : {0x400,0x800,0xc00,0x1000})
+    {
+        oam[4]=flags|20;
+        CHECK(!bounds.Include(oam.data(),0,192));
+    }
+}
+
+POLICY_TEST(LocalizedOBJMarkerDoesNotFollowTheAffinePatch)
+{
+    std::array<u16,512> oam {};
+    for (int i=0;i<128;++i) oam[4*i]=0x200;
+    oam[0]=0x100|80; // Moving affine, priority 1.
+    oam[2]=1u<<10;
+    oam[3]=239;
+    oam[7]=92;
+    oam[11]=u16(-92);
+    oam[15]=239;
+    oam[4]=90;
+    oam[5]=124;
+    oam[8]=140;
+    oam[9]=168;
+    oam[12]=140;
+    oam[13]=176; // Two adjacent ordinary UI tiles are not isolated markers.
+    const LocalizedOBJMarker expected{1,124,90,8,8};
+    for (int y:{16,90,150}) for (int x:{0,124,232})
+    {
+        oam[0]=0x100|y;
+        oam[1]=x;
+        CHECK(FindLocalizedOBJMarker(oam.data())==expected);
+    }
+    oam[1]=124;
+    oam[0]=0x100|90;
+    oam[2]=0; // Cannot move a lower-OAM equal-priority OBJ behind the marker.
+    CHECK_EQ(FindLocalizedOBJMarker(oam.data()).Index,-1);
+    oam[2]=1u<<10;
+    oam[4]|=0x400; // An authored translucent sprite is not a simple marker.
+    CHECK_EQ(FindLocalizedOBJMarker(oam.data()).Index,-1);
+    oam[4]=90;
+    oam[5]|=0x1000; // This path needs matching unflipped sample coordinates.
+    CHECK_EQ(FindLocalizedOBJMarker(oam.data()).Index,-1);
+}
 
 WholeSceneCompositorRecipeInputs CompleteCapabilities()
 {

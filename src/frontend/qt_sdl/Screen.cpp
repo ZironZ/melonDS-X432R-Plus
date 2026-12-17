@@ -22,6 +22,7 @@
 #include <cmath>
 #include <atomic>
 #include <chrono>
+#include <thread>
 
 #include <QPaintEvent>
 #include <QPainter>
@@ -29,6 +30,7 @@
 #include <QDateTime>
 
 #include "OpenGLSupport.h"
+#include "OpenGLProgramBatch.h"
 #include "duckstation/gl/context.h"
 
 #include "main.h"
@@ -43,6 +45,8 @@
 #include "Config.h"
 
 #include "main_shaders.h"
+#include "ScreenSharpen.h"
+#include "ScreenTemporalFilter.h"
 #include "ScreenCapture.h"
 #include "OSD_shaders.h"
 #include "font.h"
@@ -58,14 +62,7 @@ std::atomic<u32> ScreenPresentationSwapCount{0};
 
 float screenSharpenAmount(int strength)
 {
-    switch (strength)
-    {
-    case 1: return 0.15f;
-    case 2: return 0.25f;
-    case 3: return 0.35f;
-    case 4: return 0.50f;
-    default: return 0.0f;
-    }
+    return ScreenEffects::SharpenAmount(strength);
 }
 
 u64 steadyClockDeltaUS(const std::chrono::steady_clock::time_point& start,
@@ -98,14 +95,17 @@ u32 GetScreenPresentationSwapCount()
 {
     return ScreenPresentationSwapCount.load(std::memory_order_relaxed);
 }
+
+void RecordScreenPresentationSwap(u64 durationUS)
+{
+    if (!ScreenPresentationTimingEnabled.load(std::memory_order_relaxed)) return;
+    ScreenPresentationSwapUS.fetch_add(durationUS,std::memory_order_relaxed);
+    ScreenPresentationSwapCount.fetch_add(1,std::memory_order_relaxed);
+}
 }
 
-#if !defined(_WIN32) && !defined(APPLE)
-#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
-using namespace QNativeInterface;
-#else
+#if !defined(_WIN32) && !defined(__APPLE__)
 #include <qpa/qplatformnativeinterface.h>
-#endif
 #endif
 
 
@@ -128,6 +128,7 @@ ScreenPanel::ScreenPanel(QWidget* parent) : QWidget(parent)
     }
 
     emuInstance = mainWindow->getEmuInstance();
+    autoScreenSizing = emuInstance->getEmuThread()->getAutoScreenSizing();
 
     mouseHide = false;
     mouseHideDelay = 0;
@@ -844,11 +845,6 @@ void ScreenPanel::calcSplashLayout()
 
 ScreenPanelNative::ScreenPanelNative(QWidget* parent) : ScreenPanel(parent)
 {
-    hasBuffers = false;
-
-    screen[0] = QImage(256, 192, QImage::Format_RGB32);
-    screen[1] = QImage(256, 192, QImage::Format_RGB32);
-
     screenTrans[0].reset();
     screenTrans[1].reset();
 }
@@ -872,19 +868,30 @@ void ScreenPanelNative::setupScreenLayout()
 
 void ScreenPanelNative::drawScreen()
 {
-    auto emuThread = emuInstance->getEmuThread();
-    if (!emuThread->emuIsActive())
-    {
-        hasBuffers = false;
-        return;
-    }
-
+    if (!emuInstance->getEmuThread()->emuIsActive()) return;
     auto nds = emuInstance->getNDS();
     assert(nds != nullptr);
 
-    bufferLock.lock();
-    hasBuffers = nds->GPU.GetFramebuffers(&topBuffer, &bottomBuffer);
-    bufferLock.unlock();
+    // EmuInstance::drawScreen holds renderLock. Copy both screens before
+    // returning it, since a renderer switch can release the source buffers
+    // before Qt delivers the next paint event.
+    void* buffers[2] {};
+    int width = 0, height = 0;
+    if (!nds->GPU.GetRenderer().GetPresentationFramebuffers(&buffers[0], &buffers[1], width, height) ||
+        !buffers[0] || !buffers[1] || width <= 0 || height <= 0)
+        return;
+
+    if (screen[0].size() != QSize(width, height))
+    {
+        QImage top(width, height, QImage::Format_RGB32);
+        QImage bottom(width, height, QImage::Format_RGB32);
+        if (top.isNull() || bottom.isNull()) return;
+        screen[0].swap(top);
+        screen[1].swap(bottom);
+    }
+    const size_t bytes = size_t(width) * height * sizeof(u32);
+    for (int i = 0; i < 2; ++i)
+        memcpy(screen[i].bits(), buffers[i], bytes);
 }
 
 void ScreenPanelNative::paintEvent(QPaintEvent* event)
@@ -898,15 +905,7 @@ void ScreenPanelNative::paintEvent(QPaintEvent* event)
     
     if (emuThread->emuIsActive())
     {
-        emuInstance->renderLock.lock();
-
-        bufferLock.lock();
-        if (hasBuffers)
-        {
-            memcpy(screen[0].scanLine(0), topBuffer, 256 * 192 * 4);
-            memcpy(screen[1].scanLine(0), bottomBuffer, 256 * 192 * 4);
-        }
-        bufferLock.unlock();
+        QMutexLocker lock(&emuInstance->renderLock);
 
         QRect screenrc(0, 0, 256, 192);
 
@@ -915,7 +914,6 @@ void ScreenPanelNative::paintEvent(QPaintEvent* event)
             painter.setTransform(screenTrans[i]);
             painter.drawImage(screenrc, screen[screenKind[i]]);
         }
-        emuInstance->renderLock.unlock();
     }
 
     osdUpdate();
@@ -1014,6 +1012,13 @@ void ScreenPanelGL::initOpenGL()
     if (glInited) return;
 
     glContext->MakeCurrent();
+    // Some drivers only start background link workers after an explicit hint.
+    if (const char* function = OpenGL::ParallelCompilerFunction())
+    {
+        using SetThreadCount = void (APIENTRY*)(GLuint);
+        if (auto setThreadCount = reinterpret_cast<SetThreadCount>(glContext->GetProcAddress(function)))
+            setThreadCount(std::clamp(std::thread::hardware_concurrency(), 1u, 4u));
+    }
 
     OpenGL::CompileVertexFragmentProgram(screenShaderProgram,
                                          kScreenVS, kScreenFS,
@@ -1061,6 +1066,8 @@ void ScreenPanelGL::initOpenGL()
     glEnableVertexAttribArray(1); // texcoord
     glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 5*4, (void*)(2*4));
 
+    cpuTextureWidth = 256;
+    cpuTextureHeight = 192;
     glGenTextures(1, &screenTexture);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D_ARRAY, screenTexture);
@@ -1198,7 +1205,7 @@ bool ScreenPanelGL::updateLCDGhostingHistory(GLuint sourceTexture, u32 frameNumb
 
     bool storageChanged = sourceWidth != lcdGhostingHistoryWidth ||
                           sourceHeight != lcdGhostingHistoryHeight;
-    int requiredSlotCount = lcdGhostingMode == screenLCDGhosting_Accurate ? 5 : 4;
+    int requiredSlotCount = melonDS::ScreenEffects::TemporalHistorySlots(lcdGhostingMode);
     storageChanged = storageChanged || requiredSlotCount != lcdGhostingHistorySlotCount;
     if (storageChanged)
     {
@@ -1219,8 +1226,7 @@ bool ScreenPanelGL::updateLCDGhostingHistory(GLuint sourceTexture, u32 frameNumb
     if (lcdGhostingLastFrameValid && frameNumber == lcdGhostingLastFrame)
         return true;
 
-    if (lcdGhostingLastFrameValid &&
-        static_cast<u32>(frameNumber - lcdGhostingLastFrame) != 1)
+    if (melonDS::ScreenEffects::TemporalFrameDiscontinuity(lcdGhostingLastFrameValid,lcdGhostingLastFrame,frameNumber))
     {
         resetLCDGhostingHistory();
     }
@@ -1402,7 +1408,7 @@ bool ScreenPanelGL::captureFinalDisplays(std::array<QImage, 2>& images, QString*
 
 void ScreenPanelGL::drawScreen()
 {
-    if (!glContext) return;
+    if (!glContext || !glInited) return;
 
     auto emuThread = emuInstance->getEmuThread();
 
@@ -1432,7 +1438,8 @@ void ScreenPanelGL::drawScreen()
 
         void* topbuf; void* bottombuf;
         GLuint currentScreenTexture;
-        if (nds->GPU.GetFramebuffers(&topbuf, &bottombuf))
+        int bufferWidth, bufferHeight;
+        if (nds->GPU.GetRenderer().GetPresentationFramebuffers(&topbuf, &bottombuf, bufferWidth, bufferHeight))
         {
             // if we're doing a regular render, use the provided framebuffers
             // otherwise, GetFramebuffers() will set up the required state
@@ -1440,9 +1447,16 @@ void ScreenPanelGL::drawScreen()
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D_ARRAY, screenTexture);
 
-            glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, 256, 192, 1, GL_BGRA,
+            if (cpuTextureWidth != bufferWidth || cpuTextureHeight != bufferHeight)
+            {
+                cpuTextureWidth = bufferWidth;
+                cpuTextureHeight = bufferHeight;
+                glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA, bufferWidth, bufferHeight, 2, 0,
+                             GL_BGRA, GL_UNSIGNED_BYTE, nullptr);
+            }
+            glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, bufferWidth, bufferHeight, 1, GL_BGRA,
                             GL_UNSIGNED_BYTE, topbuf);
-            glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 1, 256, 192, 1, GL_BGRA,
+            glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 1, bufferWidth, bufferHeight, 1, GL_BGRA,
                             GL_UNSIGNED_BYTE, bottombuf);
             currentScreenTexture = screenTexture;
         }
@@ -1584,6 +1598,30 @@ void ScreenPanelGL::drawScreen()
     }
 }
 
+bool ScreenPanelGL::capturePresentedWindow(QImage& image)
+{
+    if (!glContext) return false;
+    glContext->MakeCurrent();
+    GLint framebuffer, buffer, packAlignment, packBuffer, packRowLength;
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING,&framebuffer);
+    glGetIntegerv(GL_READ_BUFFER,&buffer);
+    glGetIntegerv(GL_PACK_ALIGNMENT,&packAlignment);
+    glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING,&packBuffer);
+    glGetIntegerv(GL_PACK_ROW_LENGTH,&packRowLength);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER,0); glPixelStorei(GL_PACK_ROW_LENGTH,0);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER,0); glReadBuffer(GL_FRONT); glPixelStorei(GL_PACK_ALIGNMENT,4);
+    image = QImage(windowInfo.surface_width,windowInfo.surface_height,QImage::Format_ARGB32);
+    glReadPixels(0,0,image.width(),image.height(),GL_BGRA,GL_UNSIGNED_BYTE,image.bits());
+    glBindFramebuffer(GL_READ_FRAMEBUFFER,framebuffer); glReadBuffer(buffer); glPixelStorei(GL_PACK_ALIGNMENT,packAlignment);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER,packBuffer); glPixelStorei(GL_PACK_ROW_LENGTH,packRowLength);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
+    image.flip(Qt::Vertical);
+#else
+    image = image.mirrored(false,true);
+#endif
+    return !image.isNull();
+}
+
 qreal ScreenPanelGL::devicePixelRatioFromScreen() const
 {
     const QScreen* screen_for_ratio = window()->windowHandle()->screen();
@@ -1603,54 +1641,35 @@ int ScreenPanelGL::scaledWindowHeight() const
   return std::max(static_cast<int>(std::ceil(static_cast<qreal>(height()) * devicePixelRatioFromScreen())), 1);
 }
 
-std::optional<WindowInfo> ScreenPanelGL::getWindowInfo()
+std::optional<WindowInfo> ScreenPanel::nativeWindowInfo() const
 {
+    if (!internalWinId() || !windowHandle()) return std::nullopt;
     WindowInfo wi;
 
     // Windows and Apple are easy here since there's no display connection.
     #if defined(_WIN32)
     wi.type = WindowInfo::Type::Win32;
-    wi.window_handle = reinterpret_cast<void*>(winId());
+    wi.window_handle = reinterpret_cast<void*>(internalWinId());
     #elif defined(__APPLE__)
     wi.type = WindowInfo::Type::MacOS;
-    wi.window_handle = reinterpret_cast<void*>(winId());
+    wi.window_handle = reinterpret_cast<void*>(internalWinId());
     #else
     const QString platform_name = QGuiApplication::platformName();
 
-    #if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
-    if (platform_name == QStringLiteral("xcb"))
-    {
-        wi.type = WindowInfo::Type::X11;
-        const QX11Application* x11 = qApp->nativeInterface<QX11Application>();
-        wi.display_connection = x11->display();
-        wi.window_handle = reinterpret_cast<void*>(winId());
-    }
-    #if defined(WAYLAND_ENABLED)
-    else if (platform_name == QStringLiteral("wayland"))
-    {
-        wi.type = WindowInfo::Type::Wayland;
-        const QWaylandApplication* wl = qApp->nativeInterface<QWaylandApplication>();
-        wi.display_connection = wl->display();
-        wi.window_handle = reinterpret_cast<void*>(winId());
-    }
-    #endif
-    #else
     QPlatformNativeInterface* pni = QGuiApplication::platformNativeInterface();
+    if (!pni) return std::nullopt;
     if (platform_name == QStringLiteral("xcb"))
     {
         wi.type = WindowInfo::Type::X11;
         wi.display_connection = pni->nativeResourceForWindow("display", windowHandle());
-        wi.window_handle = reinterpret_cast<void*>(winId());
+        wi.window_handle = reinterpret_cast<void*>(internalWinId());
     }
-    else if (platform_name == QStringLiteral("wayland"))
+    #ifdef WAYLAND_ENABLED
+    else if (platform_name.startsWith(QStringLiteral("wayland")))
     {
         wi.type = WindowInfo::Type::Wayland;
-        QWindow* handle = windowHandle();
-        if (handle == nullptr)
-            return std::nullopt;
-
-        wi.display_connection = pni->nativeResourceForWindow("display", handle);
-        wi.window_handle = pni->nativeResourceForWindow("surface", handle);
+        wi.display_connection = pni->nativeResourceForWindow("display", windowHandle());
+        wi.window_handle = pni->nativeResourceForWindow("surface", windowHandle());
     }
     #endif
     else
@@ -1658,12 +1677,19 @@ std::optional<WindowInfo> ScreenPanelGL::getWindowInfo()
         Platform::Log(Platform::LogLevel::Error, "Unknown PNI platform %s\n", platform_name.toStdString().c_str());
         return std::nullopt;
     }
+    if (!wi.display_connection || !wi.window_handle) return std::nullopt;
     #endif
+    return wi;
+}
 
-    wi.surface_width = static_cast<u32>(scaledWindowWidth());
-    wi.surface_height = static_cast<u32>(scaledWindowHeight());
-    wi.surface_scale = static_cast<float>(devicePixelRatioFromScreen());
-
+std::optional<WindowInfo> ScreenPanelGL::getWindowInfo()
+{
+    winId(); // Ensure the native widget exists before creating an OpenGL context.
+    auto wi = nativeWindowInfo();
+    if (!wi) return std::nullopt;
+    wi->surface_width = static_cast<u32>(scaledWindowWidth());
+    wi->surface_height = static_cast<u32>(scaledWindowHeight());
+    wi->surface_scale = static_cast<float>(devicePixelRatioFromScreen());
     return wi;
 }
 

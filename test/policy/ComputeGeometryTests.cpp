@@ -6,6 +6,33 @@
 
 using namespace melonDS;
 
+POLICY_TEST(ExpandedComputeProjectionPreservesGLRounding)
+{
+    struct Vertex {s32 FinalPosition[2],HiresPosition[2],NativeSourcePosition[2];bool NativeSourceValid;};
+    for(const auto extent:{std::array<int,2>{256,192},{342,192},{768,192},{256,258},{384,288},{344,258},{768,768}})
+    for(int scale:{1,2,3,4,16})for(bool precision:{false,true})for(u32 i=0;i<257;++i)
+    {
+        Vertex v{{s32(i&255),s32(i%192)},{s32((i*31)%8192),s32((i*43)%4096)},
+            {s32(i*41)-4096,s32(i*29)-2048},(i&1)!=0};
+        std::array<s32,2> original;
+        for(int axis=0;axis<2;++axis)
+            original[axis]=precision?(v.HiresPosition[axis]*scale)>>4:v.FinalPosition[axis]*scale;
+        if(extent[0]>256||extent[1]>192)
+        {
+            const u64 wideX=u64(v.HiresPosition[0])*extent[0];
+            original[0]=precision?s32((wideX*scale)/(16*256)):s32(wideX/(16*256))*scale;
+        }
+        if(extent[1]>192)
+        {
+            const s64 nativeY=s64(v.NativeSourcePosition[1])+(extent[1]-192)*8;
+            const s64 wideY=v.NativeSourceValid&&nativeY>=0&&nativeY<=extent[1]*16?
+                nativeY:(u64(v.HiresPosition[1])*extent[1])/192;
+            original[1]=precision?s32((wideY*scale)>>4):s32(wideY>>4)*scale;
+        }
+        CHECK(ScaleComputeViewPosition(v,scale,precision,extent[0],extent[1])==original);
+    }
+}
+
 namespace
 {
 

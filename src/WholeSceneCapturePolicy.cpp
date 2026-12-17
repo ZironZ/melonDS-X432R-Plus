@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "WholeSceneCapturePolicy.h"
+#include "DisplayCaptureLayout.h"
 
 namespace melonDS
 {
@@ -641,26 +642,9 @@ bool CanScaleMainVRAMDisplayCaptureSourceA(
     if (!inputs.CaptureEnabled)
         return inputs.HasAcceptedDisplayReplacement;
 
-    const u32 srcA = (inputs.CaptureCnt >> 24) & 0x1;
-    if (srcA != 0)
-        return inputs.HasAcceptedDisplayReplacement;
-
-    const u32 capsize = (inputs.CaptureCnt >> 20) & 0x3;
-    if (capsize != 3)
-        return inputs.HasAcceptedDisplayReplacement;
-
-    const u32 dstblock = (inputs.CaptureCnt >> 16) & 0x3;
-    if (dstblock != inputs.DisplayBank)
-        return inputs.HasAcceptedDisplayReplacement;
-
-    const u32 dstmode = (inputs.CaptureCnt >> 29) & 0x3;
-    u32 eva = inputs.CaptureCnt & 0x1F;
-    if (eva > 16)
-        eva = 16;
-
-    if (dstmode == 0)
-        return true;
-    return ((dstmode == 2 || dstmode == 3) && eva > 0) ||
+    const auto layout = DisplayCaptureLayout::Decode(inputs.CaptureCnt);
+    const auto sources = DisplayCaptureLayout::DecodeSources(inputs.CaptureCnt);
+    return (layout.Size == 3 && layout.Bank == inputs.DisplayBank && !sources.Direct3D && sources.UsesA()) ||
            inputs.HasAcceptedDisplayReplacement;
 }
 

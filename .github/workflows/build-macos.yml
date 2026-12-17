@@ -55,11 +55,20 @@ jobs:
       - name: Install dependencies for package building
         run: |
           brew install autoconf automake autoconf-archive libtool python-setuptools
+      - name: Fetch universal MoltenVK
+        working-directory: ${{ runner.temp }}
+        run: |
+          # 1.4.0 still targets macOS 10.15 on Intel and 11 on Apple Silicon.
+          curl -fL --retry 3 -o MoltenVK.tar https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.0/MoltenVK-macos.tar
+          echo 'f4feaf6a4988352de8e6d49874ccc1cd6a45021e3cb476e8531bef7ecc73e93a  MoltenVK.tar' | shasum -a 256 -c -
+          tar -xf MoltenVK.tar MoltenVK/LICENSE MoltenVK/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib
+          lipo MoltenVK/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib -verify_arch x86_64 arm64
       - name: Set up CMake
         uses: lukka/get-cmake@latest
         with:
           cmakeVersion: ${{ env.CMAKE_VERSION }}
       - name: Restore vcpkg cache
+        id: vcpkg-cache
         uses: actions/cache/restore@v4
         with:
           path: ${{ github.workspace }}/vcpkg_cache
@@ -74,16 +83,72 @@ jobs:
         with:
           configurePreset: release-mac-${{ matrix.arch }}
           buildPreset: release-mac-${{ matrix.arch }}
-          configurePresetAdditionalArgs: "['-DMELONDS_EMBED_BUILD_INFO=ON', '-DBUILD_POLICY_TESTS=ON', '-DBUILD_DEBUG_EXPORT_TESTS=ON', '-DBUILD_RENDERER_SHADER_TESTS=OFF']"
+          configurePresetAdditionalArgs: >-
+            ['-DMELONDS_EMBED_BUILD_INFO=ON', '-DBUILD_POLICY_TESTS=ON', '-DBUILD_DEBUG_EXPORT_TESTS=ON',
+            '-DBUILD_RENDERER_SHADER_TESTS=OFF', '-DENABLE_VULKANRENDERER=ON', '-DVCPKG_MANIFEST_FEATURES=vulkan',
+            '-DVulkan_LIBRARY=${{ runner.temp }}/MoltenVK/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib',
+            '-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON', '-DCMAKE_INSTALL_RPATH=@executable_path/../Frameworks']
+      - name: Save vcpkg cache
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}/vcpkg_cache
+          key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
+      - name: Bundle and verify MoltenVK
+        working-directory: build/release-mac-${{ matrix.arch }}
+        run: |
+          mkdir -p melonDS.app/Contents/{Frameworks,Resources}
+          cp "$RUNNER_TEMP/MoltenVK/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib" melonDS.app/Contents/Frameworks/
+          cp "$RUNNER_TEMP/MoltenVK/LICENSE" melonDS.app/Contents/Resources/MoltenVK-LICENSE
+          exe=melonDS.app/Contents/MacOS/melonDS
+          otool -L "$exe" | grep -F '@rpath/libMoltenVK.dylib'
+          otool -l "$exe" | grep -F 'path @executable_path/../Frameworks'
+          codesign --force --sign - melonDS.app/Contents/Frameworks/libMoltenVK.dylib
+          codesign --force --sign - melonDS.app
+          codesign --verify --deep --strict melonDS.app
       - name: Test policies and debug exports
-        run: ctest --test-dir build/release-mac-${{ matrix.arch }} --output-on-failure --no-tests=error --timeout 300 --output-junit test-results.xml
+        working-directory: build/release-mac-${{ matrix.arch }}
+        shell: bash
+        run: |
+          args=(--output-on-failure --no-tests=error --timeout 300)
+          if [[ "${{ matrix.arch }}" == x86_64 ]]; then
+            # The Intel VM reported zero size and alignment for a Metal placement heap buffer.
+            export MVK_CONFIG_USE_MTLHEAP=0
+          fi
+          set -o pipefail
+          if ctest "${args[@]}" --output-junit test-results.xml 2>&1 | tee test-console.log; then
+            exit 0
+          fi
+
+          # Retry only an isolated Cocoa abort on the Intel virtual GPU.
+          [[ "${{ matrix.arch }}" == x86_64 ]] || exit 1
+          [[ $(cat Testing/Temporary/LastTestsFailed.log) =~ ^[0-9]+:vulkan-window-cocoa-lifecycle$ ]] || exit 1
+          grep -q 'Apple Paravirtual device' Testing/Temporary/LastTest.log
+          grep -q 'vulkan-window-cocoa-lifecycle .*Subprocess aborted' test-console.log
+          cp Testing/Temporary/LastTest.log Testing/Temporary/LastTest-heaps-off.log
+          echo "::warning::Intel Cocoa test aborted with Metal heaps disabled. Retrying without argument buffers."
+          MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=0 ctest "${args[@]}" \
+            -R '^vulkan-window-cocoa-lifecycle$' --output-junit test-results-retry.xml
+      - name: Collect Intel Mac crash reports
+        if: always() && matrix.arch == 'x86_64'
+        working-directory: build/release-mac-${{ matrix.arch }}
+        shell: bash
+        run: |
+          if [[ -f test-results-retry.xml || -f Testing/Temporary/LastTestsFailed.log ]]; then
+            mkdir -p crash-reports
+            sleep 3
+            for report in "$HOME"/Library/Logs/DiagnosticReports/melonDS*.{ips,crash}; do
+              if [[ -f "$report" ]]; then cp "$report" crash-reports/; fi
+            done
+          fi
       - name: Upload test reports
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: test-results-macos-${{ matrix.arch }}
           path: |
-            build/release-mac-${{ matrix.arch }}/test-results.xml
+            build/release-mac-${{ matrix.arch }}/test-results*.xml
+            build/release-mac-${{ matrix.arch }}/crash-reports/
             build/release-mac-${{ matrix.arch }}/Testing/Temporary/*.log
           retention-days: 14
       - name: Compress app bundle
@@ -109,11 +174,6 @@ jobs:
           archive: false
           if-no-files-found: error
           retention-days: 14
-      - name: Save vcpkg cache
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ github.workspace }}/vcpkg_cache
-          key: vcpkg-${{ matrix.arch }}-osx-cmake-${{ env.CMAKE_VERSION }}-${{ hashFiles('vcpkg.json') }}
 
   universal-binary:
     name: Universal binary
@@ -139,9 +199,10 @@ jobs:
           unzip x86_64/*.zip -d x86_64
           unzip arm64/*.zip -d arm64
           lipo {x86_64,arm64}/melonDS.app/Contents/MacOS/melonDS -create -output melonDS
-          lipo melonDS -verify_arch x86_64 arm64
           cp -a arm64/melonDS.app melonDS.app
           cp melonDS melonDS.app/Contents/MacOS/melonDS
+          lipo melonDS.app/Contents/MacOS/melonDS -verify_arch x86_64 arm64
+          lipo melonDS.app/Contents/Frameworks/libMoltenVK.dylib -verify_arch x86_64 arm64
           codesign --force -s - --deep melonDS.app
           codesign --verify --deep --strict melonDS.app
           cp arm64/README.md arm64/LICENSE .

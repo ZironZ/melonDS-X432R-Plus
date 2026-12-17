@@ -60,6 +60,7 @@ layout(std140) uniform ubCompositorConfig
 
 uniform int uScaleFactor;
 uniform int uDebugLayer;
+uniform bool uUseScanlineBlendState;
 
 smooth in vec4 fTexcoord;
 
@@ -123,6 +124,11 @@ vec4 BG1CalcAndFetch(vec2 coord, int line)
 
 vec4 BG2CalcAndFetch(vec2 coord, int line)
 {
+    // Mosaic repeats the first screen sample of each block. The line
+    // origin already accounts for vertical mosaic.
+    if (uScanline[line].BGMosaicEnable[2])
+        coord = vec2(floor(coord.x) - float(MosaicX), 0.0);
+
     ivec2 bgoffset = uScanline[line].BGOffset[2];
     vec2 bgpos;
     if (uBGConfig[2].Type >= 2)
@@ -136,9 +142,6 @@ vec4 BG2CalcAndFetch(vec2 coord, int line)
     {
         bgpos = vec2(bgoffset.xy) + coord;
     }
-
-    if (uScanline[line].BGMosaicEnable[2])
-        bgpos = floor(bgpos) - vec2(MosaicX, 0);
 
     if (uBGConfig[2].Type >= 7)
     {
@@ -162,6 +165,11 @@ vec4 BG2CalcAndFetch(vec2 coord, int line)
 
 vec4 BG3CalcAndFetch(vec2 coord, int line)
 {
+    // Mosaic repeats the first screen sample of each block. The line
+    // origin already accounts for vertical mosaic.
+    if (uScanline[line].BGMosaicEnable[3])
+        coord = vec2(floor(coord.x) - float(MosaicX), 0.0);
+
     ivec2 bgoffset = uScanline[line].BGOffset[3];
     vec2 bgpos;
     if (uBGConfig[3].Type >= 2)
@@ -175,9 +183,6 @@ vec4 BG3CalcAndFetch(vec2 coord, int line)
     {
         bgpos = vec2(bgoffset.xy) + coord;
     }
-
-    if (uScanline[line].BGMosaicEnable[3])
-        bgpos = floor(bgpos) - vec2(MosaicX, 0);
 
     if (uBGConfig[3].Type >= 7)
     {
@@ -373,15 +378,18 @@ void main()
         }
     }
 
+    int blendCnt = uUseScanlineBlendState ? uScanline[line].BlendCnt : uBlendCnt;
+    int blendEffect = uUseScanlineBlendState ? uScanline[line].BlendEffect : uBlendEffect;
+    ivec3 blendCoef = uUseScanlineBlendState ? uScanline[line].BlendCoef : uBlendCoef;
     int effect = 0;
     int eva = 0;
     int evb = 0;
-    int evy = uBlendCoef[2];
+    int evy = blendCoef[2];
     int sourceMask2Shifted = sourceMask2 << 8;
     bool bg0Allowed = ((winsel & (1u << 0)) != 0u);
     bool blendAllowed = ((winsel & (1u << 5)) != 0u);
 
-    if ((specialType != 0) && ((uBlendCnt & sourceMask2Shifted) != 0))
+    if ((specialType != 0) && ((blendCnt & sourceMask2Shifted) != 0))
     {
         if (specialType == 1)
         {
@@ -392,8 +400,8 @@ void main()
         else if (specialType == 2)
         {
             effect = 1;
-            eva = uBlendCoef[0];
-            evb = uBlendCoef[1];
+            eva = blendCoef[0];
+            evb = blendCoef[1];
         }
         else
         {
@@ -402,15 +410,15 @@ void main()
             evb = 16 - eva;
         }
     }
-    else if (((uBlendCnt & sourceMask1) != 0) && blendAllowed)
+    else if (((blendCnt & sourceMask1) != 0) && blendAllowed)
     {
-        effect = uBlendEffect;
+        effect = blendEffect;
         if (effect == 1)
         {
-            if ((uBlendCnt & sourceMask2Shifted) != 0)
+            if ((blendCnt & sourceMask2Shifted) != 0)
             {
-                eva = uBlendCoef[0];
-                evb = uBlendCoef[1];
+                eva = blendCoef[0];
+                evb = blendCoef[1];
             }
             else
                 effect = 0;

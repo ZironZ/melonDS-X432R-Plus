@@ -1,4 +1,6 @@
 #version 140
+// SHARED_PIXEL_CENTER_SAMPLING
+uniform int uSpriteOutputScale = 1;
 
 uniform sampler2D SpriteTex;
 uniform sampler2D EnhancedSpriteTex;
@@ -19,36 +21,17 @@ uniform int uExplicitAlphaReconstruction = -1;
 uniform bool uXBRZPresentationOnly;
 uniform int uAffineOBJPresentationCoverageMode;
 uniform bool uOrderedPresentationBand;
+uniform bool uLocalizedCoverage;
 
 const int AffineOBJCoverage_None = 0;
+const int AffineOBJCoverage_Window = 10;
 const int AffineOBJCoverage_ScalerAlpha = 1;
 const int AffineOBJCoverage_BilinearScalerAlpha = 3;
 const int AffineOBJCoverage_NativeAlpha = 5;
 const int AffineOBJCoverage_ScalerContour = 6;
 const int AffineOBJCoverage_Spline36Contour = 7;
 
-struct sOAM
-{
-    ivec2 Position;
-    bvec2 Flip;
-    ivec2 Size;
-    ivec2 BoundSize;
-    int OBJMode;
-    int Type;
-    int PalOffset;
-    int TileOffset;
-    int TileStride;
-    int Rotscale;
-    int BGPrio;
-    bool Mosaic;
-};
-
-layout(std140) uniform ubSpriteConfig
-{
-    int uVRAMMask;
-    ivec4 uRotscale[32];
-    sOAM uOAM[128];
-};
+// CACHED_OBJ_ARTWORK
 
 layout(std140) uniform ubSpriteScanlineConfig
 {
@@ -76,23 +59,12 @@ bool ShouldFilterSprite(int sprite)
 
 bool ShouldUseEnhancedSprite(int sprite)
 {
-    return uUseEnhancedSpriteSource && uOAM[sprite].Rotscale != -1 &&
+    return uUseEnhancedSpriteSource &&
+           (uOAM[sprite].Rotscale != -1 || (uLocalizedCoverage && uXBRZPresentationOnly)) &&
            uOAM[sprite].Type < 3;
 }
 
-float Spline36Weight(float x)
-{
-    x = abs(x);
-
-    if (x < 1.0)
-        return (((13.0 / 11.0 * x - 453.0 / 209.0) * x - 3.0 / 209.0) * x + 1.0);
-    else if (x < 2.0)
-        return (((-6.0 / 11.0 * x + 612.0 / 209.0) * x - 1038.0 / 209.0) * x + 540.0 / 209.0);
-    else if (x < 3.0)
-        return (((1.0 / 11.0 * x - 159.0 / 209.0) * x + 434.0 / 209.0) * x - 384.0 / 209.0);
-
-    return 0.0;
-}
+// SHARED_SPLINE36_WEIGHTS
 
 vec4 FetchSpriteTexel(int sprite, ivec2 coord)
 {
@@ -122,45 +94,17 @@ vec4 GetSpritePixelEnhanced(int sprite, vec2 coord,
                             out float presentationCoverage)
 {
     vec4 nearestColor = GetSpritePixelNearest(sprite, coord);
-    ivec2 scale = ivec2(uEnhancedSpriteSourceScale);
-    ivec2 size = uOAM[sprite].Size * scale;
-    vec4 enhancedColor;
-    if (uLinearEnhancedSpriteSource)
-    {
-        vec2 source = coord * vec2(scale) - vec2(0.5);
-        ivec2 base = ivec2(floor(source));
-        vec2 frac = fract(source);
-        vec4 c00 = FetchEnhancedSpriteTexel(sprite, base);
-        vec4 c10 = FetchEnhancedSpriteTexel(sprite, base + ivec2(1, 0));
-        vec4 c01 = FetchEnhancedSpriteTexel(sprite, base + ivec2(0, 1));
-        vec4 c11 = FetchEnhancedSpriteTexel(sprite, base + ivec2(1, 1));
-        enhancedColor = mix(mix(c00, c10, frac.x),
-                            mix(c01, c11, frac.x), frac.y);
-    }
-    else
-    {
-        ivec2 enhancedCoord = clamp(ivec2(coord * vec2(scale)),
-                                    ivec2(0), size - 1);
-        enhancedColor = FetchEnhancedSpriteTexel(sprite, enhancedCoord);
-    }
-    presentationCoverage = enhancedColor.a;
-    if (uExplicitAlphaReconstruction >= 0)
-    {
-        // RGB interpolation and alpha interpolation are separate decisions.
-        if (uExplicitAlphaReconstruction == 0 || uExplicitAlphaReconstruction == 4)
-            presentationCoverage = FetchEnhancedSpriteTexel(sprite, ivec2(floor(coord * vec2(scale)))).a;
-        else
-        {
-            vec2 p = coord * vec2(scale) - vec2(0.5);
-            ivec2 b = ivec2(floor(p));
-            vec2 f = fract(p);
-            presentationCoverage = mix(mix(FetchEnhancedSpriteTexel(sprite, b).a,
-                FetchEnhancedSpriteTexel(sprite, b + ivec2(1, 0)).a, f.x),
-                mix(FetchEnhancedSpriteTexel(sprite, b + ivec2(0, 1)).a,
-                FetchEnhancedSpriteTexel(sprite, b + ivec2(1, 1)).a, f.x), f.y);
-        }
-    }
-    return vec4(enhancedColor.rgb, nearestColor.a);
+    int slot = uUseAssembledSource ? uAssembledSlots[sprite] : -1;
+    int index = slot < 0 ? sprite : slot;
+    ivec2 origin = ivec2(index & 15, index >> 4) * (64 * uEnhancedSpriteSourceScale);
+    ivec4 region = EnhancedSpriteRegion(sprite);
+    vec4 rgba = slot < 0
+        ? SampleCachedOBJArtwork(EnhancedSpriteTex, origin, region, uOAM[sprite].Size, coord,
+                                 uEnhancedSpriteSourceScale, uLinearEnhancedSpriteSource, uExplicitAlphaReconstruction)
+        : SampleCachedOBJArtwork(AssembledSpriteTex, origin, region, uOAM[sprite].Size, coord,
+                                 uEnhancedSpriteSourceScale, uLinearEnhancedSpriteSource, uExplicitAlphaReconstruction);
+    presentationCoverage = rgba.a;
+    return vec4(rgba.rgb, nearestColor.a);
 }
 
 vec4 GetEnhancedPresentationSample(int sprite, vec2 coord,
@@ -324,56 +268,20 @@ vec4 GetSpritePixelCoverage(int sprite, vec2 coord, out float coverage)
     return nearestColor;
 }
 
-vec4 GetSpritePixelSpline36Impl(int sprite, vec2 coord,
-                                bool requireNativeCenter)
+#define OBJ_SOURCE_HANDLE int
+#define FetchOBJSource FetchSpriteTexel
+#define OBJ_CONTOUR_SIZE(source) uOAM[source].Size
+#define FetchOBJContourSource FetchSpriteTexel
+// SHARED_OBJ_SOURCE_SPLINE36
+// SHARED_OBJ_SOURCE_CONTOUR
+#undef FetchOBJContourSource
+#undef OBJ_CONTOUR_SIZE
+#undef FetchOBJSource
+#undef OBJ_SOURCE_HANDLE
+
+vec4 GetSpritePixelSpline36Impl(int sprite, vec2 coord, bool requireNativeCenter)
 {
-    vec4 nearestColor = GetSpritePixelNearest(sprite, coord);
-    if (requireNativeCenter && nearestColor.a <= 0.0)
-        return vec4(0.0);
-
-    vec2 srcCoord = coord - vec2(0.5);
-    ivec2 baseCoord = ivec2(floor(srcCoord));
-    vec2 frac = fract(srcCoord);
-
-    float wx[6];
-    float wy[6];
-    float wxsum = 0.0;
-    float wysum = 0.0;
-    for (int i = 0; i < 6; i++)
-    {
-        wx[i] = Spline36Weight(float(i - 2) - frac.x);
-        wy[i] = Spline36Weight(float(i - 2) - frac.y);
-        wxsum += wx[i];
-        wysum += wy[i];
-    }
-
-    vec3 accum = vec3(0.0);
-    vec3 minColor = vec3(1.0);
-    vec3 maxColor = vec3(0.0);
-    float totalWeight = 0.0;
-
-    for (int y = 0; y < 6; y++)
-    {
-        float wyNorm = wy[y] / wysum;
-        for (int x = 0; x < 6; x++)
-        {
-            float weight = (wx[x] / wxsum) * wyNorm;
-            vec4 sampleColor = FetchSpriteTexel(sprite, baseCoord + ivec2(x - 2, y - 2));
-            if (sampleColor.a <= 0.0)
-                continue;
-
-            accum += sampleColor.rgb * weight;
-            minColor = min(minColor, sampleColor.rgb);
-            maxColor = max(maxColor, sampleColor.rgb);
-            totalWeight += weight;
-        }
-    }
-
-    if (abs(totalWeight) <= 0.00001)
-        return nearestColor;
-
-    vec3 color = clamp(accum / totalWeight, minColor, maxColor);
-    return vec4(clamp(color, 0.0, 1.0), nearestColor.a);
+    return SampleOBJSourceSpline36(sprite, coord, requireNativeCenter);
 }
 
 vec4 GetSpritePixelSpline36(int sprite, vec2 coord)
@@ -392,38 +300,7 @@ vec4 GetSpritePixelSpline36Presentation(int sprite, vec2 coord)
 
 float GetSpritePixelSpline36Alpha(int sprite, vec2 coord)
 {
-    vec2 size = vec2(uOAM[sprite].Size);
-    if (any(lessThan(coord, vec2(0.0))) ||
-        any(greaterThanEqual(coord, size)))
-        return 0.0;
-
-    vec2 srcCoord = coord - vec2(0.5);
-    ivec2 baseCoord = ivec2(floor(srcCoord));
-    vec2 frac = fract(srcCoord);
-    float wx[6];
-    float wy[6];
-    float wxsum = 0.0;
-    float wysum = 0.0;
-    for (int i = 0; i < 6; i++)
-    {
-        wx[i] = Spline36Weight(float(i - 2) - frac.x);
-        wy[i] = Spline36Weight(float(i - 2) - frac.y);
-        wxsum += wx[i];
-        wysum += wy[i];
-    }
-
-    float alpha = 0.0;
-    for (int y = 0; y < 6; y++)
-    {
-        float wyNorm = wy[y] / wysum;
-        for (int x = 0; x < 6; x++)
-        {
-            float weight = (wx[x] / wxsum) * wyNorm;
-            alpha += FetchSpriteTexel(
-                sprite, baseCoord + ivec2(x - 2, y - 2)).a * weight;
-        }
-    }
-    return clamp(alpha, 0.0, 1.0);
+    return SampleOBJSourceContourAlpha(sprite, coord);
 }
 
 vec4 GetAffineOBJPresentationColor(int sprite, vec2 coord)
@@ -478,6 +355,63 @@ vec4 GetSpritePixel(int sprite, vec2 coord)
     return GetSpritePixelNearest(sprite, coord);
 }
 
+ivec2 GetExactSpritePosition(out bool inside)
+{
+    int scale = uSpriteOutputScale;
+    ivec2 pixel = ivec2(gl_FragCoord.xy);
+    // gl_FragCoord lies half a physical pixel from any integer boundary;
+    // this division cannot cross a native-pixel boundary through float error
+    // at the supported framebuffer sizes. Keep the affine transform integer.
+    ivec2 native = ivec2(gl_FragCoord.xy / float(scale));
+    ivec2 sub = pixel - native * scale;
+    ivec2 position = uOAM[fSpriteIndex].Position;
+    ivec2 size = uOAM[fSpriteIndex].Size;
+    ivec2 bound = uOAM[fSpriteIndex].BoundSize;
+    int y = (native.y - position.y) & 255;
+    ivec4 matrix;
+    ivec2 origin;
+    if (uOAM[fSpriteIndex].Rotscale != -1)
+    {
+        matrix = uRotscale[uOAM[fSpriteIndex].Rotscale];
+        origin = (-position.x-bound.x/2)*matrix.xz + (y-bound.y/2)*matrix.yw + size*128;
+    }
+    else
+    {
+        bvec2 flip = uOAM[fSpriteIndex].Flip;
+        matrix = ivec4(flip.x ? -256 : 256,0,0,flip.y ? -256 : 256);
+        origin = ivec2(flip.x ? (size.x+position.x)*256 : -position.x*256,
+                       flip.y ? (size.y-y)*256 : y*256);
+    }
+    ivec2 numerator = ivec2(
+        AffinePixelCenterNumerator(origin.x,matrix.x,matrix.y,native.x,sub.x,sub.y,scale),
+        AffinePixelCenterNumerator(origin.y,matrix.z,matrix.w,native.x,sub.x,sub.y,scale));
+    int denominator = 512*scale;
+    inside = all(greaterThanEqual(numerator,ivec2(0))) && all(lessThan(numerator,size*denominator));
+    return numerator;
+}
+
+vec4 GetExactCapturePixel(out bool inside)
+{
+    ivec2 numerator = GetExactSpritePosition(inside);
+    if (!inside) return vec4(0);
+    int scale = uSpriteOutputScale;
+    int denominator = 512*scale;
+    int width = uOAM[fSpriteIndex].Type == 3 ? 128 : 256;
+    ivec2 offset = ivec2(uOAM[fSpriteIndex].TileOffset) >> ivec2(1,width == 128 ? 8 : 9);
+    offset &= ivec2(width-1);
+    ivec2 extent = textureSize(Capture256Tex,0).xy;
+    int sourceScale = extent.x >> (width == 128 ? 7 : 8);
+    // Ordinary enhanced rendering uses the retained source grid directly.
+    // Cancel equal scales before division, including the non-power-of-two 3x
+    // case. A different render target scale retains exact integer resampling.
+    ivec2 texel = sourceScale == scale ? (numerator >> 9) + offset*sourceScale
+        : ((numerator+offset*denominator)*sourceScale)/denominator;
+    // A source is at most 64 texels wide/tall. The wrapped tile origin plus
+    // that extent can cross each capture edge at most once.
+    texel -= ivec2(greaterThanEqual(texel,extent))*extent;
+    return texelFetch(Capture256Tex,ivec3(texel,uOAM[fSpriteIndex].TileStride),0);
+}
+
 void main()
 {
     vec4 col, flags = vec4(0);
@@ -495,12 +429,33 @@ void main()
         if (uOAM[fSpriteIndex].Rotscale != -1)
             ymin = -float(uOAM[fSpriteIndex].Size.y) / 2.0;
 
-        float mosy = coord.y - (line - mosline);
-        if (coord.y >= ymin)
-            coord.y = max(mosy, ymin);
+        coord.y = SpriteMosaicCoordinate(coord.y,ymin,line-mosline);
+        // Horizontal repetition happens after OBJ priority resolution.
+        // Its source must be the native sample before affine rotation.
+        if (uOAM[fSpriteIndex].Rotscale != -1)
+            coord = floor(coord);
     }
 
-    if (uOAM[fSpriteIndex].Rotscale != -1)
+    if (uAffineOBJPresentationCoverageMode == AffineOBJCoverage_Window &&
+        uOAM[fSpriteIndex].Type < 2 && !uOAM[fSpriteIndex].Mosaic)
+    {
+        bool inside;
+        ivec2 numerator = GetExactSpritePosition(inside);
+        if (!inside) discard;
+        vec2 center = vec2(numerator) / float(512 * uSpriteOutputScale);
+        float member = FetchSpriteTexel(fSpriteIndex, numerator / (512 * uSpriteOutputScale)).a;
+        oFlags = vec4(0.0, 0.0, member, 0.0);
+        oColor = vec4(0.0);
+        oCoverage = vec4(SampleOBJWindowCoverage(fSpriteIndex, center), 0.0, 0.0, 0.0);
+        return;
+    }
+
+    bool exactCapture = uSpriteOutputScale > 1 &&
+        (uOAM[fSpriteIndex].Type == 3 || uOAM[fSpriteIndex].Type == 4) && !uOAM[fSpriteIndex].Mosaic;
+    bool exactNative = uSpriteOutputScale > 1 && uOAM[fSpriteIndex].Type < 3 &&
+        !uOAM[fSpriteIndex].Mosaic && !ShouldFilterSprite(fSpriteIndex) &&
+        !ShouldUseEnhancedSprite(fSpriteIndex) && !uXBRZPresentationOnly;
+    if (uOAM[fSpriteIndex].Rotscale != -1 && !exactCapture && !exactNative)
     {
         // rotscale sprite
         // fTexcoord is based on the sprite center
@@ -532,12 +487,19 @@ void main()
     if (uXBRZPresentationOnly &&
         (!presentationSourceAvailable ||
          (uOAM[fSpriteIndex].OBJMode != 0 &&
-          uOAM[fSpriteIndex].OBJMode != 3) ||
+          uOAM[fSpriteIndex].OBJMode != 3 &&
+          (uLocalizedCoverage || uOAM[fSpriteIndex].OBJMode != 1)) ||
          uOAM[fSpriteIndex].Mosaic))
         discard;
 
     if (uRenderTransparent)
     {
+        if (exactNative)
+        {
+            bool inside;
+            GetExactSpritePosition(inside);
+            if (!inside) discard;
+        }
         // set BG priority and mosaic flags for transparent pixels
 
         if (uOAM[fSpriteIndex].Mosaic)
@@ -551,7 +513,22 @@ void main()
         return;
     }
 
-    if (uOAM[fSpriteIndex].Type == 3)
+    if (exactNative)
+    {
+        bool inside;
+        ivec2 numerator = GetExactSpritePosition(inside);
+        if (!inside) discard;
+        col = FetchSpriteTexel(fSpriteIndex, numerator/(512*uSpriteOutputScale));
+        coverage = col.a;
+    }
+    else if (exactCapture)
+    {
+        bool inside;
+        col = GetExactCapturePixel(inside);
+        if (!inside) discard;
+        coverage = col.a;
+    }
+    else if (uOAM[fSpriteIndex].Type == 3)
     {
         coord += (ivec2(uOAM[fSpriteIndex].TileOffset) >> ivec2(1, 8));
         coord *= (1.0/128.0);
@@ -674,6 +651,8 @@ void main()
                 enhancedColor = GetEnhancedPresentationSample(
                     fSpriteIndex, coord, presentationCoverage);
             }
+            if (uLocalizedCoverage && uOAM[fSpriteIndex].Rotscale == -1)
+                presentationCoverage = ConstrainOBJSourceCoverage(fSpriteIndex, coord, presentationCoverage);
             // Keep the native owner even when reconstruction contracts its
             // contour. The normal-color union may contain an assembled lower
             // source here; dropping this owner would reject that union against
@@ -691,7 +670,16 @@ void main()
                 float presentationCoverage = 0.0;
                 vec4 enhancedColor = GetSpritePixelEnhanced(fSpriteIndex, coord,
                                                              presentationCoverage);
-                if (enhancedColor.a > 0.0)
+                if (uLocalizedCoverage)
+                {
+                    // Like scanout, admit fractional edge coverage instead
+                    // of clipping it to the nearest native sprite texel.
+                    if (uEnhancedSpriteSourceRegions[fSpriteIndex].z <= 0)
+                        presentationCoverage = ConstrainOBJSourceCoverage(fSpriteIndex, coord, presentationCoverage);
+                    col = vec4(enhancedColor.rgb, presentationCoverage > 0.0 ? 1.0 : 0.0);
+                    coverage = presentationCoverage;
+                }
+                else if (enhancedColor.a > 0.0)
                 {
                     col = enhancedColor;
                     coverage = presentationCoverage;
@@ -764,7 +752,8 @@ void main()
 
     oColor = col;
     oFlags = flags;
-    float affineWinner = uOAM[fSpriteIndex].Rotscale != -1 ? 1.0 : 0.0;
+    float affineWinner = uOAM[fSpriteIndex].Rotscale != -1 ||
+        (uLocalizedCoverage && uXBRZPresentationOnly) ? 1.0 : 0.0;
     float spriteIndex = float(fSpriteIndex) / 255.0;
     oCoverage = vec4(coverage, affineWinner, spriteIndex,
                      uXBRZPresentationOnly ? nativePresence : 0.0);

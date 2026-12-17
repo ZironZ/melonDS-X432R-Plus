@@ -27,7 +27,7 @@ POLICY_TEST(AutomaticAffineAlphaFollowsSelectedScalerAndPreservesOverrides)
     const A expected[] = {A::Spline36, A::NNEDI3, A::XBRZ, A::NNEDI3, A::NNEDI3, A::NNEDI3};
     for (int rgb = 0; rgb < 6; ++rgb)
     {
-        const auto algorithm = S::GetGLScaleAlgorithm(rgb);
+        const auto algorithm = S::GetScaleAlgorithm(rgb);
         CHECK(S::ResolveAffineAlphaReconstruction(A::Automatic, algorithm) == expected[rgb]);
         for (int alpha = 0; alpha < 5; ++alpha)
         {
@@ -63,8 +63,8 @@ POLICY_TEST(ScalingWithoutComputeUsesSupportedRGBAndAlphaTogether)
         settings.ScaleFactor = 4;
         settings.WholeScene2D.Enabled = true;
         settings.TextureScaling.Enabled = true;
-        settings.WholeScene2D.Algorithm = S::GetGLScaleAlgorithm(rgb);
-        settings.TextureScaling.Algorithm = S::GetGLScaleAlgorithm(rgb);
+        settings.WholeScene2D.Algorithm = S::GetScaleAlgorithm(rgb);
+        settings.TextureScaling.Algorithm = S::GetScaleAlgorithm(rgb);
         settings.WholeScene2D.HybridAffineAlpha = S::GetAffineAlphaReconstruction(alpha);
         settings.TextureScaling.Alpha = S::GetTextureAlpha(textureAlpha);
         settings.WholeScene2D.HybridNNEDI3PremultipliedRGB = true;

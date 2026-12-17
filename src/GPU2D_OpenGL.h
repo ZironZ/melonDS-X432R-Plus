@@ -26,6 +26,8 @@
 #include <variant>
 #include <vector>
 #include "OpenGLSupport.h"
+#include "WidePattern.h"
+#include "GLReconstructionScratch.h"
 #include "GPU2D.h"
 #include "CaptureCopyTracker.h"
 #include "GLBGVRAMUploadCache.h"
@@ -33,27 +35,15 @@
 #include "RendererDebug.h"
 #include "RendererSettings.h"
 #include "WholeSceneOutputPlan.h"
+#include "WholeSceneCoordinator.h"
+#include "WholeSceneNativeProductLedger.h"
 #include "WholeSceneScalePolicy.h"
 #include "WholeSceneConnectedOBJPolicy.h"
 
 namespace melonDS
 {
 class GLRenderer;
-
-struct StrictAffineOrderedRecipeIntent
-{
-    bool Assessed = false;
-    bool OrdinaryBandEligible = false;
-    bool NoAffineExtensionEligible = false;
-    bool PlannedOrderedRequested = false;
-    bool AtomicRecipe = false;
-    bool PreservedBehindRecipe = false;
-    WholeSceneOBJBandClassification Classification;
-    WholeSceneOBJOperandPlan OperandPlan;
-    WholeSceneCompositorRecipe SemanticBaseRecipe;
-    WholeSceneCompositorRecipe OrderedRecipe;
-    WholeSceneOperandExcludedOverlayRecipe OverlayRecipe;
-};
+struct LocalizedOBJFootprint;
 
 class GLRenderer2D : public Renderer2D
 {
@@ -63,11 +53,10 @@ public:
     bool Init() override;
     void Reset() override;
 
-    bool InitShaders();
+    bool InitShaders(bool enhanced);
+    bool SelectCompositor(bool enhanced, GLRenderer2D& other);
     bool InitShaders(GLRenderer2D& other);
     void DeleteShaders();
-
-    void PostSavestate();
 
     void SetScaleFactor(int scale);
     void SetRenderSettings(int scale, const RendererSettings::WholeScene2DScaleSettings& settings);
@@ -139,6 +128,7 @@ private:
     GLuint SpriteShader {};
     GLint SpriteRenderTransULoc {};
     GLint SpriteFilterModeULoc;
+    GLint SpriteOutputScaleULoc;
     GLint SpriteAffineSourceEnhancementOnlyULoc;
     GLint SpriteUseEnhancedSourceULoc;
     GLint SpriteEnhancedSourceScaleULoc;
@@ -151,31 +141,90 @@ private:
     GLuint SpriteVtxArray {};
     u16 SpriteVtxData[(5 * 6) * 256];
 
-    GLuint CompositorShader {};
     GLuint CompositorConfigUBO {};
-    GLint CompositorScaleULoc {};
-    GLint CompositorOBJNativeResolutionULoc;
-    GLint CompositorLayerFilterModeULoc;
-    GLint CompositorLayerFilterNoWrapULoc;
-    GLint CompositorAffineSourceEnhancementOnlyULoc;
-    GLint CompositorEnhancedBGMaskULoc;
-    GLint CompositorDebugTintULoc;
-    GLint CompositorSplit3DSemanticsULoc;
-    GLint CompositorSharpenSplit3DCoverageULoc;
-    GLint CompositorUseEnhancedOBJPresentationCoverageULoc;
-    GLint CompositorUseXBRZPresentationContourULoc;
-    GLint CompositorPresentationContourPremultipliedULoc;
-    GLint CompositorBilinearAffineBGPresentationULoc;
-    GLint CompositorEnhancedBGCoverageMaskULoc;
-    GLint CompositorReconstructedBGCandidateMaskULoc;
-    GLint CompositorAffineConstantBackdropProofMaskULoc;
-    GLint CompositorDirect3DEndpointModeULoc;
-    GLint CompositorUseScanlineStateULoc;
-    GLint CompositorForceOBJDisabledULoc;
+    struct CompositorProgram
+    {
+        GLuint Shader {};
+        GLint ScaleULoc {};
+        GLint OBJNativeResolutionULoc;
+        GLint LayerFilterModeULoc;
+        GLint LayerFilterNoWrapULoc;
+        GLint AffineSourceEnhancementOnlyULoc;
+        GLint EnhancedBGMaskULoc;
+        GLint DebugTintULoc;
+        GLint Split3DSemanticsULoc;
+        GLint SharpenSplit3DCoverageULoc;
+        GLint UseEnhancedOBJPresentationCoverageULoc;
+        GLint UseXBRZPresentationContourULoc;
+        GLint IsolatedAffineULoc;
+        GLint StackSettings, StackBounds, StackSources;
+        GLint OrdinaryUnderlayULoc;
+        GLint PresentationContourPremultipliedULoc;
+        GLint BilinearAffineBGPresentationULoc;
+        GLint WindowedAffineFilterInputULoc;
+        GLint EnhancedBGCoverageMaskULoc;
+        GLint ReconstructedBGCandidateMaskULoc;
+        GLint AffineConstantBackdropProofMaskULoc;
+        GLint Direct3DEndpointModeULoc;
+        GLint UseScanlineStateULoc;
+        GLint UseScanlineBlendStateULoc;
+        GLint ForceOBJDisabledULoc;
+
+        void BindInputs();
+    };
+    // Engine A owns both links. Engine B uses the same selected program and locations.
+    CompositorProgram StandardCompositor {};
+    CompositorProgram EnhancedCompositor {};
+    CompositorProgram* Compositor = nullptr;
+
+    // Native RGBA8 images are GPU products. Compare their exact texels before
+    // reusing an output, including ownership/coverage changes invisible in RGB.
+    struct FilterHistory
+    {
+        std::array<GLuint, 3> Inputs {};
+        std::array<int, 5> Settings {};
+        bool Valid = false;
+    };
+    FilterHistory LayerFilterHistory {};
+    // Exact CPU-side descriptions of the inputs actually drawn into each texture.
+    // Zero is reserved for producers whose texture contents cannot be identified.
+    struct InputHistory
+    {
+        std::vector<u8> Bytes;
+        u64 Revision = 0;
+    };
+    std::vector<u8> InputScratch;
+    u64 InputSequence = 0;
+    u64 FinishInputSnapshot(InputHistory& history);
+    bool AppendSpriteInputs(const u32* members);
+    void RecordSpriteRows(bool native, int first, int end, bool ordinary, int filter);
+    u64 CompositorInputRevision(bool foreground, int first, int end);
+    std::array<InputHistory, 2> SpriteInputHistory, CompositorInputHistory;
+    std::array<std::array<u64, 192>, 2> SpriteInputRows {};
+    std::array<u64, 22> BGTextureRevisions {};
+    std::array<InputHistory, WholeSceneOBJPresentationProductLimit> BandInputHistory;
+    u64 CurrentNativeInput = 0, FilteredNativeInput = 0, RetainedForegroundInput = 0;
+    u64 LayerReuseCount = 0, BandReuseCount = 0, ForegroundReuseCount = 0;
+    std::array<FilterHistory, WholeSceneOBJPresentationProductLimit> BandFilterHistory {};
+    GLuint FilterInputChangeShader = 0, FilterInputQuery = 0;
+    GLint FilterPlaneCountLoc = -1;
+    GLuint AlternateNativeFB = 0, AlternateCoverageTex = 0;
+    bool FilteredInputsCurrent = false;
+    bool FilteredCoverageDisplaced = false;
+
+    GLuint CompareFilterInputs(const FilterHistory& history, const std::array<int, 5>& settings,
+                               const GLuint* inputs, int count);
+    void PreserveFilterInputs(int ystart, int yend);
+    bool SwapLayerCoverage();
 
     GLuint NativePrepassShader {};
     GLint NativePrepassScaleULoc;
     GLint NativePrepassDebugLayerULoc;
+    GLint NativePrepassUseScanlineBlendStateULoc;
+    bool DrawUnmaskedNativeLayers4x(int ystart, int yend);
+    GLuint NativeSpline4xProgram {}, NativeSpline4xFB {}, NativeSpline4xRows[2] {};
+    GLint NativeSpline4xVertical = -1;
+    bool NativeSpline4xUnavailable = false;
     GLuint NativeUpscaleShader {};
     GLint NativeUpscaleScaleULoc;
     GLint NativeUpscaleLegacyFilterULoc;
@@ -214,7 +263,7 @@ private:
     GLint OverlayCompositeLegacyUnderlayULoc;
     GLint OverlayCompositeDirect3DPresentationSpaceULoc;
     GLint OverlayCompositeStraightDirect3DColorULoc;
-    GLint OverlayCompositeExplicit3DOperatorULoc;
+    GLint OverlayCompositeOperatorULoc;
     GLuint OverlayHybridCompositeShader {};
     GLint OverlayHybridCompositeScaleULoc;
     GLint OverlayHybridCompositeDebugTintULoc;
@@ -239,36 +288,23 @@ private:
     GLint NativeResolveUseForegroundOverlayULoc;
     GLint NativeResolveDebugTintULoc;
     GLint NativeResolveNativeExactOutputULoc;
+    GLint NativeResolveSplit3DCoverageULoc;
+    GLint NativeResolveSharpenSplit3DCoverageULoc;
     GLuint RGBAToYUVAShader {};
-    GLuint ArtCNNConvShaders[RendererSettings::GLArtCNNModelCount][7] {};
-    GLuint ArtCNNDepthToSpaceShaders[RendererSettings::GLArtCNNModelCount] {};
     GLuint Spline36Shader {};
+    GLuint Spline36RowTexture {};
+    int Spline36RowWidth {};
+    bool RenderNativeSpline36(GLuint source, GLuint target);
     GLuint ArtCNNYUVAToRGBA2xShader {};
     GLuint AlphaReplaceShader {};
     GLuint ReconstructionAlphaShader = 0;
-    GLuint ReconstructionAlphaWorkTex[3] {};
-    int ReconstructionAlphaWidth = 0, ReconstructionAlphaHeight = 0, ReconstructionAlphaScale = 0;
     GLuint MidpointAlphaShader {};
     GLuint TransparentRGBPadShader {};
     GLuint OpaqueOBJAssemblyShader = 0;
     GLuint OpaqueOBJAssemblyTex = 0, OpaqueOBJAssemblyFB = 0;
     int OpaqueOBJAssemblyWidth = 0, OpaqueOBJAssemblyHeight = 0;
-    GLuint NNEDI3VerticalComputeShader {};
-    GLuint NNEDI3HorizontalComputeShader {};
     GLuint XBRZPreprocessShader {};
     GLuint XBRZFreescaleShader {};
-    GLRenderer2D* CuNNyShaderOwner;
-    GLRenderer2D* ArtCNNShaderOwner;
-    GLRenderer2D* NNEDI3ComputeShaderOwner;
-    GLuint CuNNyInShaders[RendererSettings::GLCuNNyModelCount] {};
-    GLuint CuNNyConvShaders[RendererSettings::GLCuNNyModelCount][RendererSettings::GLCuNNyMaxConvPasses] {};
-    GLuint CuNNyOutShaders[RendererSettings::GLCuNNyModelCount] {};
-    bool CuNNyProgramsReady = false;
-    bool CuNNyProgramsFailed = false;
-    bool ArtCNNComputeProgramsReady = false;
-    bool ArtCNNComputeProgramsFailed = false;
-    bool NNEDI3ComputeProgramsReady = false;
-    bool NNEDI3ComputeProgramsFailed = false;
 
     // base index for a BG layer within the BG texture arrays
     // based on BG type and size
@@ -305,6 +341,7 @@ private:
     u64 BGLayerSourceGeneration[4] {1, 1, 1, 1};
     u64 BGLayerArtworkGeneration[4] {1, 1, 1, 1};
     GLBGArtworkCache BGArtworkCache[4];
+    GLBitmapArtworkCache BitmapArtworkCache[2];
     GLuint NativeBGPrerenderTexture[4] {};
     u16 UploadedBGPalette[256 * 65] {};
     bool UploadedBGPaletteValid = false;
@@ -314,24 +351,29 @@ private:
     u32 EnhancedBGLayerAlgorithm[4] {};
     bool EnhancedBGLayerBackdropPrecomposed[4] {};
     u32 EnhancedBGLayerBackdropColor[4] {};
+    // Keep scaled cache hits for short histories. Longer histories keep native
+    // inputs and reconstruct one scanline band at a time in the last slot.
+    static constexpr int CachedHistoricalEpochs = 3;
+    static constexpr int HistoricalEnhancedSlots = CachedHistoricalEpochs + 1;
     GLuint DeferredStrictAffineHistoricalBGLayerTex
         [DeferredScanlineStrictAffineInputs::MaxHistoricalSourceEpochs][4] {};
     GLuint DeferredStrictAffineHistoricalBGLayerMetaTex
         [DeferredScanlineStrictAffineInputs::MaxHistoricalSourceEpochs][4] {};
-    GLuint DeferredStrictAffineHistoricalBGLayerFB
-        [DeferredScanlineStrictAffineInputs::MaxHistoricalSourceEpochs][4] {};
+    // Native history is sampled directly. Only a deferred upscale needs a read FBO.
+    GLuint HistoricalBGReadFB = 0;
+    GLuint HistoricalTextStripTex[2] {}; // colour and ownership, allocated on first use
     u32 DeferredStrictAffineHistoricalBGLayerWidth
         [DeferredScanlineStrictAffineInputs::MaxHistoricalSourceEpochs][4] {};
     u32 DeferredStrictAffineHistoricalBGLayerHeight
         [DeferredScanlineStrictAffineInputs::MaxHistoricalSourceEpochs][4] {};
     GLuint DeferredStrictAffineHistoricalEnhancedBGLayerTex
-        [DeferredScanlineStrictAffineInputs::MaxHistoricalSourceEpochs][4] {};
+        [HistoricalEnhancedSlots][4] {};
     GLuint DeferredStrictAffineHistoricalEnhancedBGLayerFB
-        [DeferredScanlineStrictAffineInputs::MaxHistoricalSourceEpochs][4] {};
+        [HistoricalEnhancedSlots][4] {};
     u32 DeferredStrictAffineHistoricalEnhancedBGLayerWidth
-        [DeferredScanlineStrictAffineInputs::MaxHistoricalSourceEpochs][4] {};
+        [HistoricalEnhancedSlots][4] {};
     u32 DeferredStrictAffineHistoricalEnhancedBGLayerHeight
-        [DeferredScanlineStrictAffineInputs::MaxHistoricalSourceEpochs][4] {};
+        [HistoricalEnhancedSlots][4] {};
     GLuint EnhancedBGInputTex = 0;
     GLuint EnhancedBGInputFB = 0;
     GLuint EnhancedBGPreparedTex = 0;
@@ -450,6 +492,7 @@ private:
     GLuint NativeTopColorTex {};
     GLuint NativeSecondColorTex {};
     GLuint NativeMetaTex {};
+    GLuint MovieMetaTex {}, MovieMetaFB {};
     GLuint NativeOrdinaryOBJRGBATex {};
     GLuint NativeOrdinaryOBJPreparedTex {};
     GLuint NativeLayerDebugFB {};
@@ -506,60 +549,26 @@ private:
 
     CaptureBackedRouteGLResources CaptureBackedRouteGL[kCaptureBackedHandoffRouteSlots];
 
-    GLuint ArtCNNYUVTex {};
-    GLuint ArtCNNYUVFB {};
-    GLuint ArtCNNConv0Tex {};
-    GLuint ArtCNNConv0FB {};
-    GLuint ArtCNNConvWorkTex[2] {};
-    GLuint ArtCNNConvWorkFB[2] {};
-    GLuint ArtCNNPackedTex {};
-    GLuint ArtCNNPackedFB {};
+    // Screen scaling alternates with padded artwork. Redefining textures
+    // still in use by the previous pass can drain the command queue.
+    struct ArtCNNWorkspace
+    {
+        GLuint YUVTex {}, YUVFB {};
+        GLuint Conv0Tex {}, ConvWorkTex[2] {}, PackedTex {};
+        GLuint Luma2xTex {}, YUVA2xTex {}, RGBA2xTex {};
+        int Width = 0, Height = 0;
+        bool Ensure(int width, int height);
+        void Release();
+    } ScreenWork, ArtworkWork;
     GLuint NNEDI3Vertical4xTex {};
-    GLuint ArtCNNLuma2xTex {};
     GLuint NNEDI3Luma4xTex {};
-    GLuint ArtCNNYUVA2xTex {};
-    GLuint ArtCNNRGBA2xTex {};
     GLuint ArtCNNOutputFB {};
-    u32 ArtCNNWorkNativeWidth = 256;
-    u32 ArtCNNWorkNativeHeight = 192;
     GLuint NNEDI3VerticalTex {};
     GLuint XBRZInfoTex {};
     GLuint XBRZInfoFB {};
     u32 XBRZInfoWidth = 0;
     u32 XBRZInfoHeight = 0;
-    struct ReconstructionScratch
-    {
-        GLuint Texture = 0;
-        u32 Width = 0, Height = 0;
-        u64 LastUse = 0;
-        u64 Bytes() const { return u64(Width) * Height * 8; } // RGBA16F
-    };
-    // Each ping-pong index owns its own LRU: replacing an output can never
-    // evict the other index, which may still be the input of the next pass.
-    static constexpr u64 ReconstructionScratchBudget = 16 * 1024 * 1024;
-    static constexpr int ReconstructionScratchEntries = 4;
-    struct ReconstructionScratchSet
-    {
-        ReconstructionScratch Entries[ReconstructionScratchEntries] {};
-        ReconstructionScratch Large {};
-        u64 Clock = 0;
-    };
-    // Result and alpha roles cannot evict one another's live inputs. Each
-    // retains at most 8 MiB / four exact sizes, or one oversized working
-    // allocation. This bounds retention, not the largest supported image.
-    static constexpr u64 ReconstructionResultBudget = 8 * 1024 * 1024;
-    ReconstructionScratchSet CuNNyResultScratch, AlphaScratch[3];
-    ReconstructionScratch CuNNyScratch[2][ReconstructionScratchEntries] {};
-    // Requests exceeding the retained-storage budget keep the old renderer's
-    // one working allocation per index. These are released on returning to
-    // ordinary sizes; large backgrounds remain supported without an unbounded
-    // collection of oversized textures.
-    ReconstructionScratch CuNNyLargeScratch[2] {};
-    u64 CuNNyScratchClock = 0;
-    GLuint CuNNyWorkTex[2] {}; // Borrowed selections, never deleted directly.
-    GLuint StrictAffineCuNNy2xTex = 0; // Borrowed from CuNNyResultScratch.
-    u32 StrictAffineCuNNy2xWidth = 0;
-    u32 StrictAffineCuNNy2xHeight = 0;
+    GLReconstructionScratch Scratch;
 
     using WholeSceneScaleEligibility = ::melonDS::WholeSceneScaleEligibility;
     using WholeSceneNative3DSource = ::melonDS::WholeSceneNative3DSource;
@@ -576,6 +585,13 @@ private:
     bool WholeSceneScaleRequested;
     bool WholeSceneScaleSourceBoundaryGuard;
     RendererSettings::WholeScene2DScaleMode WholeSceneScaleMode;
+    bool ComposingBlendedCapture = false;
+    bool HasCaptureOnlyBlend() const;
+    RendererSettings::WholeScene2DScaleMode CompositionMode() const
+    {
+        return ComposingBlendedCapture ? RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale
+                                      : WholeSceneScaleMode;
+    }
     RendererSettings::GLScaleAlgorithm WholeSceneScaleAlgorithm;
     RendererSettings::WholeScene2DFragmentationFallback WholeSceneScaleFragmentationFallback;
     bool WholeSceneScaleExactFinalFallback;
@@ -588,6 +604,7 @@ private:
     bool WholeSceneScaleFinalUpscale3DCoverageAware;
     bool WholeSceneScaleFinalUpscale3DRepresentativeSemantics;
     bool WholeSceneScaleFinalUpscale3DSplitSemantics;
+    bool LegacyFilteredCapture = false;
     bool WholeSceneScaleFinalUpscale3DSharpenSplitCoverage;
     bool WholeSceneScaleOverlayLegacyUnderlay;
     bool WholeSceneScaleHybridWindowEdgeAssist;
@@ -601,7 +618,6 @@ private:
     RendererSettings::AffineAlphaReconstruction AffineAlpha = RendererSettings::AffineAlphaReconstruction::Bilinear;
     RendererSettings::AffineSampling AffineSampleGrid = RendererSettings::AffineSampling::OutputGrid;
     bool NNEDI3PremultipliedRGB = false;
-    bool EnsureReconstructionAlphaTextures(int width, int height, int scale);
     bool ReconstructAffineAlpha(GLuint source, GLuint rgb, GLuint target,
                                 int width, int height, int scale,
                                 StrictAffineSourceEnhancementDecision rgbEnhancement);
@@ -610,33 +626,10 @@ private:
     bool WholeSceneScaleHybridStrictAffineTopTextBG;
     bool WholeSceneScaleHybridStrictAffineMaskedOBJMLAA;
 
-    struct StrictAffineBGRoleKey
-    {
-        u32 Size[2] {};
-        u32 Type = 0;
-        u32 PalOffset = 0;
-        u32 TileOffset = 0;
-        u32 MapOffset = 0;
-        u32 Clamp = 0;
-
-        bool operator==(const StrictAffineBGRoleKey& other) const
-        {
-            return Size[0] == other.Size[0] &&
-                   Size[1] == other.Size[1] &&
-                   Type == other.Type &&
-                   PalOffset == other.PalOffset &&
-                   TileOffset == other.TileOffset &&
-                   MapOffset == other.MapOffset &&
-                   Clamp == other.Clamp;
-        }
-    };
-
-    StrictAffineBGRoleKey StrictAffineBGRoleKeys[4] {};
-    u32 StrictAffineBGRoleValidMask = 0;
+    StrictAffineGeometryHistory GeometryHistory {};
     u32 StrictAffineVisibleBGMask = 0;
     u32 StrictAffineIdentityEquivalentBGMask = 0;
     u32 StrictAffineTransformedBGMask = 0;
-    u8 StrictAffineIdentityStableFrames[4] {};
     bool StrictAffineHasAffineOBJ = false;
     bool StrictAffineHighResolutionGeometryRequired = true;
     GLuint AffineOverlapDebugTex = 0;
@@ -854,6 +847,7 @@ private:
     struct HandoffBackgroundChoice
     {
         GLuint Tex = 0;
+        bool BitmapOverlay = false;
         u64 BackgroundEpochSerial = 0;
         u64 Source3DSerial = 0;
         u32 Source3DSceneHash = 0;
@@ -862,6 +856,20 @@ private:
         WholeSceneCaptureAuthority Authority = WholeSceneCaptureAuthority::None;
     };
 
+    // Bindings and readiness for the last executed range. The frame ledger
+    // separately proves whether accumulated rows can be finalized together.
+    struct PreparedWholeScenePresentation
+    {
+        WholeSceneRenderPath Path = WholeSceneRenderPath::None;
+        int YStart = 0;
+        int YEnd = 0;
+        GLuint NativeStage3D = 0;
+        bool NativeExactFinalValid = false;
+        bool Native3DResolveValid = false;
+        bool Native3DSemanticsValid = false;
+        bool PhysicalFinalNativeInputValid = false;
+    };
+    PreparedWholeScenePresentation PreparedPresentation;
     WholeSceneRenderTrace WholeSceneTrace;
     WholeSceneOutputPlan WholeScenePlan;
     WholeSceneOutputRecipePreparation WholeSceneRecipePreparation;
@@ -873,6 +881,7 @@ private:
     u16 WholeScenePhysicalPresentationBrightnessNextState;
     WholeSceneDebugPoisonState WholeSceneDebugPoison;
     u32 WholeSceneCurrentFramePartialComposites;
+    bool WholeSceneBatchedBlend = false;
     u32 WholeScenePreviousFramePartialComposites;
     u32 WholeSceneHybridFragmentationGuardFrames;
     u32 WholeSceneCurrentFragmentationGuardFrames;
@@ -880,29 +889,8 @@ private:
     bool WholeSceneHybridFragmentationGuardTripped;
     bool WholeSceneCurrentFragmentationGuardTripped;
     bool WholeSceneFullFrameFinalizerUnsafeFrame;
-    u32 WholeSceneNativeChunkAccumulationPasses;
-    u32 WholeSceneFullFrameFinalizerPasses;
-    u32 WholeSceneNativeProductValidRows;
-    bool WholeSceneNativeProductsFrameComplete;
-    bool WholeSceneNativeProductRowValid[192];
-    struct WholeSceneNativeProductRowIdentity
-    {
-        bool Valid = false;
-        int ProductYStart = 0;
-        int ProductYEnd = 0;
-        WholeSceneOutputRepresentationKind Representation =
-            WholeSceneOutputRepresentationKind::None;
-        WholeSceneRenderPath Path = WholeSceneRenderPath::None;
-        u64 SourceGeneration = 0;
-        u64 RowEpochIdentity = 0;
-        u64 ProductIdentity = 0;
-    };
-    WholeSceneNativeProductRowIdentity WholeSceneNativeProductRowIdentities[192];
-    bool WholeSceneNativeProductRowIdentityValid;
-    WholeSceneNativeProductRowIdentityInvalidReason
-        WholeSceneNativeProductRowIdentityFailure;
-    u32 WholeSceneNativeProductIdentityRows;
-    u64 WholeSceneNativeProductFrameIdentity;
+    WholeSceneNativeProductLedger NativeProducts;
+    int NativeBGCaptureEnd = 0;
 
     struct DeferredScanlineStrictAffinePlan
     {
@@ -932,6 +920,7 @@ private:
         u64 SourceGeneration = 0;
         u64 SpriteGeneration = 0;
         u64 BGLayerGeneration[4] {};
+        u64 ArtworkGeneration[4] {};
         StrictAffineSourceEnhancementDecision SourceEnhancement =
             StrictAffineSourceEnhancementDecision::Disabled;
         int SourceModelIndex = -1;
@@ -939,15 +928,6 @@ private:
         [DeferredScanlineStrictAffineInputs::MaxHistoricalSourceEpochs];
     u32 DeferredStrictAffineHistoricalSourceEpochCount = 0;
     bool DeferredStrictAffineHistoricalSourceEpochOverflow = false;
-    bool WholeSceneNativeProductEpochValid;
-    u32 WholeSceneNativeProductEpochInvalidReason;
-    bool WholeSceneNativeProductEligibilityInitialized;
-    WholeSceneScaleEligibility WholeSceneNativeProductFrameEligibility;
-    WholeSceneScaleEligibility WholeSceneNativeProductLastEligibility;
-    bool WholeSceneNativeProductPathInitialized;
-    WholeSceneRenderPath WholeSceneNativeProductFramePath;
-    WholeSceneRenderPath WholeSceneNativeProductLastPath;
-    bool WholeSceneNativeProductFinalizerPathSeen;
     bool WholeSceneOverlayEndpointsValid;
     GLuint WholeSceneOverlayEndpointSourceTex {};
 
@@ -1170,10 +1150,13 @@ private:
     u8 ConnectedOBJSourcePartnerPlusOne[128] {};
     s32 EnhancedOBJSourceRegions[128][4] {};
     u64 EnhancedOBJSourceValidMask[2] {};
-    EnhancedOBJSourceKey SemanticAffineOBJRoleKeys[128] {};
-    u32 SemanticAffineOBJRoleRotscale[128] {};
-    u8 SemanticAffineOBJIdentityGrace[128] {};
-    u64 SemanticAffineOBJRoleMask[2] {};
+    struct
+    {
+        EnhancedOBJSourceKey Keys[128] {};
+        u32 Rotscale[128] {};
+        u8 IdentityGrace[128] {};
+        u64 Mask[2] {};
+    } SemanticAffineOBJRoles;
     u64 SpriteSourceGeneration = 1;
     // Exact input to SpritePreShader, tracked separately from the global
     // generation used by scanline/history ownership. No GPU readback or hash
@@ -1191,7 +1174,7 @@ private:
     {
         struct sScanline
         {
-            s32 BGOffset[4][4];     // really [4][2]
+            s32 BGOffset[4][4];     // xy: native offsets, zw: optional affine presentation deltas.
             s32 BGRotscale[2][4];
             u32 BackColor;          // 96
             u32 WinRegs;            // 100
@@ -1209,8 +1192,19 @@ private:
             u32 BlendCnt;
             u32 BlendEffect;
             u32 BlendCoef[4];
+
+            bool HasDirect3D() const { return Enable3D && BGPrio[0] < 4; }
         } uScanline[192];
     } ScanlineConfig {};
+
+    struct
+    {
+        int Line = -2;
+        u32 Display {};
+        u16 Control[2] {};
+        bool ScreenSwap {};
+        u16 MasterBrightness {};
+    } PreviousAffineScanline;
 
     struct sSpriteScanlineConfig
     {
@@ -1242,6 +1236,8 @@ private:
     bool CanContinueBitmapRows(const u8* vram, u32 mask) const;
     void PrepareBitmapRowRender(int end);
     void FlushBitmapRowsBeforeGap(int nextLine);
+    // Valid only between consecutive draws of the same overlay endpoint group.
+    bool EndpointScanlinesBound = false;
     void UploadCompositorScanlines(int first, int end);
     void ObserveCopiedCaptureRow(int line, const u8* vram, u32 mask);
     bool RenderCopiedCaptureOverlay();
@@ -1269,7 +1265,12 @@ private:
 
     u32 BGVRAMRange[4][4] {};
     GLBGVRAMUploadCache BGVRAMUploadCache;
+    NonStupidBitField<1024> PendingTextBGWrites;
+    bool JoinedTextBGRows = false;
+    bool CanDeferTextBGWrites(int line, const u8* vram, u32 bytes) const;
     u8 WideCoverUnstableBGMask = 0;
+    WidePatternPermissions BannerPermissions{};
+    std::array<u8,192> LetterboxEdgeOBJ{};
 
     bool LayerConfigDirty {};
     u8 DeferredLayerPrerenderDirty;
@@ -1278,11 +1279,23 @@ private:
 
     int LastSpriteLine {};
     u16 OAM[512] {};
+    struct SpriteBand
+    {
+        u16 Attributes[512];
+        int End;
+    };
+    // Short OAM histories share the live artwork. Never replay against
+    // another palette, VRAM layout or tile revision.
+    std::array<SpriteBand, 4> SpriteBands {};
+    unsigned SpriteBandCount = 0;
+    bool SpriteBandsInvalid = false;
+    u64 FirstSpriteGeneration = 0;
     u32 WideOBJWindowProofBits = 0;
 
     u32 SpriteDispCnt {};
     bool SpriteConfigDirty {};
     bool SpriteDirty {};
+    bool SpriteVRAMPending {};
 
     u16 TempPalBuffer[256 * (1 + (4*16))] {};
 
@@ -1401,7 +1414,7 @@ private:
     void UpdateCachedRegistersAndLayerConfig(u8 layerPreDirty);
     void UploadBGVRAM(NonStupidBitField<1024>& bgDirty, int line);
     void BuildWideCoverPolicies(int ystart, int yend, u32 (&policies)[192][2],
-                                u32 (*verticalPolicies)[2] = nullptr) const;
+                                u32 (*verticalPolicies)[2] = nullptr, WidePatternRows* patterns = nullptr) const;
     void UploadBGPalette(u32 paletteDirty, NonStupidBitField<64>& bgExtPalDirty);
     void PrerenderDirtyLayers(u8 layerPreDirty,
                               u8 rowLimitedBitmapMask,
@@ -1417,26 +1430,23 @@ private:
         WholeSceneScaleEligibility eligibility) const;
     void RecordWholeSceneNativeProductEligibility(WholeSceneScaleEligibility eligibility);
     void RecordWholeSceneNativeProductRenderPath(WholeSceneRenderPath path, int ystart, int yend);
-    bool CanFinalizeWholeSceneNativeProducts() const;
     void RecordWholeSceneNativeProductChunk(
         int ystart,
         int yend,
         const WholeSceneOutputRepresentationProduct& product);
-    bool AreWholeSceneNativeProductsComplete() const;
     DeferredScanlineStrictAffinePlan
         BuildDeferredScanlineStrictAffinePlan() const;
     bool HasSupportedDeferredStrictAffineRecordedState() const;
     WholeSceneOutputPlan BuildDeferredScanlineStrictAffineOutputPlan(
         const DeferredScanlineStrictAffinePlan& deferredPlan) const;
-    bool RenderDeferredScanlineStrictAffine(
+    void PromoteDeferredScanlineStrictAffine(
+        WholeSceneOutputPlan outputPlan,
         const DeferredScanlineStrictAffinePlan& deferredPlan);
-    bool ShouldUseCompositorExactOverlayEndpoints() const;
+    DeferredStrictAffinePromotionFailure RenderDeferredScanlineStrictAffine(
+        const DeferredScanlineStrictAffinePlan& deferredPlan);
+    void BeginWholeScenePresentation();
     void ResetWholeSceneRenderTrace();
     HybridCleanLegacyEligibilityInputs BuildHybridCleanLegacyEligibilityInputs() const;
-    u32 BuildWholeSceneConsideredRepresentationMask(
-        const WholeSceneCaptureBackedPlan& pathCapturePlan,
-        const WholeSceneCaptureBackedPlan& scaleCapturePlan,
-        bool strictAffineAvailable) const;
     u64 BuildWholeSceneRequiredChannelMask(int ystart, int yend) const;
     bool HasActiveOBJWindowParticipant() const;
     u64 BuildWholeSceneRepresentationSourceGeneration() const;
@@ -1445,10 +1455,13 @@ private:
         const u64* bgSourceGenerations = nullptr,
         u64 objSourceGeneration = 0) const;
     u64 BuildWholeSceneRowEpochIdentity(int ystart, int yend) const;
+    WholeScenePlanRangeFacts GatherWholeScenePlanRangeFacts(
+        int ystart, int yend, bool objVisible) const;
     WholeSceneOutputPlan BuildWholeSceneOutputPlan(
         int ystart,
         int yend,
-        const WholeScenePathDecisionInputs& pathInputs) const;
+        const WholeScenePathDecisionInputs& pathInputs,
+        bool finalizingFrame = false) const;
     WholeSceneCompositorRecipe BuildStrictAffineSemanticRecipeIntent(
         int ystart,
         int yend,
@@ -1459,7 +1472,7 @@ private:
         int yend,
         bool strictPathSelectedOverride = false,
         bool allowNoopBrightness = false) const;
-    void RecordWholeSceneRenderTrace(WholeSceneRenderPath path,
+    void RecordWholeScenePresentation(WholeSceneRenderPath path,
                                      int ystart,
                                      int yend,
                                      bool highRes3D = false,
@@ -1470,7 +1483,7 @@ private:
                                      bool currentFragmentationFallback = false);
     void RecordOutputPresentationMasterBrightness(WholeSceneCaptureEffectOwner owner,
                                                   u16 masterBrightness);
-    HybridSourceDecision ChooseHybridSourceDecision() const;
+    HybridSourceDecisionInputs GatherWholeSceneHybridSourceFacts() const;
     void RecordWholeSceneCaptureSemantics(WholeSceneCaptureBackedPlanRole role,
                                           WholeSceneCaptureRequestKind request,
                                           WholeSceneCaptureProductKind product,
@@ -1640,6 +1653,10 @@ private:
                                                                int yend = 192);
     WholeSceneScaleEligibility ClassifyWholeSceneScalePath() const;
     bool CanScaleMainEngineVRAMDisplayCaptureSourceA(u32 dispmode) const;
+    int MoviePlane(unsigned bank, u32 base, int height, int first, int end, int &top, int &firstSprite) const;
+    int MovieBitmapBank(int ystart, int yend) const;
+    bool CanUseCaptureBitmap(int bank, bool overlay, int ystart=0, int yend=192) const;
+    bool CanOverlayLiveCaptureSprites(int bank) const;
     bool CanUseWholeSceneMixedSourceACaptureBGPath() const;
     bool CanUseWholeSceneMixedCaptureBackedOBJOverlayPath() const;
     bool CanUseSourceABackgroundCurrentOverlayPath() const;
@@ -1650,19 +1667,17 @@ private:
     bool CanUseWholeSceneLegacyPath() const;
     bool CanUseWholeSceneHighResPath() const;
     bool CanUseWholeSceneOverlayOperatorPath() const;
+    bool CanBatchWholeSceneBlendChanges() const;
     bool CanUseWholeSceneFinalUpscalePath() const;
     bool CanUseWholeSceneNativeExactFloorPath() const;
     bool CanUsePhysicalFinalPostprocessNativeInputPath() const;
     bool CanUseWholeSceneHybridCleanLegacyCandidatePath() const;
+    bool ForceHybridOverlayAssist() const;
     bool CanUseWholeSceneIdentityEquivalentAffineFallbackPath() const;
     bool CanUseWholeSceneSplitLegacyFallbackPath() const;
     bool CanUseWholeSceneFullFrameFinalizerPath() const;
     bool CanUseWholeSceneRowOwnedDeferredFinalizerPath() const;
     bool CanUseWholeSceneForegroundOverlayPath() const;
-    bool CanUseWholeSceneArtCNNPath() const;
-    bool CanUseWholeSceneNNEDI3Path() const;
-    bool CanUseWholeSceneXBRZPath() const;
-    bool CanUseWholeSceneCuNNyPath() const;
     int WholeSceneHighResLayerFilterMode() const;
     bool WholeSceneHighResLayerFilterNoWrap() const;
     int WholeSceneHighResSpriteFilterMode() const;
@@ -1676,11 +1691,13 @@ private:
     void UpdateAndRender(int line);
 
     void UpdateScanlineConfig(int line);
+    void LatchAffineScanlinePresentation(int line);
     void UpdateLayerConfig();
-    void UpdateOAM(int ystart, int yend);
+    void UpdateOAM(const u16* oam);
     void UpdateCompositorConfig(int ystart = -1, int yend = -1);
 
     void PrerenderSprites();
+    bool TracksSpriteArtwork() const;
     void UpdateSpriteArtworkGenerations();
     u64 UpdateResolvedOrdinaryOBJArtwork(const u32* includedSprites, u64 oamHash);
     void PrerenderLayer(int layer, bool partial = false, bool advanceGeneration = true);
@@ -1701,12 +1718,13 @@ private:
                               int affineOBJPresentationCoverageMode = 0,
                               const u32* includedSpriteMask = nullptr,
                               bool orderedPresentationBand = false,
-                              const int* assembledSlots = nullptr);
+                              const int* assembledSlots = nullptr,
+                              bool localizedCoverage = false);
     void RenderSprites(bool window, int ystart, int yend,
                        bool affineOnly = false,
                        bool excludeOrdinaryEquivalentAffine = false,
                        const u32* includedSpriteMask = nullptr,
-                       bool reverseOrder = false);
+                       bool backToFront = false);
     bool IsOrdinaryEquivalentAffineSprite(int sprite) const;
     void UpdateSemanticAffineOBJRoleContinuity();
     bool IsSemanticAffineOBJRole(int sprite) const;
@@ -1722,7 +1740,9 @@ private:
         int ystart,
         int yend,
         StrictAffineSourceEnhancementDecision sourceEnhancement,
-        int sourceModelIndex);
+        int sourceModelIndex,
+        bool separateWindow = false);
+    bool PrepareLocalizedOrdinaryOBJ(int left, int top, int right, int bottom, int model);
     void RenderResolvedOBJMerge(GLuint semanticOBJLayerTex);
     void RenderOrdinaryOBJBandPresentation(GLuint baseTex,
                                             GLuint targetFB,
@@ -1775,7 +1795,6 @@ private:
                                     const EnhancedOBJSourceKey& key);
     void InvalidateEnhancedOBJSources();
     bool EnsureEnhancedOBJTextures(int sourceScale);
-    bool EnsureStrictAffineCuNNy2xTexture(int width, int height);
     bool RenderCuNNyRGB2x(int modelIndex, GLuint sourceTex, GLuint targetTex,
                           int sourceWidth, int sourceHeight);
     bool RenderCuNNyRGBAtScale(int modelIndex, GLuint sourceTex,
@@ -1805,9 +1824,9 @@ private:
                                    int ystart, int yend);
     bool PrepareStrictAffineEnhancedOBJSources(
         StrictAffineSourceEnhancementDecision sourceEnhancement,
-        int sourceModelIndex);
+        int sourceModelIndex, int ordinaryMarker = -1);
     bool EnsureEnhancedBGLayerTexture(int layer, int width, int height);
-    bool EnsureDeferredStrictAffineHistoricalBGLayerTexture(
+    bool CopyHistoricalBGLayer(
         int epoch, int layer, int width, int height);
     bool EnsureDeferredStrictAffineHistoricalEnhancedBGLayerTexture(
         int epoch, int layer, int width, int height);
@@ -1818,8 +1837,19 @@ private:
         u8 vramLayerPreDirty,
         u8 paletteLayerPreDirty,
         u8 deferredLayerPreDirty);
+    struct HistoricalTextBatch
+    {
+        static constexpr int Height = 256;
+        static constexpr int Strip = 32;
+        static constexpr int Capacity = Height / Strip;
+        int Layer = -1;
+        int Count = 0;
+        u32 First = 0;
+    };
+    bool PrepareHistoricalTextBatch(u32 textMask, int sourceModelIndex,
+                                    HistoricalTextBatch& batch);
     bool PrepareDeferredStrictAffineHistoricalEnhancedBGs(
-        u32 requiredBGMask, StrictAffineSourceEnhancementDecision sourceEnhancement,
+        int epochIndex, int enhancedSlot, u32& enhancedMask, u32 requiredBGMask, StrictAffineSourceEnhancementDecision sourceEnhancement,
         int sourceModelIndex);
     bool IsEnhancedBGLayerCurrent(int layer, int sourceScale, u32 algorithm,
                                   bool precomposeBackdrop, u32 backdropColor,
@@ -1832,7 +1862,8 @@ private:
         int sourceModelIndex,
         int sourceScaleOverride = 0,
         u32 affineConstantBackdropPrecomposeMask = 0,
-        bool allowTextBG = false);
+        bool allowTextBG = false,
+        u32 backdropOverride = ~0u);
     bool ReconstructEnhancedBGSource(
         GLuint sourceFB, GLuint targetFB, int width, int height, bool clamp,
         StrictAffineSourceEnhancementDecision sourceEnhancement,
@@ -1845,7 +1876,8 @@ private:
         bool recordTrace = true,
         u32 affineConstantBackdropPrecomposeMask = 0,
         u32 additionalTextBGMask = 0,
-        u32 enabledBGMaskOverride = 0);
+        u32 enabledBGMaskOverride = 0,
+        u32 backdropOverride = ~0u);
 
     void RenderCompositorPass(GLuint outputFB, GLuint objLayerTex,
                               int viewportW, int viewportH,
@@ -1876,16 +1908,22 @@ private:
                                const GLuint* bgLayerTexOverride = nullptr,
                                const GLuint* bgLayerMetaTexOverride = nullptr,
                                const GLuint* enhancedBGLayerTexOverride = nullptr,
-                               bool presentationContourPremultiplied = false);
-    void RenderNativePrepass(int ystart, int yend);
+                               bool presentationContourPremultiplied = false,
+                               bool resolvedOrdinaryUnderlay = false, bool cachedAffineArtwork = false,
+                               bool sharedUniforms = false);
+    void RenderNativePrepass(int ystart, int yend, bool movieMask = false);
+    bool BoundAlignedSpriteArtwork(LocalizedOBJFootprint& footprint) const;
+    bool TryRenderLocalizedAffineSprites(int ystart, int yend, StrictAffineSourceEnhancementDecision sourceEnhancement,
+                                         bool baseReady = false, bool historicalBG = false);
     void RenderScreenPhysicalFinalPostprocessNativeInput(int ystart, int yend);
     void PrepareFinalUpscaleNative3DInput(GLuint& direct3DTex,
                                           GLuint& direct3DCoverageTex,
                                           bool& highRes3D);
     void RenderNativeLayerDebugView(int debugLayer) const;
-    void RenderNativeExactFinal(int ystart, int yend, bool debugTint = false, GLuint direct3DTex = 0, GLuint direct3DCoverageTex = 0);
-    void RenderNativeExactFinalToTexture(GLuint targetTex, int ystart, int yend, bool debugTint = false, GLuint direct3DTex = 0, GLuint direct3DCoverageTex = 0, bool preserveCompositorConfig = false, GLuint capture128Tex = 0, GLuint capture256Tex = 0, bool forceOBJDisabled = false, GLuint objLayerTex = 0, int direct3DEndpointMode = 0);
-    void RenderNativeResolvedExactFinalToTexture(GLuint targetTex, GLuint direct3DTex);
+    bool HasWindowedAffineFilterInput(int ystart, int yend) const;
+    void RenderNativeExactFinal(int ystart, int yend, bool debugTint = false, GLuint direct3DTex = 0, GLuint direct3DCoverageTex = 0, bool windowedAffineFilterInput = false);
+    void RenderNativeExactFinalToTexture(GLuint targetTex, int ystart, int yend, bool debugTint = false, GLuint direct3DTex = 0, GLuint direct3DCoverageTex = 0, bool preserveCompositorConfig = false, GLuint capture128Tex = 0, GLuint capture256Tex = 0, bool forceOBJDisabled = false, GLuint objLayerTex = 0, int direct3DEndpointMode = 0, bool windowedAffineFilterInput = false);
+    void RenderNativeResolvedExactFinalToTexture(GLuint targetTex, GLuint direct3DTex, GLuint coverageTex = 0);
     void RenderNativeUpscale(int ystart, int yend);
     void RenderNativeFinalUpscale(GLuint sourceTex);
     void RenderNativeFinalUpscaleToTexture(GLuint sourceTex, GLuint targetTex);
@@ -1901,7 +1939,8 @@ private:
                                                             int yend,
                                                             bool applyMasterBrightness = false,
                                                             GLuint* rawCompositeTex = nullptr,
-                                                            bool* outputMasterBrightnessApplied = nullptr);
+                                                            bool* outputMasterBrightnessApplied = nullptr,
+                                                            bool bitmapOverlay = false);
     bool TryPromoteTwoPartAffineOBJPresentation(GLuint targetTex,
                                                 GLuint highResBackgroundTex,
                                                 GLuint nativeDirect3DCoverageTex,
@@ -1937,6 +1976,8 @@ private:
         const WholeSceneOperandExcludedOverlayRecipe& recipe,
         GLuint highResDirect3DTex,
         u64& excludedOAMHash);
+    bool CanCompositeDirect3DOverBitmap() const;
+    enum class OverlayOperator { BlackWhite, Direct3D, CaptureResponse, Direct3DOverBitmap };
     void RenderOverlayComposite(GLuint overlayBlackTex,
                                 GLuint overlayWhiteTex,
                                 GLuint direct3DTex,
@@ -1957,7 +1998,7 @@ private:
                                 GLuint overlayOpaqueWhiteTex = 0,
                                 GLuint native3DSemanticsTex = 0,
                                 GLuint native3DOperatorTex = 0,
-                                bool explicit3DOperator = false,
+                                OverlayOperator operation = OverlayOperator::BlackWhite,
                                 int presentationScale = 0,
                                 bool useConfiguredDebugTint = true);
     void RenderOverlayDebugTexture(GLuint targetTex,
@@ -1971,8 +2012,7 @@ private:
     void RenderNativeMetaCoverage(int ystart, int yend);
     void RenderFullscreenPassToTexture(GLuint shader, GLuint targetTex, int width, int height, GLuint source0, GLuint source1);
     void RenderFullscreenPass(GLuint shader, GLuint outputFB, int width, int height, GLuint source0, GLuint source1);
-    void RenderArtCNNComputePass(GLuint shader, GLuint targetTex, int pass,
-                                 int nativeWidth, int nativeHeight);
+    void RenderArtCNNComputePass(const ArtCNNWorkspace& work, GLuint shader, GLuint targetTex, int pass);
     bool RenderArtCNN2x(int modelIndex, GLuint sourceTex, GLuint targetTex);
     bool RenderArtCNNRGBAtScale(int modelIndex, GLuint sourceTex,
                                 GLuint targetTex, int sourceWidth,
@@ -1994,16 +2034,6 @@ private:
     bool RenderXBRZAtScale(GLuint sourceTex, GLuint targetTex,
                            int sourceWidth, int sourceHeight,
                            int sourceScale);
-    bool EnsureCuNNyPrograms();
-    bool EnsureArtCNNComputePrograms();
-    bool EnsureArtCNNWorkTextures(int nativeWidth, int nativeHeight);
-    bool EnsureNNEDI3ComputePrograms();
-    bool EnsureCuNNyWorkTexture(int index, int width, int height);
-    bool EnsureReconstructionScratch(ReconstructionScratch (&entries)[ReconstructionScratchEntries], ReconstructionScratch& large,
-                                      u64& clock, GLuint& selected, int width, int height, u64 budget);
-    void CopyCuNNyProgramsFrom(const GLRenderer2D& other);
-    void CopyArtCNNProgramsFrom(const GLRenderer2D& other);
-    void CopyNNEDI3ComputeProgramsFrom(const GLRenderer2D& other);
     void RenderNNEDI3ComputePass(GLuint shader, GLuint sourceTex, GLuint targetTex,
                                  int sourceWidth, int sourceHeight,
                                  bool predictAlpha = false,
@@ -2036,6 +2066,8 @@ private:
         bool premultipliedSubpixelPresentation = false);
     void RenderNativeBoundaryGuard(GLuint scaledTex, GLuint nativeTex, GLuint targetTex, bool secondLayer);
     void RenderNativeResolve(int ystart, int yend);
+    void RenderScreenCompositorOutput(int ystart, int yend, int layerFilterMode,
+                                      bool noWrapFilterTaps, bool debugTint);
     void RenderScreenCurrent(int ystart, int yend,
                              bool currentFragmentationFallback = false,
                              WholeSceneCurrentPathReason reason = WholeSceneCurrentPathReason::DirectCurrent);
@@ -2148,7 +2180,7 @@ private:
     void RenderScreenWholeSceneOverlayOperator(int ystart, int yend);
     void RenderScreenWholeSceneFinalizeFullFrame();
     void RenderScreenWholeScene(int ystart, int yend);
-    void RenderScreen(int ystart, int yend);
+    void RenderScreen(int ystart, int yend, bool finalizingFrame = false);
 };
 
 }

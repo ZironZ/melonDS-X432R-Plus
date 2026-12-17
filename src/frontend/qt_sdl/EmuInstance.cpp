@@ -23,18 +23,24 @@
 #include <codecvt>
 #include <locale>
 #include <memory>
+#include <limits>
 #include <tuple>
 #include <string>
 #include <utility>
 #include <fstream>
 
+#include <QCoreApplication>
 #include <QDateTime>
+#include <QCryptographicHash>
 
 #include <zstd.h>
 #ifdef ARCHIVE_SUPPORT_ENABLED
 #include "ArchiveUtil.h"
 #endif
 #include "EmuInstance.h"
+#ifdef VULKANRENDERER_ENABLED
+#include "ScreenVulkan.h"
+#endif
 #include "RendererTest.h"
 #include "WideMelon.h"
 #include "Config.h"
@@ -63,6 +69,9 @@ using namespace melonDS::Platform;
 
 
 MainWindow* topWindow = nullptr;
+// The presenter preference is global across emulation instances. A failed
+// window suppresses further native attempts only for this process.
+static std::atomic_bool nativeVulkanWindowFailed{false};
 
 const string kWifiSettingsPath = "wfcsettings.bin";
 extern Net net;
@@ -213,7 +222,10 @@ void EmuInstance::createWindow(int id)
     MainWindow* win = new MainWindow(id, this, mainWindow ? mainWindow : topWindow);
     if (!topWindow) topWindow = win;
     if (!mainWindow) mainWindow = win;
-    windowList[id] = win;
+    {
+        QMutexLocker lock(&renderLock);
+        windowList[id] = win;
+    }
     numWindows++;
 
     emuThread->attachWindow(win);
@@ -236,12 +248,16 @@ void EmuInstance::deleteWindow(int id, bool close)
     MainWindow* win = windowList[id];
     if (!win) return;
 
-    if (win->hasOpenGL())
+    if (win->hasOpenGL() || win->hasVulkanPresentation())
         emuThread->deinitContext(id);
 
     emuThread->detachWindow(win);
+    win->releasePresentation();
 
-    windowList[id] = nullptr;
+    {
+        QMutexLocker lock(&renderLock);
+        windowList[id] = nullptr;
+    }
     numWindows--;
 
     if (topWindow == win) topWindow = nullptr;
@@ -374,11 +390,34 @@ void EmuInstance::emuStop(StopReason reason)
 }
 
 
-bool EmuInstance::usesOpenGL()
+bool EmuInstance::requiresOpenGLDisplay()
 {
-    return WideMelon::NeedsPresentation() || (restartWidescreen && restartWidescreen->NeedsPresentation()) ||
-           globalCfg.GetBool("Screen.UseGL") ||
-           (globalCfg.GetInt("3D.Renderer") != renderer3D_Software);
+    const int renderer = RendererBackend::AvailableRenderer(globalCfg.GetInt("3D.Renderer"));
+    return RendererBackend::RequiresOpenGL(renderer) ||
+           RendererBackend::RequiresOpenGLView(renderer, WideMelon::CurrentConfiguration()) ||
+           (restartWidescreen && RendererBackend::RequiresOpenGLView(renderer, *restartWidescreen));
+}
+
+EmuInstance::WindowDisplay EmuInstance::windowDisplay()
+{
+    if (requiresOpenGLDisplay()) return WindowDisplay::OpenGL;
+    switch (globalCfg.GetInt("Screen.DisplayMethod"))
+    {
+    case Config::DisplayOpenGL: return WindowDisplay::OpenGL;
+    case Config::DisplayQt: return WindowDisplay::Qt;
+    default:
+        if (RendererBackend::AvailableRenderer(globalCfg.GetInt("3D.Renderer")) != renderer3D_Vulkan) return WindowDisplay::Qt;
+#ifdef VULKANRENDERER_ENABLED
+        if (!nativeVulkanWindowFailed && ScreenPanelVulkan::supportsPlatform() && RendererBackend::VulkanWindowAvailable())
+            return WindowDisplay::Vulkan;
+#endif
+        return WindowDisplay::OpenGL;
+    }
+}
+
+void EmuInstance::disableNativeVulkanWindowForSession()
+{
+    nativeVulkanWindowFailed = true;
 }
 
 void EmuInstance::prepareConsoleRestart()
@@ -397,7 +436,8 @@ void EmuInstance::prepareConsoleRestart()
         globalCfg.GetInt("3D.GL.WidescreenMethod"),
         globalCfg.GetInt("3D.GL.WidescreenPatchAspectWidth"),
         globalCfg.GetInt("3D.GL.WidescreenPatchAspectHeight"),
-        globalCfg.GetBool("3D.GL.WidescreenGameFixes"));
+        globalCfg.GetBool("3D.GL.WidescreenGameFixes"),
+        globalCfg.GetBool("3D.GL.WidescreenLoadWiderMaps"));
     if (requested == WideMelon::CurrentConfiguration()) return;
 
     // Dimensions are process-wide. Never invalidate another instance's live
@@ -409,9 +449,9 @@ void EmuInstance::prepareConsoleRestart()
     }
 
     restartWidescreen = requested;
-    if (usesOpenGL() != mainWindow->hasOpenGL())
+    if (usesOpenGL() != mainWindow->hasOpenGL() || usesVulkanPresentation() != mainWindow->hasVulkanPresentation())
         mainWindow->updateVideoSettings(true);
-    if (requested.NeedsPresentation() && !mainWindow->hasOpenGL())
+    if (RendererBackend::RequiresOpenGLView(RendererBackend::AvailableRenderer(globalCfg.GetInt("3D.Renderer")), requested) && !mainWindow->hasOpenGL())
     {
         restartWidescreen.reset();
         osdAddMessage(0xFFC040, "Widescreen changes need an available OpenGL display");
@@ -421,7 +461,7 @@ void EmuInstance::prepareConsoleRestart()
 void EmuInstance::finishConsoleRestart()
 {
     restartWidescreen.reset();
-    if (usesOpenGL() != mainWindow->hasOpenGL())
+    if (usesOpenGL() != mainWindow->hasOpenGL() || usesVulkanPresentation() != mainWindow->hasVulkanPresentation())
         mainWindow->updateVideoSettings(true);
     doOnAllWindows([](MainWindow* window) { emit window->screenLayoutChange(); });
     emuThread->emuUnpause(false);
@@ -475,6 +515,7 @@ void EmuInstance::releaseGL()
 
 void EmuInstance::drawScreen()
 {
+    QMutexLocker lock(&renderLock);
     for (int i = 0; i < kMaxWindows; i++)
     {
         if (windowList[i])
@@ -764,8 +805,22 @@ bool EmuInstance::savestateExists(int slot)
     return Platform::FileExists(ssfile);
 }
 
-bool EmuInstance::loadState(const std::string& filename)
+static QByteArray CaptureCheckpointDigest(const void* bytes, size_t size)
 {
+    if (size > std::numeric_limits<int>::max()) return {};
+    // Only compared within this session, never serialized. Hash the entire
+    // state on both sides without adding a long pause to checkpoint restores.
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    constexpr auto algorithm = QCryptographicHash::Blake2b_256;
+#else
+    constexpr auto algorithm = QCryptographicHash::Sha256;
+#endif
+    return QCryptographicHash::hash(QByteArray::fromRawData(static_cast<const char*>(bytes), int(size)), algorithm);
+}
+
+bool EmuInstance::loadState(const std::string& filename, QString& error)
+{
+    error.clear();
     Platform::FileHandle* file = Platform::OpenFile(filename, Platform::FileMode::Read);
     if (file == nullptr)
     { // If we couldn't open the state file...
@@ -806,11 +861,25 @@ bool EmuInstance::loadState(const std::string& filename)
     // Get ready to load the state from the buffer into the emulator
     std::unique_ptr<Savestate> state = std::make_unique<Savestate>(buffer.data(), size, false);
 
-    if (!nds->DoSavestate(state.get()) || state->Error)
-    { // If we couldn't load the savestate from the buffer...
+    NDS::SavestateConfigMismatch mismatch;
+    if (!nds->DoSavestate(state.get(), &mismatch) || state->Error)
+    {
+        if ((mismatch.Current ^ mismatch.Saved) == SC_NDS_WideMapRAM &&
+            !(mismatch.Current & SC_Console_DSi))
+        {
+            const QString setting = QCoreApplication::translate("VideoSettingsDialog", "Show more of the map in Pokémon");
+            const QString fixes = QCoreApplication::translate("VideoSettingsDialog", "Game-specific widescreen fixes (experimental)");
+            error = (mismatch.Saved & SC_NDS_WideMapRAM)
+                ? QObject::tr("This state requires wider Pokémon maps. In Advanced video settings, select an expanded widescreen view, enable “%1” and “%2”, then restart the game and load the state again.").arg(fixes, setting)
+                : QObject::tr("This state was saved with “%1” off. Turn it off in Advanced video settings, restart the game, then load the state again.").arg(setting);
+        }
         Platform::Log(Platform::LogLevel::Error, "Failed to load state file \"%s\" into emulator\n", filename.c_str());
         return false;
     }
+
+    if (!captureCheckpointDigest.isEmpty() &&
+        CaptureCheckpointDigest(buffer.data(), size) == captureCheckpointDigest)
+        nds->GPU.GetRenderer().RestoreCheckpointCapture();
 
     // The backup was made and the state was loaded, so we can store the backup now.
     backupState = std::move(backup); // This will clean up any existing backup
@@ -859,6 +928,9 @@ bool EmuInstance::saveState(const std::string& filename)
 
     Platform::CloseFile(file);
 
+    captureCheckpointDigest.clear();
+    if (nds->GPU.GetRenderer().RetainCheckpointCapture())
+        captureCheckpointDigest = CaptureCheckpointDigest(state.Buffer(), state.Length());
     return true;
 }
 

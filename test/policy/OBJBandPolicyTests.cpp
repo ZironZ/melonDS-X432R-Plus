@@ -2,11 +2,72 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "PolicyTestHarness.h"
+#include "WholeSceneCoordinator.h"
 #include "WholeSceneOBJBandPolicy.h"
 #include "WholeSceneConnectedOBJPolicy.h"
 #include "WholeSceneOpaqueAssemblyPolicy.h"
 
 using namespace melonDS;
+
+POLICY_TEST(ConnectedAssembliesProveCompleteGridsAndRejectHolesOverlapAndOverflow)
+{
+    ConnectedOBJSourceInput s[9];
+    for(int i=0;i<9;++i)
+    {
+        auto& a=s[i];a.OAM=i;a.MatrixIndex=0;a.Matrix[0]=a.Matrix[3]=256;
+        a.Width=a.Height=a.BoundWidth=a.BoundHeight=8;
+        a.X=(i%3)*8;a.Y=(i/3)*8;a.Stride=1024;a.Tile=(i%3)*32+(i/3)*1024;
+    }
+    auto groups=PlanConnectedOBJSourceAssemblies(s,9);
+    CHECK_EQ(groups.size(),1u);CHECK_EQ(groups[0].Members.size(),9u);
+    CHECK_EQ(groups[0].Width,24);CHECK_EQ(groups[0].Height,24);
+    s[4].MatrixIndex=-1; // Do not repair the hole with a guessed transparent tile.
+    CHECK(PlanConnectedOBJSourceAssemblies(s,9).empty());
+    s[4].MatrixIndex=0;s[8]=s[0];s[8].OAM=8;
+    CHECK(PlanConnectedOBJSourceAssemblies(s,9).empty());
+    for(int i=0;i<9;++i){s[i]=s[0];s[i].OAM=i;s[i].X=i*8;s[i].Tile=i*32;}
+    groups=PlanConnectedOBJSourceAssemblies(s,8);
+    CHECK_EQ(groups.size(),1u);CHECK_EQ(groups[0].Width,64);
+    CHECK(PlanConnectedOBJSourceAssemblies(s,9).empty());
+    CHECK_EQ(PlanConnectedOBJSourceAssemblies(s,3)[0].Members.size(),3u);
+    CHECK(PlanConnectedOBJSourcePairs(s,3).empty()); // Original pair API unchanged.
+    s[1].OAM=10;
+    CHECK(PlanConnectedOBJSourceAssemblies(s,3).empty());
+}
+
+POLICY_TEST(ConnectedOBJPairsRejectPartialChainsAndPreserveMemberOrigins)
+{
+    ConnectedOBJSourceInput sprites[4];
+    for (int i = 0; i < 4; ++i)
+    {
+        auto& s = sprites[i];
+        s.OAM = i; s.MatrixIndex = 0;
+        s.Matrix[0] = s.Matrix[3] = 256;
+        s.X = i * 16; s.Width = s.Height = s.BoundWidth = s.BoundHeight = 16;
+        s.Tile = i * 64; s.Stride = 128;
+    }
+    auto pairs = PlanConnectedOBJSourcePairs(sprites, 2);
+    CHECK_EQ(pairs.size(), 1u);
+    CHECK_EQ(pairs[0].Width, 32);
+    CHECK_EQ(pairs[0].X[0], 0);
+    CHECK_EQ(pairs[0].X[1], 16);
+    CHECK(PlanConnectedOBJSourcePairs(sprites, 3).empty());
+    // Include the oversized second edge in ambiguity detection.
+    sprites[2].Width = sprites[2].BoundWidth = 64;
+    CHECK(PlanConnectedOBJSourcePairs(sprites, 3).empty());
+    sprites[1].OAM = 2; // Missing original OAM slot interrupts the join.
+    CHECK(PlanConnectedOBJSourcePairs(sprites, 2).empty());
+    sprites[1].OAM = 1;
+    CHECK(PlanConnectedOBJSourcePairs(sprites, 2, 16).empty());
+    CHECK(PlanConnectedOBJSourcePairs(sprites, 0).empty());
+    // Reverse the source-space direction without changing OAM order.
+    std::swap(sprites[0].X, sprites[1].X);
+    std::swap(sprites[0].Tile, sprites[1].Tile);
+    pairs = PlanConnectedOBJSourcePairs(sprites, 2);
+    CHECK_EQ(pairs.size(), 1u);
+    CHECK_EQ(pairs[0].X[0], 16);
+    CHECK_EQ(pairs[0].X[1], 0);
+}
 
 POLICY_TEST(OpaqueAssemblyPreservesNestedNativeOrderAndRejectsInterference)
 {
@@ -454,6 +515,87 @@ POLICY_TEST(OBJBandTwoForegroundBandsCanSandwichOneSpecialRole)
         affinePartitioned, 1u << 2, context.BGPriority));
 }
 
+POLICY_TEST(OrderedOBJCoordinatorBindsRecipeToSemanticBaseAndRowEpoch)
+{
+    const auto classification = ClassifyWholeSceneOBJBands({
+        Affine(4, 4, 0),
+        Ordinary(10, 0),
+    });
+    WholeSceneStrictAffineRecipeFacts semanticFacts;
+    semanticFacts.YEnd = 192;
+    semanticFacts.OutputScale = 4;
+    semanticFacts.RowEpochIdentity = 29;
+    semanticFacts.LayerEnable = 1;
+    semanticFacts.Direct3DBGMask = 1;
+    semanticFacts.BGSourceGeneration[0] = 31;
+    const auto base = CoordinateStrictAffineSemanticRecipe(semanticFacts);
+    CHECK(base.Ready);
+
+    WholeSceneOrderedOBJRecipeFacts facts;
+    facts.YEnd = 192;
+    facts.OutputScale = 4;
+    facts.LayerEnable = 0x11;
+    facts.BGPriority[0] = 3;
+    facts.BGSourceGeneration[0] = 31;
+    facts.OBJSourceGeneration = 37;
+    facts.HasDirect3D = true;
+    facts.OBJVisible = true;
+    facts.HasOrdinaryOBJ = true;
+    facts.HasTransformedAffineOBJ = true;
+    facts.HasSemanticAffineOBJ = true;
+    facts.OrdinaryScaling = StrictAffineSourceEnhancementDecision::Spline36Inline;
+    facts.SourceEnhancement = StrictAffineSourceEnhancementDecision::Spline36Inline;
+    facts.OBJSubpixel2xEnabled = true;
+    facts.BlendCnt = 2u << 6; // Brighten at zero intensity.
+
+    const auto gate = AssessWholeSceneOrderedOBJRecipe(facts);
+    CHECK(gate.NeedsBandClassification);
+    CHECK(gate.PlannedOrderedRequested);
+    const auto intent = CoordinateStrictAffineOrderedRecipe(facts, gate, base, classification);
+    CHECK(intent.Assessed);
+    CHECK(intent.OrderedRecipe.Ready);
+    CHECK_EQ(intent.OrderedRecipe.DependencyRecipeHash, base.RecipeHash);
+    CHECK_EQ(intent.OrderedRecipe.RowEpochIdentity, 29);
+    CHECK_EQ(intent.OrderedRecipe.SourceGeneration, 37);
+    CHECK_EQ(intent.OperandPlan.BackToFront[0].Kind, WholeSceneOBJOperandKind::OrdinaryBand);
+    CHECK_EQ(intent.OperandPlan.BackToFront[1].Kind, WholeSceneOBJOperandKind::AffinePartition);
+    CHECK_EQ(WholeSceneCompositorRecipePresentationCount(
+        intent.OrderedRecipe, WholeSceneCompositorPresentationKind::AffineSubpixel2x), 1);
+    CHECK(intent.OverlayRecipe.RejectionMask & OperandExcludedOverlayRejectEffect);
+
+    facts.AllowNoopBrightness = true;
+    const auto withOverlay = CoordinateStrictAffineOrderedRecipe(facts, gate, base, classification);
+    CHECK(withOverlay.OverlayRecipe.Ready);
+    CHECK_EQ(withOverlay.OverlayRecipe.ExcludedOAMMask[0], 1ull << 4);
+}
+
+POLICY_TEST(OrderedOBJCoordinatorKeepsTheBandGateSeparateFromRecipeRequest)
+{
+    WholeSceneOrderedOBJRecipeFacts facts;
+    facts.YEnd = 192;
+    facts.OBJVisible = true;
+    facts.HasOrdinaryOBJ = true;
+    facts.HasSpecialOrdinaryOBJ = true;
+    facts.HasAffineBG = true;
+    facts.OrdinaryScaling = StrictAffineSourceEnhancementDecision::Spline36Inline;
+    const auto ordinary = AssessWholeSceneOrderedOBJRecipe(facts);
+    CHECK(ordinary.OrdinaryBandEligible);
+    CHECK(ordinary.NoAffineExtensionEligible);
+    CHECK(ordinary.NeedsBandClassification);
+    CHECK(!ordinary.PlannedOrderedRequested);
+
+    facts.YStart = 37;
+    facts.ActiveOBJWindow = true;
+    const auto partial = AssessWholeSceneOrderedOBJRecipe(facts);
+    CHECK(!partial.NeedsBandClassification);
+    const auto rejected = CoordinateStrictAffineOrderedRecipe(facts, partial, {}, {});
+    CHECK(rejected.Assessed);
+    CHECK(!rejected.OrderedRecipe.Ready);
+    CHECK_EQ(rejected.OperandPlan.RejectionMask,
+             OBJOperandPlanRejectNoAffineOBJ | OBJOperandPlanRejectUnsupportedSpecial |
+                 OBJOperandPlanRejectClassification);
+}
+
 POLICY_TEST(OBJOperandPlanExpressesPokemonBandBehindAffinePartition)
 {
     const auto classification = ClassifyWholeSceneOBJBands({
@@ -541,6 +683,35 @@ POLICY_TEST(OBJOperandPlanExpressesMarioInterleavedStack)
     CHECK_EQ(plan.BackToFront[4].Kind,
              WholeSceneOBJOperandKind::OrdinaryBand);
     CHECK_EQ(plan.BackToFront[4].BandIndex, 0);
+}
+
+POLICY_TEST(OBJOperandPlanBlendsAdjacentOrdinaryMode1WinnersOnce)
+{
+    auto special = [](int index, u32 priority) {
+        auto input = WithBounds(Ordinary(index, priority), 64, 32, 16, 16);
+        input.OBJMode = 1;
+        return input;
+    };
+    const auto classification = ClassifyWholeSceneOBJBands({
+        Affine(40, 1, 0), special(60, 1), special(61, 2), Ordinary(62, 2),
+        special(63, 2), special(64, 2), special(65, 2),
+    });
+    u32 bgPriority[4] {3, 3, 3, 3};
+    const auto plan = BuildWholeSceneOBJForegroundOperandPlan(classification, 4u, bgPriority);
+    CHECK(plan.Ready);
+    CHECK_EQ(plan.BackToFront.size(), 5);
+    if (plan.BackToFront.size() != 5) return;
+    const auto& group = plan.BackToFront[0];
+    CHECK_EQ(group.Kind, WholeSceneOBJOperandKind::SemiTransparentOBJ);
+    CHECK_EQ(group.MinTotalPriority, 2 * 128 + 63);
+    CHECK_EQ(group.MaxTotalPriority, 2 * 128 + 65);
+    CHECK_EQ(group.OAMMask[0], 1ull << 63);
+    CHECK_EQ(group.OAMMask[1], 3ull);
+    CHECK_EQ(group.PresentationIndex, 1);
+    CHECK_EQ(plan.BackToFront[1].Kind, WholeSceneOBJOperandKind::OrdinaryBand);
+    CHECK_EQ(plan.BackToFront[2].PresentationIndex, 2);
+    CHECK_EQ(plan.BackToFront[3].PresentationIndex, 3);
+    CHECK_EQ(plan.BackToFront[4].Kind, WholeSceneOBJOperandKind::AffinePartition);
 }
 
 POLICY_TEST(OBJOperandPlanKeepsAffineMode1BetweenNormalAffinePartitions)

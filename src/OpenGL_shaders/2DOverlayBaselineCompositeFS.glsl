@@ -13,7 +13,7 @@ uniform bool uDebugTintBySource;
 uniform bool uLegacyUnderlayEndpoint;
 uniform bool uDirect3DPresentationSpace;
 uniform bool uStraightDirect3DColor;
-uniform bool uExplicit3DOperator;
+uniform int uOverlayOperator; // 0 black/white, 1 explicit 3D, 2 captured bitmap, 3 direct 3D over bitmap
 uniform int uScaleFactor;
 
 struct sScanline
@@ -153,13 +153,49 @@ void main()
     ivec2 coord = clamp(ivec2(floor(fTexcoord * vec2(size))), ivec2(0), size - ivec2(1));
 
     vec3 overlayBlack = clamp(texelFetch(OverlayBlackTex, coord, 0).rgb, 0.0, 1.0);
+    if (uOverlayOperator == 3)
+    {
+        vec4 raster = FetchDirect3D(coord);
+        ivec4 sample3D = ivec4(round(raster * 255.0)) >> ivec4(2, 2, 2, 3);
+        ivec3 bg = ivec3(round(overlayBlack * 255.0)) >> 2;
+        int weight = raster.a > 0.0 ? sample3D.a + 1 : 0;
+        ivec3 rgb = (sample3D.rgb * weight + bg * (32 - weight) + 16) >> 5;
+        oColor = vec4(vec3(rgb << 2) / 255.0, 1.0);
+        return;
+    }
     vec3 overlayWhite = clamp(texelFetch(OverlayWhiteTex, coord, 0).rgb, 0.0, 1.0);
     vec3 underWeight = clamp(overlayWhite - overlayBlack, 0.0, 1.0);
 
     vec4 direct3D = FetchDirect3D(coord);
     vec3 directColor = Direct3DUnderlayColor(direct3D);
     vec3 finalColor = clamp(overlayBlack + (underWeight * directColor), 0.0, 1.0);
-    if (uExplicit3DOperator)
+    if (uOverlayOperator == 2)
+    {
+        // These three bindings are free in the bitmap path. Keep WIN0,
+        // WIN1 and OBJ-window permissions exact at transitions.
+        ivec2 cell = coord / uScaleFactor;
+        float mask = texelFetch(Native3DOperatorTex, cell, 0).r;
+        bool boundary = false;
+        for (int y = -1; y <= 1; ++y)
+            for (int x = -1; x <= 1; ++x)
+            {
+                ivec2 pos = clamp(cell + ivec2(x, y), ivec2(0), ivec2(255, 191));
+                boundary = boundary || texelFetch(Native3DOperatorTex, pos, 0).r != mask;
+            }
+        if (boundary)
+        {
+            overlayBlack = texelFetch(OverlayOpaqueWhiteTex, cell, 0).rgb;
+            overlayWhite = texelFetch(Native3DSemanticsTex, cell, 0).rgb;
+        }
+        vec3 gain = round(overlayWhite * 255.0);
+        underWeight = mix(gain / 256.0, vec3(1.0), greaterThanEqual(gain, vec3(252.0)));
+        vec3 base = floor(round(directColor * 255.0) / 4.0);
+        vec3 mixed = floor(round(overlayBlack * 255.0) * 0.25 + underWeight * base + 0.5);
+        finalColor = min(mixed, vec3(63.0)) * (4.0 / 255.0);
+        if (all(equal(overlayBlack, vec3(0))) && all(equal(underWeight, vec3(1))))
+            finalColor = directColor;
+    }
+    else if (uOverlayOperator == 1)
     {
         // The three scaled inputs were composed with Direct3D absent, opaque
         // black, and opaque white. None contains the native-resolved 3D alpha

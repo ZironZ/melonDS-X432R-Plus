@@ -47,6 +47,55 @@
 
 #version 140
 
+#ifdef VULKAN_XBRZ_ARTWORK
+layout(local_size_x=8,local_size_y=8)in;
+layout(std430,binding=0)readonly buffer SourcePixels{uint pixels[];} sourceData;
+layout(std430,binding=1)readonly buffer InfoPixels{uint pixels[];} infoData;
+layout(std430,binding=2)writeonly buffer OutputPixels{uint pixels[];} outputData;
+layout(push_constant)uniform Artwork{ivec2 size;uint inputOffset,outputOffset;}work;
+#define XBRZ_SOURCE_SIZE work.size
+#define uOutputSize vec2(work.size*XBRZ_ARTWORK_SCALE)
+const bool uBilinearAlpha=false;
+uint XbrzArtworkIndex(ivec2 p){return gl_GlobalInvocationID.z*uint(work.size.x*work.size.y)+uint(p.y*work.size.x+p.x);}
+vec4 LoadSource(ivec2 p){return unpackUnorm4x8(sourceData.pixels[work.inputOffset+XbrzArtworkIndex(p)]);}
+ivec4 LoadInfo(ivec2 p){return ivec4((uvec4(infoData.pixels[XbrzArtworkIndex(p)])>>uvec4(0u,8u,16u,24u))&255u);}
+#elif defined(VULKAN_XBRZ_FINAL) || defined(VULKAN_XBRZ_COMPOSITOR)
+#define XBRZ_SOURCE_SIZE ivec2(256, 192)
+const bool uBilinearAlpha = false;
+
+#ifdef VULKAN_XBRZ_FINAL
+#ifndef VULKAN_OUTPUT_SCALE
+#define VULKAN_OUTPUT_SCALE 2
+#endif
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, binding = 0) readonly buffer NativePixels { uint nativeBGRA[]; };
+layout(std430, binding = 1) writeonly buffer ScaledPixels { uint scaledBGRA[]; };
+const ivec2 XbrzScaledSize = XBRZ_SOURCE_SIZE * VULKAN_OUTPUT_SCALE;
+const vec2 uOutputSize = vec2(XbrzScaledSize);
+#define XBRZ_INFO_BINDING 2
+#define XBRZ_SCREEN gl_GlobalInvocationID.z
+#else
+layout(std430, binding = 5) readonly buffer NativePixels { uint nativeBGRA[]; };
+#define uOutputSize (vec2(XBRZ_SOURCE_SIZE) * float(cmd.scale))
+#define XBRZ_INFO_BINDING 4
+#define XBRZ_SCREEN captureFilterPlane
+#endif
+
+layout(std430, binding = XBRZ_INFO_BINDING) readonly buffer XbrzInfo { uint packedInfo[]; };
+
+vec4 LoadSource(ivec2 p)
+{
+    uint pixel = uint(p.y * 256 + p.x);
+    uint color = nativeBGRA[XBRZ_SCREEN * 49152u + pixel];
+    return unpackUnorm4x8(color & 0xFFFCFCFCu).bgra;
+}
+
+ivec4 LoadInfo(ivec2 p)
+{
+    uint i = XBRZ_SCREEN * 49152u + uint(p.y * 256 + p.x);
+    return ivec4((uvec4(packedInfo[i]) >> uvec4(0u, 8u, 16u, 24u)) & 255u);
+}
+#else
 uniform sampler2D Source;
 uniform sampler2D InfoTex;
 uniform vec2 uOutputSize;
@@ -54,6 +103,15 @@ uniform bool uBilinearAlpha;
 
 smooth in vec2 fTexcoord;
 out vec4 oColor;
+#define XBRZ_SOURCE_SIZE textureSize(Source, 0)
+#define LoadSource(p) texelFetch(Source, p, 0)
+
+ivec4 LoadInfo(ivec2 p)
+{
+    ivec2 pos = clamp(p, ivec2(0), textureSize(InfoTex, 0) - ivec2(1));
+    return ivec4(floor((texelFetch(InfoTex, pos, 0) * 255.0) + 0.5));
+}
+#endif
 
 const int BLEND_NONE = 0;
 const int BLEND_NORMAL = 1;
@@ -63,13 +121,17 @@ const float LUMINANCE_WEIGHT = 1.0;
 const float EQUAL_COLOR_TOLERANCE = 30.0 / 255.0;
 const float STEEP_DIRECTION_THRESHOLD = 2.2;
 
-vec4 FetchTexture(sampler2D tex, ivec2 center, ivec2 offset)
+vec4 FetchSource(ivec2 center, ivec2 offset)
 {
-    ivec2 size = textureSize(tex, 0);
+    ivec2 size = XBRZ_SOURCE_SIZE;
     ivec2 pos = clamp(center + offset, ivec2(0), size - ivec2(1));
-    return texelFetch(tex, pos, 0);
+    return LoadSource(pos);
 }
 
+// A fused multiply-add can change which edge wins a near tie.
+#ifdef XBRZ_TEXTURE_RGBA8
+precise
+#endif
 float DistYCbCr(vec4 pixA, vec4 pixB)
 {
     const vec3 w = vec3(0.2627, 0.6780, 0.0593);
@@ -97,24 +159,24 @@ float GetLeftRatio(vec2 centerPos, vec2 origin, vec2 direction, vec2 scale)
     return smoothstep(-sqrt(2.0) * 0.5, sqrt(2.0) * 0.5, v);
 }
 
-void main()
+vec4 FilterXbrz(vec2 fragCoord)
 {
-    ivec2 srcSize = textureSize(Source, 0);
+    ivec2 srcSize = XBRZ_SOURCE_SIZE;
     ivec2 outputSize = ivec2(uOutputSize);
-    ivec2 outputPixel = clamp(ivec2(gl_FragCoord.xy), ivec2(0), outputSize - ivec2(1));
+    ivec2 outputPixel = clamp(ivec2(fragCoord), ivec2(0), outputSize - ivec2(1));
 
     vec2 srcPixel = ((vec2(outputPixel) + vec2(0.5)) * vec2(srcSize)) / uOutputSize;
     ivec2 center = clamp(ivec2(floor(srcPixel)), ivec2(0), srcSize - ivec2(1));
     vec2 pos = fract(srcPixel) - vec2(0.5);
     vec2 scale = uOutputSize / vec2(srcSize);
 
-    vec4 B = FetchTexture(Source, center, ivec2( 0, -1));
-    vec4 D = FetchTexture(Source, center, ivec2(-1,  0));
-    vec4 E = FetchTexture(Source, center, ivec2( 0,  0));
-    vec4 F = FetchTexture(Source, center, ivec2( 1,  0));
-    vec4 H = FetchTexture(Source, center, ivec2( 0,  1));
+    vec4 B = FetchSource(center, ivec2( 0, -1));
+    vec4 D = FetchSource(center, ivec2(-1,  0));
+    vec4 E = FetchSource(center, ivec2( 0,  0));
+    vec4 F = FetchSource(center, ivec2( 1,  0));
+    vec4 H = FetchSource(center, ivec2( 0,  1));
 
-    ivec4 info = ivec4(floor((FetchTexture(InfoTex, center, ivec2(0)) * 255.0) + 0.5));
+    ivec4 info = LoadInfo(center);
     ivec4 blendResult = info % 4;
     ivec4 doLineBlend = (info / 4) % 4;
     ivec4 haveShallowLine = (info / 16) % 4;
@@ -185,16 +247,47 @@ void main()
     if (uBilinearAlpha)
     {
         // Preserve xBRZ's RGBA edge classification; replace only output alpha.
-        ivec2 size = textureSize(Source, 0);
-        vec2 p = gl_FragCoord.xy * vec2(size) / uOutputSize - vec2(0.5);
+        ivec2 size = XBRZ_SOURCE_SIZE;
+        vec2 p = fragCoord * vec2(size) / uOutputSize - vec2(0.5);
         ivec2 b = ivec2(floor(p));
         vec2 f = fract(p);
         ivec2 hi = size - ivec2(1);
-        float a00 = texelFetch(Source, clamp(b, ivec2(0), hi), 0).a;
-        float a10 = texelFetch(Source, clamp(b + ivec2(1, 0), ivec2(0), hi), 0).a;
-        float a01 = texelFetch(Source, clamp(b + ivec2(0, 1), ivec2(0), hi), 0).a;
-        float a11 = texelFetch(Source, clamp(b + ivec2(1, 1), ivec2(0), hi), 0).a;
+        float a00 = LoadSource(clamp(b, ivec2(0), hi)).a;
+        float a10 = LoadSource(clamp(b + ivec2(1, 0), ivec2(0), hi)).a;
+        float a01 = LoadSource(clamp(b + ivec2(0, 1), ivec2(0), hi)).a;
+        float a11 = LoadSource(clamp(b + ivec2(1, 1), ivec2(0), hi)).a;
         res.a = clamp(mix(mix(a00, a10, f.x), mix(a01, a11, f.x), f.y), 0.0, 1.0);
     }
-    oColor = res;
+    return res;
 }
+
+#ifdef VULKAN_XBRZ_ARTWORK
+void main()
+{
+    uvec2 p=gl_GlobalInvocationID.xy,size=uvec2(work.size*XBRZ_ARTWORK_SCALE);
+    if(any(greaterThanEqual(p,size)))return;
+    vec4 color=FilterXbrz(vec2(p)+0.5);
+#ifndef XBRZ_PRESERVE_ALPHA
+    // 2D color products keep coverage in their independent mask/ownership path.
+    color.a=1.0;
+#endif
+    uint pixel=work.outputOffset+(gl_GlobalInvocationID.z*size.y+p.y)*size.x+p.x;
+#ifdef XBRZ_TEXTURE_RGBA8
+    outputData.pixels[pixel]=PackFragmentUNorm4x8(color);
+#else
+    outputData.pixels[pixel]=packUnorm4x8(color);
+#endif
+}
+#elif defined(VULKAN_XBRZ_FINAL)
+void main()
+{
+    uvec2 pixel = gl_GlobalInvocationID.xy;
+    uint index = (gl_GlobalInvocationID.z * uint(XbrzScaledSize.y) + pixel.y) * uint(XbrzScaledSize.x) + pixel.x;
+    scaledBGRA[index] = packUnorm4x8(FilterXbrz(vec2(pixel) + 0.5).bgra);
+}
+#elif !defined(VULKAN_XBRZ_COMPOSITOR)
+void main()
+{
+    oColor = FilterXbrz(gl_FragCoord.xy);
+}
+#endif

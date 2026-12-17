@@ -17,6 +17,7 @@
 */
 
 #include "WideMelon.h"
+#include "WideScenery.h"
 #include <stdio.h>
 #include <string.h>
 #include <algorithm>
@@ -148,6 +149,18 @@ GPU3D::GPU3D(melonDS::GPU& gpu) noexcept :
 {
 }
 
+GPU3D::~GPU3D() noexcept = default;
+
+Polygon* const* GPU3D::PresentationPolygons() const noexcept
+{
+    return Scenery ? Scenery->list.data() : RenderPolygonRAM.data();
+}
+
+u32 GPU3D::PresentationCount() const noexcept
+{
+    return Scenery ? u32(Scenery->list.size()) : RenderNumPolygons;
+}
+
 void Vertex::DoSavestate(Savestate* file) noexcept
 {
     file->VarArray(Position, sizeof(Position));
@@ -164,6 +177,7 @@ void Vertex::DoSavestate(Savestate* file) noexcept
 
 void GPU3D::ResetRenderingState() noexcept
 {
+    Scenery.reset();
     RenderNumPolygons = 0;
 
     RenderDispCnt = 0;
@@ -303,8 +317,17 @@ void GPU3D::Reset() noexcept
     RenderXPos = 0;
 }
 
+static u32 HashRenderScene(const GPU3D& gpu3D) noexcept;
+
 void GPU3D::DoSavestate(Savestate* file) noexcept
 {
+    if (!file->Saving)
+    {
+        Scenery.reset();
+        RenderNumPolygons = 0;
+        RenderFrameIdentical = false;
+        RenderSceneHash = 0;
+    }
     file->Section("GP3D");
 
     CmdFIFO.DoSavestate(file);
@@ -396,7 +419,7 @@ void GPU3D::DoSavestate(Savestate* file) noexcept
     {
         u32 index = UINT32_MAX;
         file->Var32(&index);
-        LastStripPolygon = (index == UINT32_MAX) ? nullptr : &PolygonRAM[index];
+        LastStripPolygon = index < std::size(PolygonRAM) ? &PolygonRAM[index] : nullptr;
     }
 
     file->Var32(&CurRAMBank);
@@ -438,7 +461,7 @@ void GPU3D::DoSavestate(Savestate* file) noexcept
             {
                 u32 index = UINT32_MAX;
                 file->Var32(&index);
-                poly->Vertices[j] = index == UINT32_MAX ? nullptr : &VertexRAM[index];
+                poly->Vertices[j] = index < std::size(VertexRAM) ? &VertexRAM[index] : nullptr;
             }
         }
 
@@ -476,8 +499,18 @@ void GPU3D::DoSavestate(Savestate* file) noexcept
         {
             poly->Degenerate = false;
 
+            if (poly->NumVertices > std::size(poly->Vertices))
+            {
+                file->Error = true;
+                return;
+            }
             for (u32 j = 0; j < poly->NumVertices; j++)
             {
+                if (!poly->Vertices[j])
+                {
+                    file->Error = true;
+                    return;
+                }
                 if (poly->Vertices[j]->Position[3] == 0)
                     poly->Degenerate = true;
             }
@@ -503,7 +536,8 @@ void GPU3D::DoSavestate(Savestate* file) noexcept
         CurPolygonRAM = &PolygonRAM[CurRAMBank ? 2048 : 0];
     }
 
-    file->Var32(&RenderNumPolygons);
+    u32 rasterPolygonCount = RenderNumPolygons;
+    file->Var32(&rasterPolygonCount);
     if (file->Saving)
     {
         for (const Polygon* p : RenderPolygonRAM)
@@ -515,12 +549,23 @@ void GPU3D::DoSavestate(Savestate* file) noexcept
     }
     else
     {
-        for (int i = 0; i < RenderPolygonRAM.size(); ++i)
+        if (rasterPolygonCount > RenderPolygonRAM.size())
+        {
+            file->Error = true;
+            return;
+        }
+        for (size_t i = 0; i < RenderPolygonRAM.size(); ++i)
         {
             u32 index = UINT32_MAX;
             file->Var32(&index);
-
-            RenderPolygonRAM[i] = index == UINT32_MAX ? nullptr : &PolygonRAM[index];
+            auto* poly = index < std::size(PolygonRAM) ? &PolygonRAM[index] : nullptr;
+            if (i < rasterPolygonCount && (!poly || !poly->NumVertices ||
+                poly->VTop >= poly->NumVertices || poly->VBottom >= poly->NumVertices))
+            {
+                file->Error = true;
+                return;
+            }
+            RenderPolygonRAM[i] = poly;
         }
     }
 
@@ -549,8 +594,11 @@ void GPU3D::DoSavestate(Savestate* file) noexcept
     file->Var32(&TexParam);
     file->Var32(&TexPalette);
 
-    RenderFrameIdentical = false;
-    RenderSceneHash = 0;
+    if (!file->Saving && !file->Error)
+    {
+        RenderNumPolygons = rasterPolygonCount;
+        RenderSceneHash = HashRenderScene(*this);
+    }
 }
 
 
@@ -1651,10 +1699,18 @@ void GPU3D::BoxTest(const u32* params) noexcept
         cube[i].Position[3] = ((s64)x*ClipMatrix[3] + (s64)y*ClipMatrix[7] + (s64)z*ClipMatrix[11] + (s64)0x1000*ClipMatrix[15]) >> 12;
     }
 
+    // FullDex's Aspertia lookout fix: bound the game's visibility query a
+    // little more generously than the mesh. Leave submitted vertices alone.
+    const bool padBounds = NDS.AREngine.UsePaddedBoxTest();
     for (auto& v : cube)
     {
         v.Position[0] = WideMelon::ProjectX(v.Position[0]);
         v.Position[1] = WideMelon::ProjectY(v.Position[1]);
+        if (padBounds)
+        {
+            v.Position[0] = s32(s64(v.Position[0]) * 9 / 10);
+            v.Position[1] = s32(s64(v.Position[1]) * 9 / 10);
+        }
     }
 
     // front face (-Z)
@@ -2541,10 +2597,12 @@ static u32 HashRenderScene(const GPU3D& gpu3D) noexcept
     for (u8 density : gpu3D.RenderFogDensityTable)
         mix(density);
 
-    mix(gpu3D.RenderNumPolygons);
-    for (u32 i = 0; i < gpu3D.RenderNumPolygons; i++)
+    const auto count = gpu3D.PresentationCount();
+    const auto polygons = gpu3D.PresentationPolygons();
+    mix(count);
+    for (u32 i = 0; i < count; i++)
     {
-        const Polygon* poly = gpu3D.RenderPolygonRAM[i];
+        const Polygon* poly = polygons[i];
         if (!poly)
         {
             mix(0xFFFFFFFFu);
@@ -2648,6 +2706,12 @@ void GPU3D::VBlank() noexcept
                 }
 
                 RenderNumPolygons = NumPolygons;
+                if (NumPolygons && WideMelon::Width() > 256 && NDS.AREngine.UseDistantScenery())
+                {
+                    if (!Scenery) Scenery = std::make_unique<WideScenery>();
+                    Scenery->Build(RenderPolygonRAM.data(), NumPolygons, WideMelon::Width());
+                }
+                else Scenery.reset();
                 RenderFrameIdentical = false;
             }
             else

@@ -64,12 +64,15 @@ public:
 signals:
     void updateVideoSettings(bool glchange);
 
+private:
+
 private slots:
+    void configureComputeOptions(bool openGLComputeAvailable);
     void on_VideoSettingsDialog_accepted();
     void on_VideoSettingsDialog_rejected();
 
     void onChange3DRenderer(int renderer);
-    void on_cbGLDisplay_stateChanged(int state);
+    void on_cbxDisplayMethod_currentIndexChanged(int index);
     void on_cbVSync_stateChanged(int state);
     void on_sbVSyncInterval_valueChanged(int val);
 
@@ -116,6 +119,7 @@ private slots:
     void on_cbWholeScene2DScaleFinalUpscale3DRepresentativeSemantics_stateChanged(int state);
     void on_cbWholeScene2DScaleFinalUpscale3DSplitSemantics_stateChanged(int state);
     void on_cbWholeScene2DScaleFinalUpscale3DSharpenSplitCoverage_stateChanged(int state);
+    void on_cbWholeScene2DScaleLegacyFilteredCapture_stateChanged(int state);
     void on_cbWholeScene2DScaleOverlayLegacyUnderlay_stateChanged(int state);
     void on_cbWholeScene2DScaleHybridWindowEdgeAssist_stateChanged(int state);
     void on_cbWholeScene2DScaleHybridTarget2AlphaBlendAssist_stateChanged(int state);
@@ -136,8 +140,13 @@ private slots:
     void on_cbSoftwareThreaded_stateChanged(int state);
 private:
     static void setControlHelp(QWidget* widget, const QString& text);
+    static void setControlToolTip(QWidget* widget, const QString& text);
+    static void setItemHelp(QComboBox* combo, int index, const QString& text);
     bool computeShadersAvailable = true;
-    void configureComputeOptions();
+    void syncScreenScalingControls(int renderer);
+    void updateScreenModeHelp(bool postOnly);
+    void setAffineControlsVisible(bool hybrid, bool enabled, bool advanced);
+    int vulkanScale() const;
     QComboBox* widescreenCombo = nullptr;
     QComboBox* widescreenMethodCombo = nullptr;
     QLabel* widescreenMethodDescription = nullptr;
@@ -148,6 +157,7 @@ private:
     QSpinBox* widescreenPatchWidth = nullptr;
     QSpinBox* widescreenPatchHeight = nullptr;
     QCheckBox* widescreenGameFixes = nullptr;
+    QCheckBox* widescreenLoadWiderMaps = nullptr;
     QLabel* widescreenPatchStatus = nullptr;
     QComboBox* widescreenDisplayCombo = nullptr;
     QCheckBox* widescreenExtendWindows = nullptr;
@@ -169,8 +179,15 @@ private:
     QTabWidget* settingsTabs = nullptr;
     QWidget* compatibilityPage = nullptr;
     QWidget* experimentsPage = nullptr;
+    QLabel* screenScalingHint = nullptr;
+    QGroupBox* cutsceneGroup = nullptr;
+    QComboBox* cutsceneScaler = nullptr;
+    QCheckBox* cutsceneTextures = nullptr;
+    int oldCutsceneScaler = 0;
+    bool oldCutsceneTextures = true;
     QGroupBox* advancedTextureGroup = nullptr;
     QGroupBox* presentationGroup = nullptr;
+    QGroupBox* vulkanSceneGroup = nullptr;
     QGridLayout* artifactOptionsLayout = nullptr;
     bool oldScreenFilter = false, oldScreenSharpen = false, oldScreenGhosting = false;
     int oldScreenSharpenStrength = 0, oldScreenGhostingMode = 0;
@@ -190,7 +207,8 @@ private:
     QButtonGroup* grp3DRenderer;
 
     int oldRenderer;
-    int oldGLDisplay;
+    bool oldVulkanHighResolutionCapture;
+    int oldDisplayMethod;
     int oldVSync;
     int oldVSyncInterval;
     int oldSoftThreaded;
@@ -248,6 +266,7 @@ private:
         int FinalUpscale3DRepresentativeSemantics;
         int FinalUpscale3DSplitSemantics;
         int FinalUpscale3DSharpenSplitCoverage;
+        int LegacyFilteredCapture;
         int OverlayLegacyUnderlay;
         int HybridWindowEdgeAssist;
         int HybridTarget2AlphaBlendAssist;

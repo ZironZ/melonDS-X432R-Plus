@@ -22,7 +22,7 @@ project(melonDS
     HOMEPAGE_URL "https://melonds.kuribo64.net"
     LANGUAGES C CXX)
 
-set(MELONDS_FORK_VERSION "0.3.2")
+set(MELONDS_FORK_VERSION "0.4.0")
 set(MELONDS_VERSION_SUFFIX "$ENV{MELONDS_VERSION_SUFFIX}" CACHE STRING "Suffix to add to displayed melonDS version")
 if (NOT MELONDS_VERSION_SUFFIX)
     set(MELONDS_VERSION_SUFFIX " X432R+ ${MELONDS_FORK_VERSION}")
@@ -72,6 +72,7 @@ cmake_dependent_option(ENABLE_JIT "Enable JIT recompiler" ON
     "ARCHITECTURE STREQUAL x86_64 OR ARCHITECTURE STREQUAL ARM64" OFF)
 cmake_dependent_option(ENABLE_JIT_PROFILING "Enable JIT profiling with VTune" OFF "ENABLE_JIT" OFF)
 option(ENABLE_OGLRENDERER "Enable OpenGL renderer" ON)
+option(ENABLE_VULKANRENDERER "Enable experimental Vulkan renderer" OFF)
 
 check_ipo_supported(RESULT IPO_SUPPORTED)
 cmake_dependent_option(ENABLE_LTO_RELEASE "Enable link-time optimizations for release builds" ON "IPO_SUPPORTED" OFF)
@@ -110,6 +111,7 @@ if (ENABLE_GDBSTUB)
 endif()
 
 option(BUILD_QT_SDL "Build Qt/SDL frontend" ON)
+option(BUILD_RENDERER_SHADER_TESTS "Build renderer shader tests (requires GPU context)" OFF)
 
 add_subdirectory(src)
 

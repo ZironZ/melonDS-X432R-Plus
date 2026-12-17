@@ -3,6 +3,7 @@
 
 #version 140
 
+#ifndef VULKAN_TEXTURE_REPACK
 uniform sampler2D Source;
 uniform int uOutputFormat;
 uniform int uBinaryAlpha;
@@ -14,6 +15,9 @@ smooth in vec2 fTexcoord;
 out vec4 oColor;
 #else
 out uvec4 oColor;
+#endif
+#else
+const int uRGB6RepackPolicy = 0;
 #endif
 
 uint QuantizeRGB8ToRGB6LikeDS(float value)
@@ -43,16 +47,23 @@ uint QuantizeChannel(float value, float maxValue)
     return uint(clamp(floor(value * maxValue + 0.5), 0.0, maxValue));
 }
 
+vec4 ApplyTextureAlphaPolicy(vec4 color, bool hardCutout, bool keepTransparentRGB)
+{
+    if (hardCutout)
+    {
+        color.a = color.a >= 0.5 ? 1.0 : 0.0;
+        if (color.a == 0.0 && !keepTransparentRGB)
+            color.rgb = vec3(0.0);
+    }
+    return color;
+}
+
+#ifndef VULKAN_TEXTURE_REPACK
 void main()
 {
     vec4 color = texture(Source, fTexcoord);
 
-    if (uBinaryAlpha != 0)
-    {
-        color.a = color.a >= 0.5 ? 1.0 : 0.0;
-        if (color.a == 0.0 && uPreserveTransparentRGB == 0)
-            color.rgb = vec3(0.0);
-    }
+    color = ApplyTextureAlphaPolicy(color, uBinaryAlpha != 0, uPreserveTransparentRGB != 0);
 
     if (uOutputFormat == 0)
     {
@@ -103,3 +114,4 @@ void main()
 #endif
     }
 }
+#endif

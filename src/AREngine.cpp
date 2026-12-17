@@ -23,8 +23,8 @@
 #include "AREngine.h"
 #include "Platform.h"
 #include "WideMelon.h"
+#include "widescreen/Profile.h"
 #include "WideGamePatches.h"
-#include "sha1/sha1.hpp"
 
 namespace melonDS
 {
@@ -40,6 +40,8 @@ void AREngine::OnCartChanged()
 {
     WidescreenCode = {};
     VisibilityFix = nullptr;
+    RendererRules = {};
+    BootHooks = {};
     PatchAspect = 1.f;
     PatchStatus = WidescreenStatus::Unavailable;
     ReportedCommunity = false;
@@ -47,17 +49,9 @@ void AREngine::OnCartChanged()
     const auto* cart = NDS.GetNDSCart();
     if (!cart) return;
     const auto& header = cart->GetHeader();
-    const auto* candidate = WideGamePatches::FindVisibilityCandidate(header.GameCode,
-        header.ROMVersion, header.HeaderCRC16, header.ROMSize);
-    if (candidate && cart->GetROMLength() >= candidate->UsedSize)
-    {
-        SHA1_CTX sha;
-        std::array<u8,20> digest;
-        SHA1Init(&sha);
-        SHA1Update(&sha, cart->GetROM()+0x8000, header.ROMSize-0x8000);
-        SHA1Final(digest.data(), &sha);
-        if (digest == candidate->PayloadSHA1) VisibilityFix = candidate;
-    }
+    VisibilityFix = cart->GetVisibilityProfile();
+    BootHooks = WideGamePatches::GetBootHooks(VisibilityFix);
+    RendererRules = WideGamePatches::FindRendererRules(header.GameCode);
     if (WideMelon::SelectedMethod != WideMelon::GamePatch) return;
     const auto* profile = WideGamePatches::FindCommunity(header.GameCode, header.HeaderCRC16);
     if (!profile) return;
@@ -75,6 +69,24 @@ void AREngine::OnCartChanged()
         profile->HeaderCRC == 0xFFFF ? ", wildcard revision" : "");
 }
 
+bool AREngine::UsePaddedBoxTest() const
+{
+    return RendererRules.PaddedBoxTest && WideMelon::GameFixes &&
+           WideMelon::SelectedMethod == WideMelon::Renderer && WideMelon::Enabled();
+}
+
+bool AREngine::UseDistantScenery() const
+{
+    return RendererRules.DistantScenery && WideMelon::GameFixes &&
+           WideMelon::SelectedMethod == WideMelon::Renderer && WideMelon::Width() > 256;
+}
+
+u32 AREngine::ConfiguredDSRAMMask() const
+{
+    if (BootHooks.EnabledAtBoot && BootHooks.EnabledAtBoot())
+        return BootHooks.RAMMask;
+    return WideGamePatches::RetailDSRAMMask;
+}
 void AREngine::ResetGamePatches()
 {
     ReportedCommunity = false;
@@ -109,18 +121,19 @@ void AREngine::RunGamePatches()
             ReportedCommunity = true;
         }
     }
-    if (!VisibilityFix || !WideMelon::GameFixes || WideMelon::SelectedMethod != WideMelon::Renderer ||
-        !WideGamePatches::SupportsVisibilityView(WideMelon::Width(), WideMelon::Height())) return;
-    u32 mask = WideGamePatches::ApplyVisibilityFix(*VisibilityFix, NDS.ARM9.R[15],
-        [this](u32 a) { return NDS.ARM7Read32(a); },
-        [this](u32 a, u32 v) { NDS.ARM7Write32(a,v); });
-    if (VisibilityFix->SceneryWindow && WideGamePatches::ApplyZeldaCameraFix(
-        WideMelon::Width(), WideMelon::Height(), NDS.ARM9.R[15],
-        [this](u32 a) { return NDS.ARM7Read32(a); },
-        [this](u32 a, u32 v) { NDS.ARM7Write32(a,v); })) mask |= 0x80;
-    if (mask & ~ReportedCullMask)
-        Log(LogLevel::Info, "Widescreen: experimental visibility fix for %s (sites %02X)\n", VisibilityFix->Name, mask);
-    ReportedCullMask |= mask;
+    if (!VisibilityFix) return;
+    const int width = WideMelon::Width(), height = WideMelon::Height();
+    const bool enabled=WideMelon::GameFixes && WideMelon::SelectedMethod==WideMelon::Renderer &&
+        WideGamePatches::SupportsVisibilityView(width,height);
+    const auto update = WideGamePatches::UpdateVisibility(*VisibilityFix, NDS, enabled, width, height);
+    if (update.Sites & ~ReportedCullMask)
+    {
+        if (update.Message)
+            Log(LogLevel::Info, "Widescreen: %s\n", update.Message);
+        else
+            Log(LogLevel::Info, "Widescreen: experimental visibility fix for %s (sites %02X)\n", VisibilityFix->Name, update.Sites);
+        ReportedCullMask |= update.Sites;
+    }
 }
 
 #define case16(x) \

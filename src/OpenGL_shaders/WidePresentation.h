@@ -3,7 +3,8 @@
 // Modifications Copyright (C) 2026 ZironZ
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
-static const char* kWidePresentationFS = R"(#version 140
+#include "../WideColorShader.h"
+static const std::string kWidePresentationSource = ::melonDS::WithWideColorRules(R"(#version 140
 uniform sampler2D WideInputA;
 uniform sampler2D WideInputB;
 uniform ivec2 uWideModes;
@@ -36,16 +37,16 @@ layout(std140) uniform ubFinalPassConfig
 smooth in vec3 fTexcoord;
 out vec4 oTopColor;
 out vec4 oBottomColor;
+// SHARED_WIDE_COLOR_RULES
+layout(std140) uniform ubWidePatterns { WidePatternRow uPatterns[192]; };
+uniform bool uUsePatterns;
 ivec3 effect(ivec3 color, ivec2 config)
 {
-    if (config.x == 2) color += ((63 - color) * config.y + 8) >> 4;
-    else if (config.x == 3) color -= (color * config.y + 7) >> 4;
-    return color;
+    return WideColorEffect(color,config.x,config.y);
 }
 ivec3 backdrop(uint policy)
 {
-    uint c = policy >> 9;
-    return ivec3((c & 31u) << 1, ((c >> 5) & 31u) * 2u + ((c >> 15) & 1u), (c >> 9) & 62u);
+    return WidePolicyBackdrop(policy);
 }
 ivec3 windowEffect(ivec3 color, uint policy, float alpha)
 {
@@ -75,14 +76,16 @@ ivec3 compose(vec4 raw, int engine, int line, int side)
     }
     return windowEffect(color, current, raw.a);
 }
-vec4 present(vec4 raw, int engine, int line, int side)
+vec4 present(vec4 raw, int engine, int line, int side, int nativeX)
 {
     // A missing/unsafe source is black content, not an exemption from the fade.
     ivec3 color = uPresentation[engine].x >= 0 ? ivec3(uPresentation[engine].x) :
         compose(raw, engine, line, side);
+    if (uUsePatterns && engine==0 && uWideModes.x==1 && uPresentation[0].x<0 &&
+        (nativeX<0 || nativeX>=256) && (uPatterns[line].policy[side]&3u)==1u)
+        color=WidePatternColor(uPatterns[line],side,nativeX);
     ivec2 bright = uPresentation[engine].yz;
-    if (bright.x == 1) color += ((63 - color) * bright.y) >> 4;
-    else if (bright.x == 2) color -= (color * bright.y + 15) >> 4;
+    color=WideMasterBrightness(color,bright.x,bright.y);
     color = (color << 2) | (color >> 6);
     return vec4(vec3(color) / 255.0, 1);
 }
@@ -92,11 +95,13 @@ void main()
     float gap = float(256 - 2 * uWideOverlap);
     int edge = x < float(uWideWidth) * 0.5 ? 0 : 1;
     vec2 captureCoord = vec2((edge == 0 ? x : x - gap) / (float(uWideWidth) - gap), fTexcoord.y);
+    int nativeX = int(floor(x - float(uWideWidth-256)*0.5));
     int line = clamp(int(fTexcoord.y * 192), 0, 191);
-    vec4 mainColor = present(texture(WideInputA, uWideModes.x == 2 ? captureCoord : fTexcoord.xy), 0, line, edge);
-    vec4 subColor = present(texture(WideInputB, uWideModes.y == 2 ? captureCoord : fTexcoord.xy), 1, line, edge);
+    vec4 mainColor = present(texture(WideInputA, uWideModes.x == 2 ? captureCoord : fTexcoord.xy), 0, line, edge, nativeX);
+    vec4 subColor = present(texture(WideInputB, uWideModes.y == 2 ? captureCoord : fTexcoord.xy), 1, line, edge, nativeX);
     bool swap = uScreenSwap[line >> 2][line & 3];
     oTopColor = uWideDisplays.x ? (swap ? mainColor : subColor) : vec4(0, 0, 0, 1);
     oBottomColor = uWideDisplays.y ? (swap ? subColor : mainColor) : vec4(0, 0, 0, 1);
 }
-)";
+)");
+static const char* kWidePresentationFS=kWidePresentationSource.c_str();

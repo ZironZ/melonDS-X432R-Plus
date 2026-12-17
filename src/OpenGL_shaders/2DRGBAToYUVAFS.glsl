@@ -3,12 +3,19 @@
 
 #version 140
 
+#ifndef VULKAN_ARTCNN
 uniform sampler2D Source;
 
 smooth in vec2 fTexcoord;
 
 out vec4 oColor;
 
+#endif
+
+// Preserve the reference channel sums before the RGBA16F store.
+#ifdef ARTCNN_TEXTURE_COLOR_CONVERSION
+precise
+#endif
 vec4 RGBAToYUVA(vec4 rgba)
 {
     vec4 yuva = vec4(0.0);
@@ -19,7 +26,9 @@ vec4 RGBAToYUVA(vec4 rgba)
     return yuva;
 }
 
+#ifndef VULKAN_ARTCNN
 void main()
 {
     oColor = RGBAToYUVA(texture(Source, fTexcoord));
 }
+#endif

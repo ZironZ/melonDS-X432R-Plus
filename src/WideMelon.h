@@ -36,6 +36,7 @@ enum ViewMethod { Off = 0, Renderer = 1, GamePatch = 2 };
 inline int SelectedMethod = Renderer;
 inline int PatchAspectWidth = 16, PatchAspectHeight = 10;
 inline bool GameFixes = false;
+inline bool LoadWiderMaps = false;
 constexpr int ValidateMethod(int method) { return method >= Off && method <= GamePatch ? method : Renderer; }
 constexpr int ValidateHeight(int height)
 {
@@ -82,6 +83,7 @@ struct Configuration
     int Method = Renderer;
     int PatchWidth = 16, PatchHeight = 10;
     bool CompatibilityFixes = false;
+    bool WiderMaps = false;
 
     bool Enabled() const { return Width > 256 || Height > 192; }
     bool NeedsPresentation() const { return Enabled() || Method == GamePatch; }
@@ -90,20 +92,20 @@ struct Configuration
         return Width == other.Width && Height == other.Height && Target == other.Target &&
                ExtendWindows == other.ExtendWindows && ExpandNarrowBorders == other.ExpandNarrowBorders &&
                Method == other.Method && PatchWidth == other.PatchWidth && PatchHeight == other.PatchHeight &&
-               CompatibilityFixes == other.CompatibilityFixes;
+               CompatibilityFixes == other.CompatibilityFixes && WiderMaps == other.WiderMaps;
     }
     bool operator!=(const Configuration& other) const { return !(*this == other); }
 };
 inline Configuration CurrentConfiguration()
 {
     return {ViewWidth, ViewHeight, Target, ExtendWindows, ExpandNarrowBorders, SelectedMethod,
-        PatchAspectWidth, PatchAspectHeight, GameFixes};
+        PatchAspectWidth, PatchAspectHeight, GameFixes, LoadWiderMaps};
 }
 inline Configuration ResolveConfiguration(int configuredWidth, int displayTarget = Top, int configuredHeight = 192,
                                           bool extendWindows = true, bool expandNarrowBorders = false,
                                           bool custom = false, int aspectWidth = 4, int aspectHeight = 3, int fovPercent = 100,
                                           int method = Renderer, int patchWidth = 16, int patchHeight = 10,
-                                          bool fixes = false)
+                                          bool fixes = false, bool widerMaps = false)
 {
     Configuration result;
     if (custom)
@@ -130,6 +132,7 @@ inline Configuration ResolveConfiguration(int configuredWidth, int displayTarget
     result.PatchWidth = patchWidth;
     result.PatchHeight = patchHeight;
     result.CompatibilityFixes = fixes;
+    result.WiderMaps = widerMaps;
     // A game code owns projection in patch mode. Never compound it with our
     // expanded geometry, capture surfaces or development environment overrides.
     if (result.Method != Renderer) { result.Width = 256; result.Height = 192; }
@@ -146,17 +149,18 @@ inline void ApplyConfiguration(const Configuration& config)
     PatchAspectWidth = config.PatchWidth;
     PatchAspectHeight = config.PatchHeight;
     GameFixes = config.CompatibilityFixes;
+    LoadWiderMaps = config.WiderMaps;
 }
 inline void Configure(int configuredWidth, int displayTarget = Top, int configuredHeight = 192,
                       bool extendWindows = true, bool expandNarrowBorders = false,
                       bool custom = false, int aspectWidth = 4, int aspectHeight = 3, int fovPercent = 100,
                       int method = Renderer, int patchWidth = 16, int patchHeight = 10,
-                      bool fixes = false)
+                      bool fixes = false, bool widerMaps = false)
 {
     ApplyConfiguration(ResolveConfiguration(configuredWidth, displayTarget, configuredHeight,
                                             extendWindows, expandNarrowBorders,
                                             custom, aspectWidth, aspectHeight, fovPercent,
-                                            method, patchWidth, patchHeight, fixes));
+                                            method, patchWidth, patchHeight, fixes, widerMaps));
 }
 inline bool NeedsPresentation() { return CurrentConfiguration().NeedsPresentation(); }
 inline int Width() { return ViewWidth; }

@@ -46,6 +46,7 @@ public:
 
     void SetupRenderThread();
     void EnableRenderThread();
+    void ResumeRenderThreadAfterStateIO(bool sceneValid);
     void StopRenderThread();
 
 private:

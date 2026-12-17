@@ -6,6 +6,7 @@
 #include <QOpenGLShaderProgram>
 #include <QFile>
 #include <vector>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
@@ -31,7 +32,7 @@ int RunScalerAlphaFusionTests(bool benchmark)
     gl->glGenFramebuffers(1, &fb); gl->glGenVertexArrays(1, &vao);
     gl->glBindVertexArray(vao); gl->glBindFramebuffer(GL_FRAMEBUFFER, fb);
     gl->glDisable(GL_DITHER);
-    auto compile = [&](QOpenGLShaderProgram& program, const char* name) {
+    auto compile = [&](QOpenGLShaderProgram& program, const char* name, QByteArray pass = {}) {
         Require(program.addShaderFromSourceCode(QOpenGLShader::Vertex,
             "#version 140\nsmooth out vec2 fTexcoord; void main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);fTexcoord=p;gl_Position=vec4(p*2.-1.,0,1);}"), "vertex shader");
         QFile file(QString(SHADER_SOURCE_DIR) + '/' + name);
@@ -39,6 +40,13 @@ int RunScalerAlphaFusionTests(bool benchmark)
         auto source = file.readAll();
         int start = source.indexOf("#version"), end = source.indexOf('\n', start);
         if (start > 0) { auto directive = source.mid(start, end-start+1); source.remove(start, directive.size()); source.prepend(directive); }
+        if (!pass.isEmpty())
+        {
+            source.insert(source.indexOf('\n') + 1, pass);
+            QFile kernel(QString(SHADER_SOURCE_DIR) + "/2DSpline36PassFS.glsl");
+            Require(kernel.open(QIODevice::ReadOnly), "read two-pass Spline36 shader");
+            source += kernel.readAll();
+        }
         Require(program.addShaderFromSourceCode(QOpenGLShader::Fragment, source), "fragment shader");
         Require(program.link(), "shader link");
     };
@@ -54,7 +62,9 @@ int RunScalerAlphaFusionTests(bool benchmark)
         gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         gl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        gl->glTexImage2D(GL_TEXTURE_2D, 0, internal, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        gl->glTexImage2D(GL_TEXTURE_2D, 0, internal, w, h, 0,
+                         internal == GL_RGBA32UI ? GL_RGBA_INTEGER : GL_RGBA,
+                         internal == GL_RGBA32UI ? GL_UNSIGNED_INT : GL_UNSIGNED_BYTE, pixels);
         return id;
     };
     auto uniform = [&](QOpenGLShaderProgram& p, const char* name, bool value) {
@@ -63,7 +73,9 @@ int RunScalerAlphaFusionTests(bool benchmark)
     auto draw = [&](QOpenGLShaderProgram& p, GLuint target, int w, int h, GLuint src, GLuint aux = 0) {
         p.bind(); gl->glUniform2f(p.uniformLocation("uOutputSize"), w, h);
         gl->glUniform1i(p.uniformLocation("Source"), 0);
-        gl->glUniform1i(p.uniformLocation("AlphaSource"), 1);
+        const GLint rows = p.uniformLocation("Rows");
+        gl->glUniform1i(rows, 1);
+        gl->glUniform1i(p.uniformLocation("AlphaSource"), rows >= 0 ? 0 : 1);
         gl->glUniform1i(p.uniformLocation("InfoTex"), 1);
         gl->glActiveTexture(GL_TEXTURE0); gl->glBindTexture(GL_TEXTURE_2D, src);
         gl->glActiveTexture(GL_TEXTURE1); gl->glBindTexture(GL_TEXTURE_2D, aux);
@@ -77,6 +89,57 @@ int RunScalerAlphaFusionTests(bool benchmark)
         gl->glReadPixels(0, 0, w, h, GL_RGBA, GL_FLOAT, result.data());
         return result;
     };
+    // Reordering Spline36 taps can change the final UNORM byte even when the
+    // source consists entirely of native six-bit colors. Exercise all phases.
+    QOpenGLShaderProgram horizontal, vertical;
+    compile(horizontal, "2DSpline36FS.glsl", "#define OPENGL_SPLINE36_PASS\n#define SPLINE36_HORIZONTAL\n");
+    compile(vertical, "2DSpline36FS.glsl", "#define OPENGL_SPLINE36_PASS\n");
+    for (int scale = 2; scale <= 16; ++scale)
+    {
+        const int w = scale == 4 || scale == 11 ? 256 : 37;
+        const int h = scale == 4 || scale == 11 ? 192 : 29;
+        std::vector<uint8_t> pixels(w * h * 4);
+        uint32_t rng = 0x427a571d;
+        for (auto& byte : pixels)
+        {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            byte = rng & 0xfc;
+        }
+        GLuint input = texture(w, h, GL_RGBA8, pixels.data());
+        GLuint rows = texture(scale*w, h, GL_RGBA32UI);
+        GLuint target = texture(scale*w, scale*h, GL_RGBA8);
+        GLuint reference = texture(scale*w, scale*h, GL_RGBA8);
+        for (bool dither : {true, false})
+        {
+            if (dither) gl->glEnable(GL_DITHER);
+            else gl->glDisable(GL_DITHER);
+            draw(spline, reference, scale*w, scale*h, input);
+            auto expected = read(reference, scale*w, scale*h);
+            draw(horizontal, rows, scale*w, h, input);
+            draw(vertical, target, scale*w, scale*h, input, rows);
+            const auto actual = read(target, scale*w, scale*h);
+            size_t changed = 0;
+            for (size_t i = 0; i < actual.size(); ++i)
+            {
+                const long delta = std::lround(actual[i] * 255) - std::lround(expected[i] * 255);
+                if (std::abs(delta) > 1)
+                {
+                    std::fprintf(stderr, "Spline36 %dx, dither %d, pixel (%zu,%zu), channel %zu, expected %.0f, got %.0f\n",
+                                 scale, int(dither), i / 4 % (scale * w), i / 4 / (scale * w), i % 4,
+                                 expected[i] * 255, actual[i] * 255);
+                    Require(false, "two-pass Spline36 channel error");
+                }
+                if (delta != 0) ++changed;
+            }
+            // A rounded intermediate may move a channel across a byte boundary.
+            // On this seeded six-bit fixture, require at least 99% to match exactly.
+            Require(changed * 100 <= actual.size(), "two-pass Spline36 rounding frequency");
+        }
+        GLuint textures[] = {input, rows, target, reference};
+        gl->glDeleteTextures(4, textures);
+    }
     unsigned comparisons = 0;
     for (bool fractional : {false, true})
     for (int width : {17, 32})

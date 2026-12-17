@@ -1,37 +1,40 @@
+# Build outputs
 build*/
 bin
 obj
 *.depend
 *.layout
 *.o
+*.exe
 melon_grc.c
 melon_grc.h
 melon.rc
 cmake-build*
-cmake-build-debug
-compile_commands.json
-test/policy/replay-local/
-/test/policy/replay-expectations/
-/test/policy/recorded-csv/
-/test/debug-export/*.md
-/test/renderer/*.md
-/test/renderer/*.py
-!/test/renderer/generate-widescreen-patches.py
-!/test/renderer/check-widescreen-methods.py
-/test/renderer/__pycache__/
-/md/
-.idea
-.cache
-
-*.exe
-
-.DS_Store
-
-.vs
-.vscode
 CMakeFiles
 CMakeCache.txt
+compile_commands.json
 
+# FreeBIOS build artifacts
 freebios/FreeBIOS_Data.h
 freebios/bios*
 freebios/build/
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# Local emulator config, ROMs, saves and exports
+melonDS.toml
+*.nds
+*.sav
+*.ml[0-9n]
+Debug Exports/
+Test Exports/
+
+# Editor, IDE and OS files
+.idea
+.cache
+.vs
+.vscode
+.DS_Store
+Thumbs.db

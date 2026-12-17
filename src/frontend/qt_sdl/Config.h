@@ -30,6 +30,8 @@
 namespace Config
 {
 
+enum DisplayMethod { DisplayAutomatic, DisplayOpenGL, DisplayQt };
+
 struct LegacyEntry
 {
     char Name[32];
@@ -130,7 +132,9 @@ private:
 };
 
 
+
 bool Load();
+void MigrateSharedRendererSettings(Table& cfg);
 void ConstrainVideoSettings(Table& cfg, bool computeShaders);
 void Save();
 

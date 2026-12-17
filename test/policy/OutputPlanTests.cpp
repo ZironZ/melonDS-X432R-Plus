@@ -5,6 +5,8 @@
 #include <string>
 
 #include "PolicyTestHarness.h"
+#include "WholeSceneCoordinator.h"
+#include "WholeSceneNativeProductLedger.h"
 #include "WholeSceneOutputPlan.h"
 
 using namespace melonDS;
@@ -41,15 +43,224 @@ const WholeSceneOutputTransformExecutionTrace* FindTransformTrace(
 
 }
 
+POLICY_TEST(CoordinatorDescribesCapturePreparationFromAdmittedExecution)
+{
+    WholeSceneOutputPlan plan;
+    plan.SelectedPath = WholeSceneRenderPath::SourceACaptureReplacement;
+    auto requirements = DescribeWholeSceneCapturePreparation(plan);
+    CHECK(requirements.SourceA);
+    CHECK(requirements.DirectSourceAExecution);
+    CHECK(!requirements.EpochOverlay);
+
+    plan.SelectedPath = WholeSceneRenderPath::Current;
+    plan.CapturePlan = MakeWholeSceneSourceACaptureReplacementPlan();
+    requirements = DescribeWholeSceneCapturePreparation(plan);
+    CHECK(requirements.SourceA);
+    CHECK(!requirements.DirectSourceAExecution);
+
+    plan.CapturePlan = MakeWholeSceneCaptureEpochOverlayPlan(0);
+    plan.ExecutionKind = WholeSceneOutputExecutionKind::Current;
+    CHECK(!DescribeWholeSceneCapturePreparation(plan).EpochOverlay);
+    plan.ExecutionKind = WholeSceneOutputExecutionKind::CaptureBackedPlan;
+    requirements = DescribeWholeSceneCapturePreparation(plan);
+    CHECK(requirements.EpochOverlay);
+    CHECK(!requirements.SourceA);
+}
+
+POLICY_TEST(CoordinatorObservesColorEffectsWithoutDoubleCountingPlannedExecution)
+{
+    WholeSceneOutputPlan plan;
+    plan.Valid = true;
+    plan.SelectedPath = WholeSceneRenderPath::Current;
+    plan.ExecutionKind = WholeSceneOutputExecutionKind::Current;
+    plan.RequiredChannels = static_cast<u64>(WholeSceneOutputChannel::ColorEffect);
+    plan.TransformCount = 1;
+    auto& effect = plan.Transforms[0];
+    effect.Kind = WholeSceneOutputTransformKind::CompositorColorEffect;
+    effect.YStart = 37;
+    effect.YEnd = 81;
+    effect.State = (2u << 6) | 1u;
+    effect.AuxState = 5;
+
+    WholeSceneRangeExecutionObservation executed;
+    executed.Path = plan.SelectedPath;
+    executed.Kind = plan.ExecutionKind;
+    executed.YStart = effect.YStart;
+    executed.YEnd = effect.YEnd;
+    executed.BlendCnt = static_cast<u16>(effect.State);
+    executed.EVY = static_cast<u8>(effect.AuxState);
+    executed.LegacyColorEffectApplied = true;
+
+    WholeSceneOutputExecutionTrace trace;
+    ObserveWholeSceneRangeExecution(plan, trace, executed);
+    CHECK(trace.Transforms[0].ExecutionObserved);
+    CHECK(trace.Transforms[0].LegacyApplied);
+    CHECK(trace.Transforms[0].TraceAgreement);
+    trace.Transforms[0].PlanExecuted = true;
+    ObserveWholeSceneRangeExecution(plan, trace, executed);
+    CHECK(trace.Transforms[0].PlanExecuted);
+    CHECK(!trace.Transforms[0].LegacyApplied);
+    CHECK(trace.Transforms[0].TraceAgreement);
+}
+
+POLICY_TEST(CoordinatorRequiresCaptureFeedbackOnlyForTheMainEngineAndCaptureRows)
+{
+    using Channel = WholeSceneOutputChannel;
+    const auto bit = [](Channel channel) { return static_cast<u64>(channel); };
+    const u64 route = bit(Channel::DisplaySelection) | bit(Channel::PhysicalRouting);
+    WholeSceneRequiredChannelFacts facts;
+    facts.YStart = 63;
+    facts.YEnd = 64;
+    facts.CaptureEnabled = true;
+    facts.CaptureCnt = (2u << 29) | (1u << 20) | (1u << 8); // Blend with VRAM, 64 rows.
+    facts.DisplayMode = 2;
+    CHECK_EQ(RequiredWholeSceneOutputChannels(facts),
+             route | bit(Channel::DisplayCapture) | bit(Channel::CaptureFeedback) |
+                 bit(Channel::VRAMDisplay));
+
+    facts.CaptureCnt |= 1u << 25; // Source B is now the display FIFO.
+    CHECK_EQ(RequiredWholeSceneOutputChannels(facts),
+             route | bit(Channel::DisplayCapture) | bit(Channel::VRAMDisplay));
+
+    facts.YStart = 64;
+    facts.YEnd = 96;
+    CHECK_EQ(RequiredWholeSceneOutputChannels(facts), route | bit(Channel::VRAMDisplay));
+    facts.MainEngine = false;
+    facts.YStart = 0;
+    CHECK_EQ(RequiredWholeSceneOutputChannels(facts), route);
+}
+
+POLICY_TEST(CoordinatorDistinguishesEffectsAndLayerParticipants)
+{
+    using Channel = WholeSceneOutputChannel;
+    using BG = WholeSceneBackgroundGeometry;
+    const auto bit = [](Channel channel) { return static_cast<u64>(channel); };
+    WholeSceneRequiredChannelFacts facts;
+    facts.Backgrounds[0].Geometry = BG::Direct3D;
+    facts.Backgrounds[2] = {BG::Affine, true, true};
+    facts.OBJVisible = true;
+    facts.AffineOBJ = true;
+    facts.SemiTransparentOBJ = true;
+    facts.ActiveOBJWindow = true;
+    facts.BlendCnt = (1u << 6) | 1u | (1u << 8);
+    facts.MasterBrightness = (1u << 14) | 31u;
+    const auto mask = RequiredWholeSceneOutputChannels(facts);
+    CHECK_EQ(mask, bit(Channel::DisplaySelection) | bit(Channel::PhysicalRouting) |
+        bit(Channel::Direct3D) | bit(Channel::AffineBGGeometry) | bit(Channel::Palette) |
+        bit(Channel::Mosaic) | bit(Channel::OBJGeometry) | bit(Channel::AffineOBJGeometry) |
+        bit(Channel::SemiTransparentOBJ) | bit(Channel::OBJWindow) | bit(Channel::Priority) |
+        bit(Channel::AlphaBlend) | bit(Channel::MasterBrightness));
+
+    facts.BlendCnt = (3u << 6) | 1u;
+    CHECK(!(RequiredWholeSceneOutputChannels(facts) & bit(Channel::ColorEffect)));
+    facts.EVY = 1;
+    CHECK(RequiredWholeSceneOutputChannels(facts) & bit(Channel::ColorEffect));
+}
+
+POLICY_TEST(CoordinatorBuildsStrictAffineIntentFromSemanticFacts)
+{
+    WholeSceneStrictAffineRecipeFacts facts;
+    facts.YStart = 41;
+    facts.YEnd = 91;
+    facts.OutputScale = 4;
+    facts.RowEpochIdentity = 29;
+    facts.LayerEnable = 0x6;
+    facts.TextBGMask = 0x2;
+    facts.AffineBGMask = 0x4;
+    facts.BGSourceGeneration[1] = 31;
+    facts.BGSourceGeneration[2] = 37;
+    facts.TopTextBGEnabled = true;
+    facts.SourceEnhancement = StrictAffineSourceEnhancementDecision::CuNNyCachedAffineSources;
+    facts.OrdinaryScaling = StrictAffineSourceEnhancementDecision::XBRZCachedAffineSources;
+
+    const auto recipe = CoordinateStrictAffineSemanticRecipe(facts);
+    CHECK(recipe.Ready);
+    CHECK_EQ(recipe.Inputs.size(), 2);
+    CHECK_EQ(recipe.RowEpochIdentity, 29);
+    CHECK_EQ(recipe.Inputs[0].ValidYStart, 41);
+    CHECK_EQ(recipe.Inputs[0].ValidYEnd, 91);
+    CHECK_EQ(recipe.Inputs[0].SourceGeneration, 31);
+    CHECK_EQ(recipe.Inputs[0].CoverageAuthority, WholeSceneCompositorCoverageAuthority::ReconstructedRGBA);
+    CHECK_EQ(recipe.Inputs[1].SourceGeneration, 37);
+    CHECK(recipe.Inputs[1].CapabilityMask & CompositorInputCapabilityEnhancedSource);
+    CHECK_EQ(recipe.Inputs[1].CoverageAuthority, WholeSceneCompositorCoverageAuthority::NativeSemanticOwnership);
+}
+
+POLICY_TEST(HybridSelectorEndpointAndFallbackReaders)
+{
+    CHECK_EQ(ChooseHybridSelectorPath(false, false, false), HybridSelectorPath::OverlayOperator);
+    CHECK_EQ(ChooseHybridSelectorPath(true, false, false), HybridSelectorPath::NativeFallback);
+    CHECK_EQ(ChooseHybridSelectorPath(true, true, false), HybridSelectorPath::PerPixel);
+    CHECK_EQ(ChooseHybridSelectorPath(true, false, true), HybridSelectorPath::PerPixel);
+}
+
+POLICY_TEST(HybridBaseDrawUsesTheFinalSelector)
+{
+    WholeScenePlanRangeFacts range = {};
+    range.YEnd = 192;
+    WholeSceneOrdinaryPlanFacts facts = {};
+    facts.Hybrid.ConservativeHybridRequested = true;
+    facts.Hybrid.ActiveDirect3D = true;
+    facts.Hybrid.Foreground2DBaseEnabled = true;
+    auto& legacy = facts.CleanLegacy;
+    legacy.ScalePathAvailable = legacy.ConservativeHybridMode = legacy.CandidateEnabled = true;
+    legacy.MainEngine = legacy.HasRenderedPolygons = true;
+    legacy.DispCnt = (1u << 16) | (1u << 3);
+    legacy.LayerEnable = 1;
+
+    const auto plan = [&] { return CoordinateWholeSceneOutput(range, facts).Selector; };
+    CHECK(plan().RenderForegroundCandidate && plan().RenderForeground2DBase);
+    facts.FinalizingHybridDisplay = true;
+    CHECK(!plan().RenderForegroundCandidate && !plan().RenderForeground2DBase);
+    legacy.CandidateEnabled = false;
+    CHECK(plan().RenderForegroundCandidate && plan().RenderForeground2DBase);
+    facts.ForceHybridOverlayAssist = true;
+    CHECK(!plan().RenderForegroundCandidate && !plan().RenderForeground2DBase);
+    facts.FinalizingHybridDisplay = false;
+    CHECK(plan().RenderForegroundCandidate && plan().RenderForeground2DBase);
+    facts.Hybrid.Foreground2DBaseEnabled = false;
+    CHECK(plan().RenderForegroundCandidate && !plan().RenderForeground2DBase);
+}
+
+POLICY_TEST(CoordinatorKeepsAvailableFallbacksAndRangeIdentity)
+{
+    WholeScenePlanRangeFacts range = {};
+    range.YStart = 37;
+    range.YEnd = 81;
+    range.OutputScale = 4;
+    range.SourceGeneration = 31;
+    range.RowEpochIdentity = 47;
+    WholeSceneOrdinaryPlanFacts facts = {};
+    facts.Path.CanUseScalePath = true;
+    facts.ScaleCandidates.HighResCompositorAvailable = true;
+
+    const auto plan = CoordinateWholeSceneOutput(range, facts);
+    CHECK_EQ(plan.SelectedPath, WholeSceneRenderPath::HighResCompositor);
+    CHECK(plan.ConsideredRepresentationMask & WholeSceneOutputRepresentationBit(
+        WholeSceneOutputRepresentationKind::FinalNative));
+    CHECK_EQ(plan.ExecutionYStart, 37);
+    CHECK_EQ(plan.ExecutionYEnd, 81);
+    CHECK_EQ(plan.SelectedRepresentationProduct.SourceGeneration, 31);
+    CHECK_EQ(plan.SelectedRepresentationProduct.RowEpochIdentity, 47);
+
+    CHECK(!CoordinateDeferredStrictAffineOutput(range).Valid);
+    range.YStart = 0;
+    range.YEnd = 192;
+    const auto deferred = CoordinateDeferredStrictAffineOutput(range);
+    CHECK_EQ(deferred.SelectedPath, WholeSceneRenderPath::StrictAffineHighRes);
+    CHECK_EQ(deferred.ExecutionYStart, 0);
+    CHECK_EQ(deferred.ExecutionYEnd, 192);
+    CHECK_EQ(deferred.SelectedRepresentationProduct.SourceGeneration, 31);
+    CHECK_EQ(deferred.SelectedRepresentationProduct.RowEpochIdentity, 47);
+}
+
 POLICY_TEST(OutputPlanResolvesNestedScaleDecisionAndAssignsStage)
 {
     WholeSceneOutputPlanInputs inputs = {};
     inputs.YStart = 8;
     inputs.YEnd = 160;
-    inputs.PathDecision.Reason = WholeScenePathDecisionReason::WholeSceneScale;
-    inputs.HasScaleDecision = true;
-    inputs.ScaleDecision.Reason = WholeSceneScaleDecisionReason::HighResCompositor;
-    inputs.ScaleDecision.Path = WholeSceneRenderPath::HighResCompositor;
+    inputs.PathDecisionInputs.CanUseScalePath = true;
+    inputs.ScaleCandidateInputs.HighResCompositorAvailable = true;
     inputs.ConsideredRepresentationMask = WholeSceneOutputRepresentationBit(
         WholeSceneOutputRepresentationKind::Current);
 
@@ -82,12 +293,7 @@ POLICY_TEST(OutputPlanKeepsNativeStackAsTerminalCompletedRepresentation)
     inputs.OutputScale = 4;
     inputs.RepresentationSourceGeneration = 0x4E4154495645u;
     inputs.RepresentationRowEpochIdentity = 0x45504F4348u;
-    inputs.PathDecision.Reason =
-        WholeScenePathDecisionReason::WholeSceneScale;
-    inputs.HasScaleDecision = true;
-    inputs.ScaleDecision.Reason =
-        WholeSceneScaleDecisionReason::LegacyNativeUpscale;
-    inputs.ScaleDecision.Path = WholeSceneRenderPath::LegacyNativeUpscale;
+    inputs.PathDecisionInputs.CanUseScalePath = true;
 
     const auto plan = BuildWholeSceneOutputPlan(inputs);
     const auto& product = plan.SelectedRepresentationProduct;
@@ -111,12 +317,8 @@ POLICY_TEST(OutputPlanKeepsEndpointOverlayAsTerminalCompletedRepresentation)
     inputs.OutputScale = 4;
     inputs.RepresentationSourceGeneration = 0x4F5645524C4159u;
     inputs.RepresentationRowEpochIdentity = 0x45504F4348u;
-    inputs.PathDecision.Reason =
-        WholeScenePathDecisionReason::WholeSceneScale;
-    inputs.HasScaleDecision = true;
-    inputs.ScaleDecision.Reason =
-        WholeSceneScaleDecisionReason::OverlayOperator;
-    inputs.ScaleDecision.Path = WholeSceneRenderPath::OverlayOperatorUpscale;
+    inputs.PathDecisionInputs.CanUseScalePath = true;
+    inputs.ScaleCandidateInputs.OverlayOperatorAvailable = true;
 
     const auto plan = BuildWholeSceneOutputPlan(inputs);
     const auto& product = plan.SelectedRepresentationProduct;
@@ -144,12 +346,8 @@ POLICY_TEST(OutputRecipePreparationAcceptsAndObservesStrictSemanticRecipe)
     planInputs.YStart = 8;
     planInputs.YEnd = 160;
     planInputs.OutputScale = 4;
-    planInputs.PathDecision.Reason =
-        WholeScenePathDecisionReason::WholeSceneScale;
-    planInputs.HasScaleDecision = true;
-    planInputs.ScaleDecision.Reason =
-        WholeSceneScaleDecisionReason::StrictAffineHighRes;
-    planInputs.ScaleDecision.Path = WholeSceneRenderPath::StrictAffineHighRes;
+    planInputs.PathDecisionInputs.CanUseScalePath = true;
+    planInputs.ScaleCandidateInputs.StrictAffineHighResAvailable = true;
     WholeSceneOutputPlan plan = BuildWholeSceneOutputPlan(planInputs);
 
     auto recipeInputs = QualifiedSemanticInputs();
@@ -190,12 +388,8 @@ POLICY_TEST(OutputPlanClassifiesPreparedSemanticRecipeFallback)
     WholeSceneOutputPlanInputs planInputs = {};
     planInputs.YEnd = 192;
     planInputs.OutputScale = 4;
-    planInputs.PathDecision.Reason =
-        WholeScenePathDecisionReason::WholeSceneScale;
-    planInputs.HasScaleDecision = true;
-    planInputs.ScaleDecision.Reason =
-        WholeSceneScaleDecisionReason::StrictAffineHighRes;
-    planInputs.ScaleDecision.Path = WholeSceneRenderPath::StrictAffineHighRes;
+    planInputs.PathDecisionInputs.CanUseScalePath = true;
+    planInputs.ScaleCandidateInputs.StrictAffineHighResAvailable = true;
     WholeSceneOutputPlan plan = BuildWholeSceneOutputPlan(planInputs);
 
     auto plannedInputs = QualifiedSemanticInputs();
@@ -226,12 +420,8 @@ POLICY_TEST(OutputPlanClassifiesRejectedSemanticRecipeAsStrictCandidateBindingsF
     WholeSceneOutputPlanInputs planInputs = {};
     planInputs.YEnd = 192;
     planInputs.OutputScale = 4;
-    planInputs.PathDecision.Reason =
-        WholeScenePathDecisionReason::WholeSceneScale;
-    planInputs.HasScaleDecision = true;
-    planInputs.ScaleDecision.Reason =
-        WholeSceneScaleDecisionReason::StrictAffineHighRes;
-    planInputs.ScaleDecision.Path = WholeSceneRenderPath::StrictAffineHighRes;
+    planInputs.PathDecisionInputs.CanUseScalePath = true;
+    planInputs.ScaleCandidateInputs.StrictAffineHighResAvailable = true;
     WholeSceneOutputPlan plan = BuildWholeSceneOutputPlan(planInputs);
 
     auto plannedInputs = QualifiedSemanticInputs();
@@ -266,12 +456,8 @@ POLICY_TEST(OutputPlanRejectsSemanticRecipeWithWrongScale)
     planInputs.YStart = 0;
     planInputs.YEnd = 192;
     planInputs.OutputScale = 4;
-    planInputs.PathDecision.Reason =
-        WholeScenePathDecisionReason::WholeSceneScale;
-    planInputs.HasScaleDecision = true;
-    planInputs.ScaleDecision.Reason =
-        WholeSceneScaleDecisionReason::StrictAffineHighRes;
-    planInputs.ScaleDecision.Path = WholeSceneRenderPath::StrictAffineHighRes;
+    planInputs.PathDecisionInputs.CanUseScalePath = true;
+    planInputs.ScaleCandidateInputs.StrictAffineHighResAvailable = true;
     WholeSceneOutputPlan plan = BuildWholeSceneOutputPlan(planInputs);
 
     auto recipeInputs = QualifiedSemanticInputs();
@@ -295,12 +481,8 @@ POLICY_TEST(OutputPlanRejectsSemanticRecipeWithWrongEffectState)
         static_cast<u64>(WholeSceneOutputChannel::ColorEffect);
     planInputs.BlendCnt = 0x0484u;
     planInputs.EVY = 4;
-    planInputs.PathDecision.Reason =
-        WholeScenePathDecisionReason::WholeSceneScale;
-    planInputs.HasScaleDecision = true;
-    planInputs.ScaleDecision.Reason =
-        WholeSceneScaleDecisionReason::StrictAffineHighRes;
-    planInputs.ScaleDecision.Path = WholeSceneRenderPath::StrictAffineHighRes;
+    planInputs.PathDecisionInputs.CanUseScalePath = true;
+    planInputs.ScaleCandidateInputs.StrictAffineHighResAvailable = true;
     WholeSceneOutputPlan plan = BuildWholeSceneOutputPlan(planInputs);
 
     auto recipeInputs = QualifiedSemanticInputs();
@@ -330,12 +512,8 @@ POLICY_TEST(OutputRecipePreparationAcceptsDependentOrderedAndOverlayRecipes)
     planInputs.YStart = 0;
     planInputs.YEnd = 192;
     planInputs.OutputScale = 4;
-    planInputs.PathDecision.Reason =
-        WholeScenePathDecisionReason::WholeSceneScale;
-    planInputs.HasScaleDecision = true;
-    planInputs.ScaleDecision.Reason =
-        WholeSceneScaleDecisionReason::StrictAffineHighRes;
-    planInputs.ScaleDecision.Path = WholeSceneRenderPath::StrictAffineHighRes;
+    planInputs.PathDecisionInputs.CanUseScalePath = true;
+    planInputs.ScaleCandidateInputs.StrictAffineHighResAvailable = true;
     WholeSceneOutputPlan outputPlan = BuildWholeSceneOutputPlan(planInputs);
 
     auto semanticInputs = QualifiedSemanticInputs();
@@ -372,20 +550,26 @@ POLICY_TEST(OutputRecipePreparationAcceptsDependentOrderedAndOverlayRecipes)
     orderedInputs.OutputScale = 4;
     const auto ordered = BuildWholeSceneOBJCompositorRecipe(
         operandPlan, orderedInputs);
-    const auto orderedBinding =
-        PrepareWholeSceneOrderedPresentationRecipeBinding(
-            outputPlan, semanticBinding, semantic, ordered);
-    CHECK(orderedBinding.Bound);
-
     WholeSceneOperandExcludedOverlayInputs overlayInputs;
     overlayInputs.Requested = true;
     overlayInputs.Direct3D = true;
     overlayInputs.OutputScale = 4;
     const auto overlay = BuildWholeSceneOperandExcludedOverlayRecipe(
         ordered, overlayInputs);
-    const auto overlayBinding =
-        PrepareWholeSceneOperandExcludedOverlayRecipeBinding(
-            outputPlan, semanticBinding, orderedBinding, overlay);
+    StrictAffineOrderedRecipeIntent intent;
+    intent.SemanticBaseRecipe = semantic;
+    intent.OrderedRecipe = ordered;
+    auto dormant = CoordinateWholeSceneRecipeBindings(outputPlan, semantic, intent);
+    CHECK(!dormant.OrderedPresentation.Evaluated);
+    CHECK(!dormant.OperandExcludedOverlay.Evaluated);
+
+    intent.PlannedOrderedRequested = true;
+    intent.OverlayRecipe = overlay;
+    const auto bindings = CoordinateWholeSceneRecipeBindings(outputPlan, semantic, intent);
+    CHECK(bindings.Compositor.Bound);
+    const auto& orderedBinding = bindings.OrderedPresentation;
+    const auto& overlayBinding = bindings.OperandExcludedOverlay;
+    CHECK(orderedBinding.Bound);
     CHECK(overlayBinding.Bound);
 
     const auto orderedOutcome = ResolveWholeSceneOrderedPresentationExecution(
@@ -501,12 +685,8 @@ POLICY_TEST(OutputPlanRejectsOrderedRecipeWithWrongSemanticDependency)
     WholeSceneOutputPlanInputs planInputs = {};
     planInputs.YEnd = 192;
     planInputs.OutputScale = 4;
-    planInputs.PathDecision.Reason =
-        WholeScenePathDecisionReason::WholeSceneScale;
-    planInputs.HasScaleDecision = true;
-    planInputs.ScaleDecision.Reason =
-        WholeSceneScaleDecisionReason::StrictAffineHighRes;
-    planInputs.ScaleDecision.Path = WholeSceneRenderPath::StrictAffineHighRes;
+    planInputs.PathDecisionInputs.CanUseScalePath = true;
+    planInputs.ScaleCandidateInputs.StrictAffineHighResAvailable = true;
     WholeSceneOutputPlan outputPlan = BuildWholeSceneOutputPlan(planInputs);
 
     auto semanticInputs = QualifiedSemanticInputs();
@@ -539,11 +719,9 @@ POLICY_TEST(OutputPlanRejectsOrderedRecipeWithWrongSemanticDependency)
 POLICY_TEST(OutputPlanPreservesSelectedCapturePlan)
 {
     WholeSceneOutputPlanInputs inputs = {};
-    inputs.PathDecision.Reason =
-        WholeScenePathDecisionReason::CaptureBackedProducerDuringHybridGuard;
-    inputs.PathDecision.Path = WholeSceneRenderPath::CaptureEpochOverlay;
-    inputs.PathDecision.CapturePlan = MakeWholeSceneCaptureEpochOverlayPlan(2);
-    auto& evidence = inputs.PathDecision.CapturePlan.Evidence;
+    inputs.PathDecisionInputs.HybridPresentationGuardActive = true;
+    inputs.PathDecisionInputs.CapturePlan = MakeWholeSceneCaptureEpochOverlayPlan(2, true);
+    auto& evidence = inputs.PathDecisionInputs.CapturePlan.Evidence;
     evidence.Available = true;
     evidence.ContentProven = true;
     evidence.PresentationProven = false;
@@ -610,11 +788,9 @@ POLICY_TEST(OutputPlanPreservesSelectedCapturePlan)
 POLICY_TEST(OutputPlanDoesNotPresentRejectedCaptureCandidateAsSelected)
 {
     WholeSceneOutputPlanInputs inputs = {};
-    inputs.PathDecision.Reason = WholeScenePathDecisionReason::WholeSceneScale;
-    inputs.PathDecision.CapturePlan = MakeWholeSceneCaptureEpochOverlayPlan(1);
-    inputs.HasScaleDecision = true;
-    inputs.ScaleDecision.Reason = WholeSceneScaleDecisionReason::OverlayOperator;
-    inputs.ScaleDecision.Path = WholeSceneRenderPath::OverlayOperatorUpscale;
+    inputs.PathDecisionInputs.CanUseScalePath = true;
+    inputs.ScaleCandidateInputs.CapturePlan = MakeWholeSceneCaptureEpochOverlayPlan(1);
+    inputs.ScaleCandidateInputs.OverlayOperatorAvailable = true;
 
     const WholeSceneOutputPlan plan = BuildWholeSceneOutputPlan(inputs);
 
@@ -631,14 +807,12 @@ POLICY_TEST(OutputPlanAdmitsCaptureEpochOverlayInputOnlyFromTwoPreExecutionProof
     inputs.YStart = 0;
     inputs.YEnd = 192;
     inputs.OutputScale = 4;
-    inputs.PathDecision.Reason =
-        WholeScenePathDecisionReason::CaptureBackedProducerDuringHybridGuard;
-    inputs.PathDecision.Path = WholeSceneRenderPath::CaptureEpochOverlay;
-    inputs.PathDecision.CapturePlan = MakeWholeSceneCaptureEpochOverlayPlan(1);
+    inputs.PathDecisionInputs.HybridPresentationGuardActive = true;
+    inputs.PathDecisionInputs.CapturePlan = MakeWholeSceneCaptureEpochOverlayPlan(1, true);
     inputs.RequiredChannels = displayCapture;
     inputs.CaptureCnt = 0x80310010u;
 
-    auto& evidence = inputs.PathDecision.CapturePlan.Evidence;
+    auto& evidence = inputs.PathDecisionInputs.CapturePlan.Evidence;
     evidence.Available = true;
     evidence.ContentProven = true;
     evidence.PresentationProven = true;
@@ -695,10 +869,9 @@ POLICY_TEST(OutputPlanAdmitsCaptureEpochOverlayInputOnlyFromTwoPreExecutionProof
 POLICY_TEST(OutputPlanSerializesCurrentSelectorConfiguration)
 {
     WholeSceneOutputPlanInputs inputs = {};
-    inputs.PathDecision.Reason = WholeScenePathDecisionReason::WholeSceneScale;
-    inputs.HasScaleDecision = true;
-    inputs.ScaleDecision.Reason = WholeSceneScaleDecisionReason::OverlayOperator;
-    inputs.ScaleDecision.Path = WholeSceneRenderPath::ConservativeHybridUpscale;
+    inputs.PathDecisionInputs.CanUseScalePath = true;
+    inputs.ScaleCandidateInputs.OverlayOperatorAvailable = true;
+    inputs.ScaleCandidateInputs.ConservativeHybridMode = true;
     inputs.SelectorConfigured = true;
     inputs.HybridDecision.Reason =
         HybridSourceDecisionReason::ConservativeHybridWithDirect3D;
@@ -728,9 +901,6 @@ POLICY_TEST(OutputPlanSerializesCurrentSelectorConfiguration)
 POLICY_TEST(OutputPlanExecutionObservationReportsParity)
 {
     WholeSceneOutputPlanInputs inputs = {};
-    inputs.PathDecision.Reason = WholeScenePathDecisionReason::ScalePathUnavailable;
-    inputs.PathDecision.Path = WholeSceneRenderPath::Current;
-    inputs.PathDecision.CurrentReason = WholeSceneCurrentPathReason::ScalePathUnavailable;
 
     WholeSceneOutputPlan plan = BuildWholeSceneOutputPlan(inputs);
     WholeSceneOutputExecutionTrace trace;
@@ -758,70 +928,64 @@ POLICY_TEST(OutputPlanExecutionObservationReportsParity)
 
 POLICY_TEST(OutputPlanDescribesEveryExistingDispatcherShape)
 {
-    auto build = [](WholeScenePathDecisionReason reason,
-                    WholeSceneRenderPath path,
-                    WholeSceneCurrentPathReason currentReason =
-                        WholeSceneCurrentPathReason::None)
+    const auto check = [](const WholeScenePathDecisionInputs& facts,
+                          WholeScenePathDecisionReason reason,
+                          WholeSceneRenderPath path,
+                          WholeSceneOutputExecutionKind execution)
     {
         WholeSceneOutputPlanInputs inputs = {};
-        inputs.YStart = 0;
         inputs.YEnd = 192;
-        inputs.PathDecision.Reason = reason;
-        inputs.PathDecision.Path = path;
-        inputs.PathDecision.CurrentReason = currentReason;
-        if (reason == WholeScenePathDecisionReason::WholeSceneScale)
-        {
-            inputs.HasScaleDecision = true;
-            inputs.ScaleDecision.Reason =
-                WholeSceneScaleDecisionReason::HighResCompositor;
-            inputs.ScaleDecision.Path = WholeSceneRenderPath::HighResCompositor;
-        }
-        if (reason ==
-                WholeScenePathDecisionReason::CaptureBackedProducerDuringHybridGuard ||
-            reason ==
-                WholeScenePathDecisionReason::CaptureBackedBeforeGeneralFallbacks ||
-            reason ==
-                WholeScenePathDecisionReason::CaptureBackedAfterGeneralFallbacks)
-        {
-            inputs.PathDecision.CapturePlan =
-                MakeWholeSceneSourceACaptureReplacementPlan();
-        }
-        return BuildWholeSceneOutputPlan(inputs);
+        inputs.PathDecisionInputs = facts;
+        inputs.ScaleCandidateInputs.HighResCompositorAvailable = true;
+        const auto plan = BuildWholeSceneOutputPlan(inputs);
+        CHECK_EQ(plan.PathReason, reason);
+        CHECK_EQ(plan.SelectedPath, path);
+        CHECK_EQ(plan.ExecutionKind, execution);
     };
 
-    CHECK_EQ(build(WholeScenePathDecisionReason::None,
-                   WholeSceneRenderPath::None).ExecutionKind,
-             WholeSceneOutputExecutionKind::None);
-    CHECK_EQ(build(WholeScenePathDecisionReason::CaptureBackedProducerDuringHybridGuard,
-                   WholeSceneRenderPath::SourceACaptureReplacement).ExecutionKind,
-             WholeSceneOutputExecutionKind::CaptureBackedPlan);
-    CHECK_EQ(build(WholeScenePathDecisionReason::CaptureBackedBeforeGeneralFallbacks,
-                   WholeSceneRenderPath::SourceACaptureReplacement).ExecutionKind,
-             WholeSceneOutputExecutionKind::CaptureBackedPlan);
-    CHECK_EQ(build(WholeScenePathDecisionReason::CaptureBackedAfterGeneralFallbacks,
-                   WholeSceneRenderPath::SourceACaptureReplacement).ExecutionKind,
-             WholeSceneOutputExecutionKind::CaptureBackedPlan);
-    CHECK_EQ(build(WholeScenePathDecisionReason::HybridPresentationGuard,
-                   WholeSceneRenderPath::Current,
-                   WholeSceneCurrentPathReason::HybridPresentationGuard).ExecutionKind,
-             WholeSceneOutputExecutionKind::Current);
-    CHECK_EQ(build(WholeScenePathDecisionReason::FragmentationOrUnsafeFrameCurrentFallback,
-                   WholeSceneRenderPath::Current,
-                   WholeSceneCurrentPathReason::FragmentationOrUnsafeFrame).ExecutionKind,
-             WholeSceneOutputExecutionKind::Current);
-    CHECK_EQ(build(WholeScenePathDecisionReason::ScalePathUnavailable,
-                   WholeSceneRenderPath::Current,
-                   WholeSceneCurrentPathReason::ScalePathUnavailable).ExecutionKind,
-             WholeSceneOutputExecutionKind::Current);
-    CHECK_EQ(build(WholeScenePathDecisionReason::PhysicalFinalPostprocessNativeInput,
-                   WholeSceneRenderPath::PhysicalFinalPostprocessInput).ExecutionKind,
-             WholeSceneOutputExecutionKind::PhysicalFinalPostprocessNativeInput);
-    CHECK_EQ(build(WholeScenePathDecisionReason::SplitLegacyFallback,
-                   WholeSceneRenderPath::LegacyNativeUpscale).ExecutionKind,
-             WholeSceneOutputExecutionKind::SelectedRepresentation);
-    CHECK_EQ(build(WholeScenePathDecisionReason::WholeSceneScale,
-                   WholeSceneRenderPath::None).ExecutionKind,
-             WholeSceneOutputExecutionKind::SelectedRepresentation);
+    WholeScenePathDecisionInputs facts = {};
+    check(facts, WholeScenePathDecisionReason::ScalePathUnavailable,
+          WholeSceneRenderPath::Current, WholeSceneOutputExecutionKind::Current);
+
+    facts.CanUseScalePath = true;
+    check(facts, WholeScenePathDecisionReason::WholeSceneScale,
+          WholeSceneRenderPath::HighResCompositor,
+          WholeSceneOutputExecutionKind::SelectedRepresentation);
+
+    facts.CurrentFallbackAvailable = true;
+    check(facts, WholeScenePathDecisionReason::FragmentationOrUnsafeFrameCurrentFallback,
+          WholeSceneRenderPath::Current, WholeSceneOutputExecutionKind::Current);
+
+    facts.SplitLegacyFallbackAvailable = true;
+    check(facts, WholeScenePathDecisionReason::SplitLegacyFallback,
+          WholeSceneRenderPath::LegacyNativeUpscale,
+          WholeSceneOutputExecutionKind::SelectedRepresentation);
+
+    facts.PhysicalFinalPostprocessNativeInputAvailable = true;
+    check(facts, WholeScenePathDecisionReason::PhysicalFinalPostprocessNativeInput,
+          WholeSceneRenderPath::PhysicalFinalPostprocessInput,
+          WholeSceneOutputExecutionKind::PhysicalFinalPostprocessNativeInput);
+
+    facts = {};
+    facts.CapturePlan = MakeWholeSceneSourceACaptureReplacementPlan();
+    check(facts, WholeScenePathDecisionReason::CaptureBackedAfterGeneralFallbacks,
+          WholeSceneRenderPath::SourceACaptureReplacement,
+          WholeSceneOutputExecutionKind::CaptureBackedPlan);
+
+    facts.PhysicalFinalPostprocessNativeInputAvailable = true;
+    facts.CapturePlan.Stage = WholeSceneCaptureBackedPlanStage::BeforeGeneralFallbacks;
+    check(facts, WholeScenePathDecisionReason::CaptureBackedBeforeGeneralFallbacks,
+          WholeSceneRenderPath::SourceACaptureReplacement,
+          WholeSceneOutputExecutionKind::CaptureBackedPlan);
+
+    facts.HybridPresentationGuardActive = true;
+    check(facts, WholeScenePathDecisionReason::HybridPresentationGuard,
+          WholeSceneRenderPath::Current, WholeSceneOutputExecutionKind::Current);
+
+    facts.CapturePlan = MakeWholeSceneCaptureEpochOverlayPlan(1, true);
+    check(facts, WholeScenePathDecisionReason::CaptureBackedProducerDuringHybridGuard,
+          WholeSceneRenderPath::CaptureEpochOverlay,
+          WholeSceneOutputExecutionKind::CaptureBackedPlan);
 }
 
 POLICY_TEST(OutputPlanSelectsOuterRouteFromFacts)
@@ -829,13 +993,9 @@ POLICY_TEST(OutputPlanSelectsOuterRouteFromFacts)
     WholeSceneOutputPlanInputs inputs = {};
     inputs.YStart = 12;
     inputs.YEnd = 88;
-    inputs.SelectPathFromFacts = true;
     inputs.PathDecisionInputs.CanUseScalePath = true;
     inputs.PathDecisionInputs.HybridPresentationGuardActive = true;
-    inputs.HasScaleDecision = true;
-    inputs.ScaleDecision.Reason =
-        WholeSceneScaleDecisionReason::HighResCompositor;
-    inputs.ScaleDecision.Path = WholeSceneRenderPath::HighResCompositor;
+    inputs.ScaleCandidateInputs.HighResCompositorAvailable = true;
 
     WholeSceneOutputPlan plan = BuildWholeSceneOutputPlan(inputs);
     CHECK_EQ(plan.PathReason,
@@ -855,7 +1015,6 @@ POLICY_TEST(OutputPlanSelectsOuterRouteFromFacts)
     inputs.PathDecisionInputs.CanUseScalePath = false;
     inputs.PathDecisionInputs.CapturePlan =
         MakeWholeSceneSourceACaptureReplacementPlan();
-    inputs.HasScaleDecision = false;
     plan = BuildWholeSceneOutputPlan(inputs);
     CHECK_EQ(plan.PathReason,
              WholeScenePathDecisionReason::CaptureBackedAfterGeneralFallbacks);
@@ -865,15 +1024,35 @@ POLICY_TEST(OutputPlanSelectsOuterRouteFromFacts)
              WholeSceneOutputExecutionKind::CaptureBackedPlan);
 }
 
+POLICY_TEST(CapturedBitmapWindowsRequireNativeMask)
+{
+    WholeSceneOutputPlanInputs inputs = {};
+    inputs.YEnd = 192;
+    inputs.OutputScale = 4;
+    inputs.RequiredChannels = static_cast<u64>(WholeSceneOutputChannel::OBJWindow);
+    inputs.PathDecisionInputs.CanUseScalePath = true;
+    auto& candidates = inputs.ScaleCandidateInputs;
+    candidates.SourceACaptureReplacementAvailable = true;
+    candidates.CapturePlan = MakeWholeSceneSourceACaptureReplacementPlan();
+    candidates.ConservativeHybridMode = true;
+    candidates.FinalNativeAvailable = true;
+    inputs.ConsideredRepresentationMask =
+        WholeSceneOutputRepresentationBit(WholeSceneOutputRepresentationKind::SourceACaptureReplacement) |
+        WholeSceneOutputRepresentationBit(WholeSceneOutputRepresentationKind::FinalNative);
+    CHECK_EQ(BuildWholeSceneOutputPlan(inputs).SelectedPath, WholeSceneRenderPath::FinalNativeUpscale);
+
+    candidates.SourceACaptureWindowMask = true;
+    const auto plan = BuildWholeSceneOutputPlan(inputs);
+    CHECK_EQ(plan.SelectedPath, WholeSceneRenderPath::SourceACaptureReplacement);
+    CHECK_EQ(plan.ReproducedChannels & inputs.RequiredChannels, inputs.RequiredChannels);
+}
+
 POLICY_TEST(OutputPlanSelectsNestedScaleRepresentationFromFacts)
 {
     WholeSceneOutputPlanInputs inputs = {};
     inputs.YStart = 0;
     inputs.YEnd = 192;
-    inputs.SelectPathFromFacts = true;
     inputs.PathDecisionInputs.CanUseScalePath = true;
-    inputs.HasScaleDecision = true;
-    inputs.SelectScaleFromFacts = true;
     auto& candidates = inputs.ScaleCandidateInputs;
     candidates.HighResCompositorAvailable = true;
     candidates.SourceACaptureReplacementAvailable = true;
@@ -922,9 +1101,7 @@ POLICY_TEST(OutputPlanPrefersStrictAffineCandidateOverHybridFinalizer)
     inputs.YStart = 0;
     inputs.YEnd = 192;
     inputs.OutputScale = 4;
-    inputs.PathDecision.Reason = WholeScenePathDecisionReason::WholeSceneScale;
-    inputs.HasScaleDecision = true;
-    inputs.SelectScaleFromFacts = true;
+    inputs.PathDecisionInputs.CanUseScalePath = true;
     inputs.ScaleCandidateInputs.StrictAffineHighResAvailable = true;
     inputs.ScaleCandidateInputs.StrictAffineBlockReason =
         StrictAffineHighResBlockReason::None;
@@ -990,9 +1167,7 @@ POLICY_TEST(OutputPlanPreservesStrictAffineRejectionWhenUsingFallback)
     inputs.YStart = 0;
     inputs.YEnd = 192;
     inputs.OutputScale = 4;
-    inputs.PathDecision.Reason = WholeScenePathDecisionReason::WholeSceneScale;
-    inputs.HasScaleDecision = true;
-    inputs.SelectScaleFromFacts = true;
+    inputs.PathDecisionInputs.CanUseScalePath = true;
     inputs.ScaleCandidateInputs.StrictAffineHighResAvailable = false;
     inputs.ScaleCandidateInputs.StrictAffineBlockReason =
         StrictAffineHighResBlockReason::UnsupportedActiveChannel;
@@ -1013,10 +1188,7 @@ POLICY_TEST(OutputPlanReconstructsIdentityEquivalentAffineWholeScene)
     inputs.YStart = 0;
     inputs.YEnd = 192;
     inputs.OutputScale = 4;
-    inputs.SelectPathFromFacts = true;
     inputs.PathDecisionInputs.CanUseScalePath = true;
-    inputs.HasScaleDecision = true;
-    inputs.SelectScaleFromFacts = true;
     inputs.ScaleCandidateInputs.
         IdentityEquivalentAffineWholeSceneAvailable = true;
     inputs.ScaleCandidateInputs.StrictAffineBlockReason =
@@ -1039,9 +1211,7 @@ POLICY_TEST(OutputPlanStrictAffineOwnsSelectiveBrightnessTransform)
     inputs.YStart = 0;
     inputs.YEnd = 192;
     inputs.OutputScale = 4;
-    inputs.PathDecision.Reason = WholeScenePathDecisionReason::WholeSceneScale;
-    inputs.HasScaleDecision = true;
-    inputs.SelectScaleFromFacts = true;
+    inputs.PathDecisionInputs.CanUseScalePath = true;
     inputs.ScaleCandidateInputs.StrictAffineHighResAvailable = true;
     inputs.ScaleCandidateInputs.StrictAffineBlockReason =
         StrictAffineHighResBlockReason::None;
@@ -1069,9 +1239,7 @@ POLICY_TEST(OutputPlanStrictAffineModelsTiledCompanionAndPriority)
     inputs.YStart = 0;
     inputs.YEnd = 192;
     inputs.OutputScale = 4;
-    inputs.PathDecision.Reason = WholeScenePathDecisionReason::WholeSceneScale;
-    inputs.HasScaleDecision = true;
-    inputs.SelectScaleFromFacts = true;
+    inputs.PathDecisionInputs.CanUseScalePath = true;
     inputs.ScaleCandidateInputs.StrictAffineHighResAvailable = true;
     inputs.ScaleCandidateInputs.StrictAffineBlockReason =
         StrictAffineHighResBlockReason::None;
@@ -1098,9 +1266,7 @@ POLICY_TEST(OutputPlanStrictAffineModelsDualExtendedAffineAndOBJ)
     inputs.YStart = 0;
     inputs.YEnd = 192;
     inputs.OutputScale = 4;
-    inputs.PathDecision.Reason = WholeScenePathDecisionReason::WholeSceneScale;
-    inputs.HasScaleDecision = true;
-    inputs.SelectScaleFromFacts = true;
+    inputs.PathDecisionInputs.CanUseScalePath = true;
     inputs.ScaleCandidateInputs.StrictAffineHighResAvailable = true;
     inputs.ScaleCandidateInputs.StrictAffineBlockReason =
         StrictAffineHighResBlockReason::None;
@@ -1137,9 +1303,7 @@ POLICY_TEST(OutputPlanStrictAffineModelsSingleExtendedAffineAndOrdinaryOBJ)
     inputs.YStart = 0;
     inputs.YEnd = 192;
     inputs.OutputScale = 4;
-    inputs.PathDecision.Reason = WholeScenePathDecisionReason::WholeSceneScale;
-    inputs.HasScaleDecision = true;
-    inputs.SelectScaleFromFacts = true;
+    inputs.PathDecisionInputs.CanUseScalePath = true;
     inputs.ScaleCandidateInputs.StrictAffineHighResAvailable = true;
     inputs.ScaleCandidateInputs.StrictAffineBlockReason =
         StrictAffineHighResBlockReason::None;
@@ -1171,9 +1335,7 @@ POLICY_TEST(OutputPlanStrictAffineModelsMario64AlphaBlendOverlay)
     inputs.YStart = 0;
     inputs.YEnd = 192;
     inputs.OutputScale = 4;
-    inputs.PathDecision.Reason = WholeScenePathDecisionReason::WholeSceneScale;
-    inputs.HasScaleDecision = true;
-    inputs.SelectScaleFromFacts = true;
+    inputs.PathDecisionInputs.CanUseScalePath = true;
     inputs.ScaleCandidateInputs.StrictAffineHighResAvailable = true;
     inputs.ScaleCandidateInputs.StrictAffineBlockReason =
         StrictAffineHighResBlockReason::None;
@@ -1208,9 +1370,7 @@ POLICY_TEST(OutputPlanStrictAffineModelsDirect3DAffineOBJOverlay)
     inputs.YStart = 0;
     inputs.YEnd = 192;
     inputs.OutputScale = 4;
-    inputs.PathDecision.Reason = WholeScenePathDecisionReason::WholeSceneScale;
-    inputs.HasScaleDecision = true;
-    inputs.SelectScaleFromFacts = true;
+    inputs.PathDecisionInputs.CanUseScalePath = true;
     inputs.ScaleCandidateInputs.StrictAffineHighResAvailable = true;
     inputs.ScaleCandidateInputs.StrictAffineBlockReason =
         StrictAffineHighResBlockReason::None;
@@ -1250,11 +1410,7 @@ POLICY_TEST(OutputPlanExecutionRecipeCarriesDispatcherParameters)
     WholeSceneOutputPlanInputs inputs = {};
     inputs.YStart = 74;
     inputs.YEnd = 192;
-    inputs.PathDecision.Reason =
-        WholeScenePathDecisionReason::HybridPresentationGuard;
-    inputs.PathDecision.Path = WholeSceneRenderPath::Current;
-    inputs.PathDecision.CurrentReason =
-        WholeSceneCurrentPathReason::HybridPresentationGuard;
+    inputs.PathDecisionInputs.HybridPresentationGuardActive = true;
 
     WholeSceneOutputPlan plan = BuildWholeSceneOutputPlan(inputs);
     CHECK_EQ(plan.ExecutionKind, WholeSceneOutputExecutionKind::Current);
@@ -1281,20 +1437,17 @@ POLICY_TEST(OutputPlanExecutionRecipeCarriesDispatcherParameters)
     inputs.RequiredChannels = 0;
     inputs.ConsideredRepresentationMask = 0;
 
-    inputs.PathDecision.Reason = WholeScenePathDecisionReason::
-        FragmentationOrUnsafeFrameCurrentFallback;
-    inputs.PathDecision.CurrentReason =
-        WholeSceneCurrentPathReason::FragmentationOrUnsafeFrame;
+    inputs.PathDecisionInputs.HybridPresentationGuardActive = false;
+    inputs.PathDecisionInputs.CurrentFallbackAvailable = true;
     plan = BuildWholeSceneOutputPlan(inputs);
     CHECK_EQ(plan.ExecutionYStart, 74);
     CHECK_EQ(plan.ExecutionYEnd, 192);
     CHECK(plan.ExecutionCurrentFragmentationFallback);
 
-    inputs.PathDecision.Reason = WholeScenePathDecisionReason::WholeSceneScale;
-    inputs.PathDecision.CurrentReason = WholeSceneCurrentPathReason::None;
-    inputs.HasScaleDecision = true;
-    inputs.ScaleDecision.Reason = WholeSceneScaleDecisionReason::OverlayOperator;
-    inputs.ScaleDecision.Path = WholeSceneRenderPath::ConservativeHybridUpscale;
+    inputs.PathDecisionInputs.CanUseScalePath = true;
+    inputs.PathDecisionInputs.CurrentFallbackAvailable = false;
+    inputs.ScaleCandidateInputs.OverlayOperatorAvailable = true;
+    inputs.ScaleCandidateInputs.ConservativeHybridMode = true;
     plan = BuildWholeSceneOutputPlan(inputs);
     CHECK_EQ(plan.ExecutionKind,
              WholeSceneOutputExecutionKind::SelectedRepresentation);
@@ -1306,10 +1459,7 @@ POLICY_TEST(OutputPlanDeferredFinalizerFollowsAdmittedExecution)
     inputs.YStart = 0;
     inputs.YEnd = 192;
     inputs.OutputScale = 4;
-    inputs.PathDecision.Reason =
-        WholeScenePathDecisionReason::CaptureBackedBeforeGeneralFallbacks;
-    inputs.PathDecision.Path = WholeSceneRenderPath::CaptureBackedHandoff;
-    inputs.PathDecision.CapturePlan =
+    inputs.PathDecisionInputs.CapturePlan =
         MakeWholeSceneCaptureBackedHandoffPlan();
 
     WholeSceneOutputPlan plan = BuildWholeSceneOutputPlan(inputs);
@@ -1340,10 +1490,9 @@ POLICY_TEST(OutputPlanDeferredFinalizerFollowsAdmittedExecution)
     inputs = {};
     inputs.YStart = 0;
     inputs.YEnd = 192;
-    inputs.PathDecision.Reason = WholeScenePathDecisionReason::WholeSceneScale;
-    inputs.HasScaleDecision = true;
-    inputs.ScaleDecision.Reason = WholeSceneScaleDecisionReason::OverlayOperator;
-    inputs.ScaleDecision.Path = WholeSceneRenderPath::ConservativeHybridUpscale;
+    inputs.PathDecisionInputs.CanUseScalePath = true;
+    inputs.ScaleCandidateInputs.OverlayOperatorAvailable = true;
+    inputs.ScaleCandidateInputs.ConservativeHybridMode = true;
     plan = BuildWholeSceneOutputPlan(inputs);
     CHECK(!WholeSceneOutputExecutionSuppressesDeferredFinalizer(plan));
 }
@@ -1361,10 +1510,8 @@ POLICY_TEST(OutputPlanPartitionsUnsupportedHighResChannels)
     inputs.YStart = 12;
     inputs.YEnd = 88;
     inputs.OutputScale = 4;
-    inputs.PathDecision.Reason = WholeScenePathDecisionReason::WholeSceneScale;
-    inputs.HasScaleDecision = true;
-    inputs.ScaleDecision.Reason = WholeSceneScaleDecisionReason::HighResCompositor;
-    inputs.ScaleDecision.Path = WholeSceneRenderPath::HighResCompositor;
+    inputs.PathDecisionInputs.CanUseScalePath = true;
+    inputs.ScaleCandidateInputs.HighResCompositorAvailable = true;
     inputs.RequiredChannels =
         affineOBJ | objWindow | alphaBlend |
         displaySelection | masterBrightness | physicalRouting;
@@ -1409,10 +1556,9 @@ POLICY_TEST(OutputPlanDemotesUnsupportedScaleCandidateToConsideredNativeStack)
     inputs.YStart = 0;
     inputs.YEnd = 192;
     inputs.OutputScale = 4;
-    inputs.PathDecision.Reason = WholeScenePathDecisionReason::WholeSceneScale;
-    inputs.HasScaleDecision = true;
-    inputs.ScaleDecision.Reason = WholeSceneScaleDecisionReason::OverlayOperator;
-    inputs.ScaleDecision.Path = WholeSceneRenderPath::ConservativeHybridUpscale;
+    inputs.PathDecisionInputs.CanUseScalePath = true;
+    inputs.ScaleCandidateInputs.OverlayOperatorAvailable = true;
+    inputs.ScaleCandidateInputs.ConservativeHybridMode = true;
     inputs.ConsideredRepresentationMask =
         WholeSceneOutputRepresentationBit(
             WholeSceneOutputRepresentationKind::ConservativeHybrid) |
@@ -1456,10 +1602,9 @@ POLICY_TEST(OutputPlanPrefersConsideredFinalNativeForUnsupportedScaleCandidate)
     inputs.YStart = 0;
     inputs.YEnd = 192;
     inputs.OutputScale = 4;
-    inputs.PathDecision.Reason = WholeScenePathDecisionReason::WholeSceneScale;
-    inputs.HasScaleDecision = true;
-    inputs.ScaleDecision.Reason = WholeSceneScaleDecisionReason::OverlayOperator;
-    inputs.ScaleDecision.Path = WholeSceneRenderPath::ConservativeHybridUpscale;
+    inputs.PathDecisionInputs.CanUseScalePath = true;
+    inputs.ScaleCandidateInputs.OverlayOperatorAvailable = true;
+    inputs.ScaleCandidateInputs.ConservativeHybridMode = true;
     inputs.ConsideredRepresentationMask =
         WholeSceneOutputRepresentationBit(
             WholeSceneOutputRepresentationKind::ConservativeHybrid) |
@@ -1492,11 +1637,7 @@ POLICY_TEST(OutputPlanDemotesUnsupportedCurrentPathCandidateToFinalNative)
     inputs.YStart = 0;
     inputs.YEnd = 192;
     inputs.OutputScale = 4;
-    inputs.PathDecision.Reason =
-        WholeScenePathDecisionReason::HybridPresentationGuard;
-    inputs.PathDecision.Path = WholeSceneRenderPath::Current;
-    inputs.PathDecision.CurrentReason =
-        WholeSceneCurrentPathReason::HybridPresentationGuard;
+    inputs.PathDecisionInputs.HybridPresentationGuardActive = true;
     inputs.ConsideredRepresentationMask =
         WholeSceneOutputRepresentationBit(
             WholeSceneOutputRepresentationKind::Current) |
@@ -1527,11 +1668,6 @@ POLICY_TEST(OutputPlanDemotesUnsupportedCurrentToNativeExactFloor)
     inputs.YStart = 32;
     inputs.YEnd = 96;
     inputs.OutputScale = 4;
-    inputs.PathDecision.Reason =
-        WholeScenePathDecisionReason::ScalePathUnavailable;
-    inputs.PathDecision.Path = WholeSceneRenderPath::Current;
-    inputs.PathDecision.CurrentReason =
-        WholeSceneCurrentPathReason::ScalePathUnavailable;
     inputs.ConsideredRepresentationMask =
         WholeSceneOutputRepresentationBit(
             WholeSceneOutputRepresentationKind::Current) |
@@ -1566,10 +1702,9 @@ POLICY_TEST(OutputPlanAdmitsConservativeHybridOBJWindowWithWindowMetadataAssist)
     inputs.YStart = 0;
     inputs.YEnd = 192;
     inputs.OutputScale = 4;
-    inputs.PathDecision.Reason = WholeScenePathDecisionReason::WholeSceneScale;
-    inputs.HasScaleDecision = true;
-    inputs.ScaleDecision.Reason = WholeSceneScaleDecisionReason::OverlayOperator;
-    inputs.ScaleDecision.Path = WholeSceneRenderPath::ConservativeHybridUpscale;
+    inputs.PathDecisionInputs.CanUseScalePath = true;
+    inputs.ScaleCandidateInputs.OverlayOperatorAvailable = true;
+    inputs.ScaleCandidateInputs.ConservativeHybridMode = true;
     inputs.ConsideredRepresentationMask =
         WholeSceneOutputRepresentationBit(
             WholeSceneOutputRepresentationKind::ConservativeHybrid) |
@@ -1608,10 +1743,9 @@ POLICY_TEST(OutputPlanTreatsNo3DConservativeHybridEffectsAsNativeResolved)
     inputs.YStart = 0;
     inputs.YEnd = 192;
     inputs.OutputScale = 4;
-    inputs.PathDecision.Reason = WholeScenePathDecisionReason::WholeSceneScale;
-    inputs.HasScaleDecision = true;
-    inputs.ScaleDecision.Reason = WholeSceneScaleDecisionReason::OverlayOperator;
-    inputs.ScaleDecision.Path = WholeSceneRenderPath::ConservativeHybridUpscale;
+    inputs.PathDecisionInputs.CanUseScalePath = true;
+    inputs.ScaleCandidateInputs.OverlayOperatorAvailable = true;
+    inputs.ScaleCandidateInputs.ConservativeHybridMode = true;
     inputs.SelectorConfigured = true;
     inputs.HybridDecision.ConservativeHybridRequested = true;
     inputs.HybridDecision.EffectiveConservativeHybrid = true;
@@ -1673,10 +1807,9 @@ POLICY_TEST(OutputPlanProvesOnlyBoundedActive3DAlphaBlendOwnership)
     inputs.YStart = 0;
     inputs.YEnd = 192;
     inputs.OutputScale = 4;
-    inputs.PathDecision.Reason = WholeScenePathDecisionReason::WholeSceneScale;
-    inputs.HasScaleDecision = true;
-    inputs.ScaleDecision.Reason = WholeSceneScaleDecisionReason::OverlayOperator;
-    inputs.ScaleDecision.Path = WholeSceneRenderPath::ConservativeHybridUpscale;
+    inputs.PathDecisionInputs.CanUseScalePath = true;
+    inputs.ScaleCandidateInputs.OverlayOperatorAvailable = true;
+    inputs.ScaleCandidateInputs.ConservativeHybridMode = true;
     inputs.SelectorConfigured = true;
     inputs.HybridDecision.ConservativeHybridRequested = true;
     inputs.HybridDecision.EffectiveConservativeHybrid = true;
@@ -1732,10 +1865,9 @@ POLICY_TEST(OutputPlanProvesOnlyBoundedActive3DDarkenOwnership)
     inputs.YStart = 0;
     inputs.YEnd = 192;
     inputs.OutputScale = 4;
-    inputs.PathDecision.Reason = WholeScenePathDecisionReason::WholeSceneScale;
-    inputs.HasScaleDecision = true;
-    inputs.ScaleDecision.Reason = WholeSceneScaleDecisionReason::OverlayOperator;
-    inputs.ScaleDecision.Path = WholeSceneRenderPath::ConservativeHybridUpscale;
+    inputs.PathDecisionInputs.CanUseScalePath = true;
+    inputs.ScaleCandidateInputs.OverlayOperatorAvailable = true;
+    inputs.ScaleCandidateInputs.ConservativeHybridMode = true;
     inputs.SelectorConfigured = true;
     inputs.HybridDecision.ConservativeHybridRequested = true;
     inputs.HybridDecision.EffectiveConservativeHybrid = true;
@@ -1777,7 +1909,7 @@ POLICY_TEST(OutputPlanProvesOnlyBoundedActive3DDarkenOwnership)
 
     inputs.BlendCnt &= ~(3u << 6);
     inputs.BlendCnt |= (3u << 6);
-    inputs.ScaleDecision.Path = WholeSceneRenderPath::CaptureEpochOverlay;
+    inputs.PathDecisionInputs.CapturePlan = MakeWholeSceneCaptureEpochOverlayPlan(1);
     const WholeSceneOutputPlan captureEpochSelector =
         BuildWholeSceneOutputPlan(inputs);
     CHECK_EQ(captureEpochSelector.EffectEvidence.ProvenOwnershipChannelMask,
@@ -1785,7 +1917,8 @@ POLICY_TEST(OutputPlanProvesOnlyBoundedActive3DDarkenOwnership)
     CHECK_EQ(captureEpochSelector.EvidenceUnavailableChannels & colorEffect, 0);
 
     inputs.HybridDecision.EffectiveConservativeHybrid = false;
-    inputs.ScaleDecision.Path = WholeSceneRenderPath::OverlayOperatorUpscale;
+    inputs.PathDecisionInputs.CapturePlan = {};
+    inputs.ScaleCandidateInputs.ConservativeHybridMode = false;
     const WholeSceneOutputPlan nonConservative =
         BuildWholeSceneOutputPlan(inputs);
     CHECK_EQ(nonConservative.EffectEvidence.ProvenOwnershipChannelMask, 0);
@@ -1802,10 +1935,9 @@ POLICY_TEST(OutputPlanProvesOnlyMode1OBJZeroSecondOwnership)
     inputs.YStart = 0;
     inputs.YEnd = 192;
     inputs.OutputScale = 4;
-    inputs.PathDecision.Reason = WholeScenePathDecisionReason::WholeSceneScale;
-    inputs.HasScaleDecision = true;
-    inputs.ScaleDecision.Reason = WholeSceneScaleDecisionReason::OverlayOperator;
-    inputs.ScaleDecision.Path = WholeSceneRenderPath::ConservativeHybridUpscale;
+    inputs.PathDecisionInputs.CanUseScalePath = true;
+    inputs.ScaleCandidateInputs.OverlayOperatorAvailable = true;
+    inputs.ScaleCandidateInputs.ConservativeHybridMode = true;
     inputs.SelectorConfigured = true;
     inputs.HybridDecision.ConservativeHybridRequested = true;
     inputs.HybridDecision.EffectiveConservativeHybrid = true;
@@ -1874,9 +2006,7 @@ POLICY_TEST(OutputPlanCaptureObservationDoesNotCreateAuthorityAfterAdmission)
     inputs.YStart = 0;
     inputs.YEnd = 192;
     inputs.OutputScale = 4;
-    inputs.PathDecision.Reason =
-        WholeScenePathDecisionReason::PhysicalFinalPostprocessNativeInput;
-    inputs.PathDecision.Path = WholeSceneRenderPath::PhysicalFinalPostprocessInput;
+    inputs.PathDecisionInputs.PhysicalFinalPostprocessNativeInputAvailable = true;
     inputs.RequiredChannels =
         displayCapture |
         static_cast<u64>(WholeSceneOutputChannel::DisplaySelection) |
@@ -1922,10 +2052,6 @@ POLICY_TEST(OutputPlanClassifiesCurrentRawVRAMAsAuthoritativeDisplayProduct)
     inputs.YStart = 0;
     inputs.YEnd = 192;
     inputs.OutputScale = 4;
-    inputs.PathDecision.Reason = WholeScenePathDecisionReason::ScalePathUnavailable;
-    inputs.PathDecision.Path = WholeSceneRenderPath::Current;
-    inputs.PathDecision.CurrentReason =
-        WholeSceneCurrentPathReason::ScalePathUnavailable;
     inputs.RequiredChannels = vramDisplay | displaySelection | physicalRouting;
     inputs.DisplayMode = 2;
     inputs.PhysicalTarget = WholeScenePhysicalTarget::Top;
@@ -1951,8 +2077,6 @@ POLICY_TEST(OutputPlanPresentationObservationRetainsTransformRange)
     inputs.YStart = 37;
     inputs.YEnd = 141;
     inputs.OutputScale = 4;
-    inputs.PathDecision.Reason = WholeScenePathDecisionReason::ScalePathUnavailable;
-    inputs.PathDecision.Path = WholeSceneRenderPath::Current;
     inputs.RequiredChannels =
         static_cast<u64>(WholeSceneOutputChannel::DisplaySelection) |
         static_cast<u64>(WholeSceneOutputChannel::MasterBrightness) |
@@ -1988,10 +2112,8 @@ POLICY_TEST(OutputPlanExecutesMasterBrightnessOnlyInsidePlannedRange)
     inputs.YStart = 24;
     inputs.YEnd = 168;
     inputs.OutputScale = 4;
-    inputs.PathDecision.Reason = WholeScenePathDecisionReason::WholeSceneScale;
-    inputs.HasScaleDecision = true;
-    inputs.ScaleDecision.Reason = WholeSceneScaleDecisionReason::HighResCompositor;
-    inputs.ScaleDecision.Path = WholeSceneRenderPath::HighResCompositor;
+    inputs.PathDecisionInputs.CanUseScalePath = true;
+    inputs.ScaleCandidateInputs.HighResCompositorAvailable = true;
     inputs.RequiredChannels =
         static_cast<u64>(WholeSceneOutputChannel::DisplaySelection) |
         static_cast<u64>(WholeSceneOutputChannel::MasterBrightness) |
@@ -2059,10 +2181,9 @@ POLICY_TEST(OutputPlanUsesExplicitStableFrameBrightnessRange)
     inputs.YStart = 89;
     inputs.YEnd = 192;
     inputs.OutputScale = 4;
-    inputs.PathDecision.Reason = WholeScenePathDecisionReason::WholeSceneScale;
-    inputs.HasScaleDecision = true;
-    inputs.ScaleDecision.Reason = WholeSceneScaleDecisionReason::OverlayOperator;
-    inputs.ScaleDecision.Path = WholeSceneRenderPath::ConservativeHybridUpscale;
+    inputs.PathDecisionInputs.CanUseScalePath = true;
+    inputs.ScaleCandidateInputs.OverlayOperatorAvailable = true;
+    inputs.ScaleCandidateInputs.ConservativeHybridMode = true;
     inputs.RequiredChannels =
         static_cast<u64>(WholeSceneOutputChannel::MasterBrightness);
     inputs.MasterBrightness = 0x8010;
@@ -2114,10 +2235,9 @@ POLICY_TEST(OutputPlanCompletionSuppressesMatchingPreappliedBrightness)
     inputs.YStart = 0;
     inputs.YEnd = 192;
     inputs.OutputScale = 4;
-    inputs.PathDecision.Reason = WholeScenePathDecisionReason::WholeSceneScale;
-    inputs.HasScaleDecision = true;
-    inputs.ScaleDecision.Reason = WholeSceneScaleDecisionReason::OverlayOperator;
-    inputs.ScaleDecision.Path = WholeSceneRenderPath::ConservativeHybridUpscale;
+    inputs.PathDecisionInputs.CanUseScalePath = true;
+    inputs.ScaleCandidateInputs.OverlayOperatorAvailable = true;
+    inputs.ScaleCandidateInputs.ConservativeHybridMode = true;
     inputs.RequiredChannels =
         static_cast<u64>(WholeSceneOutputChannel::DisplaySelection) |
         static_cast<u64>(WholeSceneOutputChannel::MasterBrightness) |
@@ -2193,10 +2313,9 @@ POLICY_TEST(OutputPlanExecutesProvenFullScreenEVYFromCompositorTransform)
     inputs.YStart = 0;
     inputs.YEnd = 192;
     inputs.OutputScale = 4;
-    inputs.PathDecision.Reason = WholeScenePathDecisionReason::WholeSceneScale;
-    inputs.HasScaleDecision = true;
-    inputs.ScaleDecision.Reason = WholeSceneScaleDecisionReason::OverlayOperator;
-    inputs.ScaleDecision.Path = WholeSceneRenderPath::ConservativeHybridUpscale;
+    inputs.PathDecisionInputs.CanUseScalePath = true;
+    inputs.ScaleCandidateInputs.OverlayOperatorAvailable = true;
+    inputs.ScaleCandidateInputs.ConservativeHybridMode = true;
     inputs.RequiredChannels =
         static_cast<u64>(WholeSceneOutputChannel::ColorEffect) |
         static_cast<u64>(WholeSceneOutputChannel::DisplaySelection) |
@@ -2253,10 +2372,9 @@ POLICY_TEST(OutputPlanExecutesFrameLevelPhysicalPresentationBrightness)
     inputs.YStart = 141;
     inputs.YEnd = 192;
     inputs.OutputScale = 4;
-    inputs.PathDecision.Reason = WholeScenePathDecisionReason::WholeSceneScale;
-    inputs.HasScaleDecision = true;
-    inputs.ScaleDecision.Reason = WholeSceneScaleDecisionReason::OverlayOperator;
-    inputs.ScaleDecision.Path = WholeSceneRenderPath::ConservativeHybridUpscale;
+    inputs.PathDecisionInputs.CanUseScalePath = true;
+    inputs.ScaleCandidateInputs.OverlayOperatorAvailable = true;
+    inputs.ScaleCandidateInputs.ConservativeHybridMode = true;
     inputs.RequiredChannels =
         static_cast<u64>(WholeSceneOutputChannel::DisplaySelection) |
         static_cast<u64>(WholeSceneOutputChannel::PhysicalRouting);
@@ -2326,8 +2444,8 @@ POLICY_TEST(PhysicalPresentationLedgerRecordsStableCompletedOutput)
     WholeSceneOutputPlanInputs inputs = {};
     inputs.YStart = 0;
     inputs.YEnd = 192;
-    inputs.PathDecision.Reason = WholeScenePathDecisionReason::WholeSceneScale;
-    inputs.PathDecision.Path = WholeSceneRenderPath::HighResCompositor;
+    inputs.PathDecisionInputs.CanUseScalePath = true;
+    inputs.ScaleCandidateInputs.HighResCompositorAvailable = true;
     inputs.OutputScale = 4;
     inputs.RepresentationSourceGeneration = 17;
     inputs.RepresentationRowEpochIdentity = 31;
@@ -2446,10 +2564,7 @@ POLICY_TEST(PhysicalPresentationRecordCarriesSelectedCaptureProvenance)
 {
     WholeSceneOutputPlanInputs inputs = {};
     inputs.YEnd = 192;
-    inputs.PathDecision.Reason =
-        WholeScenePathDecisionReason::CaptureBackedAfterGeneralFallbacks;
-    inputs.PathDecision.Path =
-        WholeSceneRenderPath::SourceACaptureReplacement;
+    inputs.PathDecisionInputs.CapturePlan = MakeWholeSceneSourceACaptureReplacementPlan();
     WholeSceneOutputPlan plan = BuildWholeSceneOutputPlan(inputs);
     auto& evidence = plan.CapturePlan.Evidence;
     evidence.Available = true;
@@ -2546,8 +2661,6 @@ POLICY_TEST(PhysicalPresentationCSVHeaderAndRowStayAligned)
 POLICY_TEST(OutputPlanCSVHeaderAndRowStayAligned)
 {
     WholeSceneOutputPlanInputs inputs = {};
-    inputs.PathDecision.Reason = WholeScenePathDecisionReason::ScalePathUnavailable;
-    inputs.PathDecision.Path = WholeSceneRenderPath::Current;
     WholeSceneOutputPlan plan = BuildWholeSceneOutputPlan(inputs);
     WholeSceneOutputExecutionTrace trace;
     ObserveWholeSceneOutputPlanExecution(
@@ -2571,4 +2684,95 @@ POLICY_TEST(OutputPlanCSVHeaderAndRowStayAligned)
     CHECK(header.find("a_output_plan_decision_parity") != std::string::npos);
     CHECK_EQ(std::count(header.begin(), header.end(), ','),
              std::count(row.begin(), row.end(), ','));
+}
+
+POLICY_TEST(NativeProductLedgerAccumulatesRowsAndKeepsEpochSeparate)
+{
+    WholeSceneNativeProductLedger ledger;
+    constexpr auto path = WholeSceneRenderPath::ConservativeHybridUpscale;
+    auto source = [](int y) { return static_cast<u64>(y + 1); };
+    WholeSceneOutputRepresentationProduct product;
+    product.Valid = true;
+    product.Kind = WholeSceneOutputRepresentationKind::ConservativeHybrid;
+    product.ValidYEnd = 96;
+    product.SourceGeneration = 4;
+    product.RowEpochIdentity = 5;
+    product.ProductIdentity = 6;
+
+    ledger.RecordEligibility(WholeSceneScaleEligibility::MainEngineVRAMDisplay, false);
+    CHECK(ledger.EligibilityChanged(WholeSceneScaleEligibility::Eligible));
+    ledger.RecordEligibility(WholeSceneScaleEligibility::Eligible, true);
+    ledger.RecordPath(path);
+    CHECK(ledger.State().EpochValid);
+    CHECK(ledger.RecordChunk(0, 96, product, path, source));
+    CHECK(ledger.RecordChunk(0, 96, product, path, source));
+    CHECK_EQ(ledger.State().ValidRows, 96u);
+    CHECK_EQ(ledger.State().IdentityRows, 96u);
+    CHECK_EQ(ledger.State().ChunkPasses, 2u);
+    CHECK(!ledger.CanFinalize());
+
+    product.ValidYStart = 96;
+    product.ValidYEnd = WholeSceneNativeProductLedger::RowCount;
+    CHECK(ledger.RecordChunk(96, 200, product, path, source));
+    CHECK(ledger.RowIdentified(191));
+    CHECK_EQ(ledger.RowSourceGeneration(191), 192u);
+    CHECK(ledger.State().PixelsComplete());
+    CHECK(ledger.State().IdentityComplete());
+    const auto frameIdentity = ledger.State().FrameIdentity;
+    CHECK(ledger.CanFinalize());
+    ledger.RecordFinalizerPass();
+    CHECK_EQ(ledger.State().FinalizerPasses, 1u);
+
+    ledger.InvalidateEpoch(WholeSceneNativeProductEpochInvalidMidFrameState);
+    CHECK(ledger.CanFinalize());
+    ledger.RecordPath(WholeSceneRenderPath::Current);
+    CHECK(!ledger.CanFinalize());
+    CHECK_EQ(ledger.State().EpochInvalidReason,
+             WholeSceneNativeProductEpochInvalidMidFrameState | WholeSceneNativeProductEpochInvalidPath);
+    CHECK_EQ(ledger.State().FrameIdentity, frameIdentity);
+
+    ledger.Reset();
+    CHECK(!ledger.State().PixelsComplete());
+    CHECK(!ledger.RowIdentified(191));
+    CHECK(!ledger.EligibilityChanged(WholeSceneScaleEligibility::Eligible));
+    CHECK(ledger.State().EpochValid);
+    CHECK_EQ(ledger.State().FinalizerPasses, 0u);
+}
+
+POLICY_TEST(NativeProductLedgerDistinguishesDescriptorAndOverlapFailures)
+{
+    WholeSceneNativeProductLedger ledger;
+    constexpr auto path = WholeSceneRenderPath::FinalNativeUpscale;
+    unsigned samples = 0;
+    auto source = [&](int) { ++samples; return 12u; };
+    WholeSceneOutputRepresentationProduct product;
+    product.Valid = true;
+    product.Kind = WholeSceneOutputRepresentationKind::FinalNative;
+    product.ValidYEnd = 191;
+    product.SourceGeneration = 4;
+    product.RowEpochIdentity = 5;
+    product.ProductIdentity = 6;
+
+    CHECK(!ledger.RecordChunk(200, 220, product, path, source));
+    CHECK_EQ(ledger.State().ChunkPasses, 0u);
+    CHECK(ledger.RecordChunk(0, 192, product, path, source));
+    CHECK(ledger.State().PixelsComplete());
+    CHECK(!ledger.State().IdentityComplete());
+    CHECK_EQ(samples, 0u);
+    CHECK_EQ(ledger.State().RowIdentityFailure,
+             WholeSceneNativeProductRowIdentityInvalidReason::DescriptorScopeMismatch);
+
+    ledger.Reset();
+    product.ValidYEnd = 192;
+    CHECK(ledger.RecordChunk(0, 192, product, path, source));
+    CHECK(ledger.State().IdentityComplete());
+    product.ProductIdentity++;
+    CHECK(ledger.RecordChunk(0, 192, product, path, source));
+    CHECK(ledger.State().PixelsComplete());
+    CHECK(!ledger.State().IdentityComplete());
+    CHECK_EQ(ledger.State().RowIdentityFailure,
+             WholeSceneNativeProductRowIdentityInvalidReason::OverlapIdentityMismatch);
+    CHECK_EQ(ledger.RowSourceGeneration(0), 12u);
+    CHECK_EQ(ledger.State().FrameIdentity, 0u);
+    CHECK(ledger.State().EpochValid);
 }

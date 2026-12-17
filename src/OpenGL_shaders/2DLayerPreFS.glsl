@@ -43,206 +43,25 @@ vec4 GetBGPalEntry(int layer, int pal, int id)
     return col;
 }
 
-int VRAMRead8(int addr)
+int readBGByte(int engine, int addr)
 {
     ivec2 coord = ivec2(addr & 0x3FF, (addr >> 10) & uVRAMMask);
-    int val = int(texelFetch(VRAMTex, coord, 0).r);
-    return val;
+    return int(texelFetch(VRAMTex, coord, 0).r);
 }
 
-int VRAMRead16(int addr)
-{
-    ivec2 coord = ivec2(addr & 0x3FF, (addr >> 10) & uVRAMMask);
-    int lo = int(texelFetch(VRAMTex, coord, 0).r);
-    int hi = int(texelFetch(VRAMTex, coord+ivec2(1,0), 0).r);
-    return lo | (hi << 8);
-}
+// SHARED_BG_SOURCE_TEXEL
 
 vec4 GetBGLayerPixel(int layer, ivec2 coord, out vec4 meta)
 {
-    vec4 ret;
-    meta = EncodeSourceMeta(0, 0);
-
-    if (uBGConfig[layer].Type == 0)
-    {
-        // text - 16-color tiles
-
-        int mapoffset = uBGConfig[layer].MapOffset +
-            (((coord.x >> 3) & 0x1F) << 1) +
-            (((coord.y >> 3) & 0x1F) << 6);
-
-        if (uBGConfig[layer].Size.y == 512)
-        {
-            if (uBGConfig[layer].Size.x == 512)
-            {
-                mapoffset +=
-                    (((coord.x >> 8) & 0x1) << 11) +
-                    (((coord.y >> 8) & 0x1) << 12);
-            }
-            else
-            {
-                mapoffset +=
-                    (((coord.y >> 8) & 0x1) << 11);
-            }
-        }
-        else if (uBGConfig[layer].Size.x == 512)
-        {
-            mapoffset +=
-                (((coord.x >> 8) & 0x1) << 11);
-        }
-
-        int mapval = VRAMRead16(mapoffset);
-        int tileoffset = (uBGConfig[layer].TileOffset << 1) + ((mapval & 0x3FF) << 6);
-        meta = EncodeSourceMeta(1, 0);
-
-        if ((mapval & (1<<10)) != 0)
-            tileoffset += (7 - (coord.x & 0x7));
-        else
-            tileoffset += (coord.x & 0x7);
-
-        if ((mapval & (1<<11)) != 0)
-            tileoffset += ((7 - (coord.y & 0x7)) << 3);
-        else
-            tileoffset += ((coord.y & 0x7) << 3);
-
-        int col = VRAMRead8(tileoffset >> 1);
-        if ((tileoffset & 0x1) != 0)
-            col >>= 4;
-        else
-            col &= 0xF;
-        col += ((mapval >> 12) << 4);
-
-        ret = GetBGPalEntry(layer, 0, col);
-        ret.a = ((col & 0xF) == 0) ? 0 : 1;
-    }
-    else if (uBGConfig[layer].Type == 1)
-    {
-        // text - 256-color tiles
-
-        int mapoffset = uBGConfig[layer].MapOffset +
-            (((coord.x >> 3) & 0x1F) << 1) +
-            (((coord.y >> 3) & 0x1F) << 6);
-
-        if (uBGConfig[layer].Size.y == 512)
-        {
-            if (uBGConfig[layer].Size.x == 512)
-            {
-                mapoffset +=
-                    (((coord.x >> 8) & 0x1) << 11) +
-                    (((coord.y >> 8) & 0x1) << 12);
-            }
-            else
-            {
-                mapoffset +=
-                    (((coord.y >> 8) & 0x1) << 11);
-            }
-        }
-        else if (uBGConfig[layer].Size.x == 512)
-        {
-            mapoffset +=
-                (((coord.x >> 8) & 0x1) << 11);
-        }
-
-        int mapval = VRAMRead16(mapoffset);
-        int tileoffset = uBGConfig[layer].TileOffset + ((mapval & 0x3FF) << 6);
-        meta = EncodeSourceMeta(2, 0);
-
-        if ((mapval & (1<<10)) != 0)
-            tileoffset += (7 - (coord.x & 0x7));
-        else
-            tileoffset += (coord.x & 0x7);
-
-        if ((mapval & (1<<11)) != 0)
-            tileoffset += ((7 - (coord.y & 0x7)) << 3);
-        else
-            tileoffset += ((coord.y & 0x7) << 3);
-
-        int col = VRAMRead8(tileoffset);
-        int pal = (uBGConfig[layer].PalOffset != 0) ? (mapval >> 12) : 0;
-
-        ret = GetBGPalEntry(layer, pal, col);
-        ret.a = (col == 0) ? 0 : 1;
-    }
-    else if (uBGConfig[layer].Type == 2)
-    {
-        // affine - 256 color tiles
-
-        int mapoffset = uBGConfig[layer].MapOffset +
-            (coord.x >> 3) +
-            ((coord.y >> 3) * (uBGConfig[layer].Size.x >> 3));
-
-        int mapval = VRAMRead8(mapoffset);
-        int tileoffset = uBGConfig[layer].TileOffset + (mapval << 6);
-        meta = EncodeSourceMeta(3, 0);
-
-        tileoffset += ((coord.y & 0x7) << 3);
-        tileoffset += (coord.x & 0x7);
-
-        int col = VRAMRead8(tileoffset);
-
-        ret = GetBGPalEntry(layer, 0, col);
-        ret.a = (col == 0) ? 0 : 1;
-    }
-    else if (uBGConfig[layer].Type == 3)
-    {
-        // extended - 256 color tiles
-
-        int mapoffset = uBGConfig[layer].MapOffset +
-            (((coord.x >> 3) +
-            ((coord.y >> 3) * (uBGConfig[layer].Size.x >> 3))) << 1);
-
-        int mapval = VRAMRead16(mapoffset);
-        int tileoffset = uBGConfig[layer].TileOffset + ((mapval & 0x3FF) << 6);
-        meta = EncodeSourceMeta(4, 0);
-
-        if ((mapval & (1<<10)) != 0)
-            tileoffset += (7 - (coord.x & 0x7));
-        else
-            tileoffset += (coord.x & 0x7);
-
-        if ((mapval & (1<<11)) != 0)
-            tileoffset += ((7 - (coord.y & 0x7)) << 3);
-        else
-            tileoffset += ((coord.y & 0x7) << 3);
-
-        int col = VRAMRead8(tileoffset);
-        int pal = (uBGConfig[layer].PalOffset != 0) ? (mapval >> 12) : 0;
-
-        ret = GetBGPalEntry(layer, pal, col);
-        ret.a = (col == 0) ? 0 : 1;
-    }
-    else if (uBGConfig[layer].Type == 4)
-    {
-        // extended - 256 color bitmap
-
-        int mapoffset = uBGConfig[layer].MapOffset +
-            coord.x +
-            (coord.y * uBGConfig[layer].Size.x);
-
-        int col = VRAMRead8(mapoffset);
-        meta = EncodeSourceMeta(5, 0);
-
-        ret = GetBGPalEntry(layer, 0, col);
-        ret.a = (col == 0) ? 0 : 1;
-    }
-    else if (uBGConfig[layer].Type == 5)
-    {
-        // extended - direct color bitmap
-
-        int mapoffset = uBGConfig[layer].MapOffset +
-            ((coord.x +
-            (coord.y * uBGConfig[layer].Size.x)) << 1);
-
-        int col = VRAMRead16(mapoffset);
-        meta = EncodeSourceMeta(6, 0);
-
-        ret.r = float((col << 1) & 0x3E) / 63;
-        ret.g = float((col >> 4) & 0x3E) / 63;
-        ret.b = float((col >> 9) & 0x3E) / 63;
-        ret.a = float(col >> 15);
-    }
-
-    return ret;
+    sBGConfig cfg = uBGConfig[layer];
+    ivec3 sampleData = sampleBGSource(0, coord, cfg.Size, cfg.Type, cfg.MapOffset, cfg.TileOffset, cfg.PalOffset != 0);
+    meta = EncodeSourceMeta(cfg.Type + 1, 0);
+    vec3 rgb;
+    if (cfg.Type == 5)
+        rgb = vec3((ivec3(sampleData.x) >> ivec3(0,5,10)) & 31) * (2.0/63.0);
+    else
+        rgb = GetBGPalEntry(layer, sampleData.y, sampleData.x).rgb;
+    return vec4(rgb, float(sampleData.z));
 }
 
 void main()

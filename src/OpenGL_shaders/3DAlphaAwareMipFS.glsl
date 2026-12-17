@@ -3,10 +3,12 @@
 
 #version 140
 
+#ifndef VULKAN_TEXTURE_ALPHA_MIP
 uniform sampler2D Source;
 uniform ivec2 uSourceSize;
 
 out vec4 oColor;
+#endif
 
 vec4 FetchBinaryAlphaTexel(ivec2 coord)
 {
@@ -18,9 +20,8 @@ vec4 FetchBinaryAlphaTexel(ivec2 coord)
     return color;
 }
 
-void main()
+vec4 FilterAlphaAwareMip(ivec2 dst)
 {
-    ivec2 dst = ivec2(gl_FragCoord.xy);
     ivec2 srcBase = dst * 2;
 
     vec4 c0 = FetchBinaryAlphaTexel(srcBase + ivec2(0, 0));
@@ -36,5 +37,12 @@ void main()
     }
 
     float alpha = alphaWeight * 0.25;
-    oColor = vec4(rgb, alpha);
+    return vec4(rgb, alpha);
 }
+
+#ifndef VULKAN_TEXTURE_ALPHA_MIP
+void main()
+{
+    oColor = FilterAlphaAwareMip(ivec2(gl_FragCoord.xy));
+}
+#endif

@@ -40,6 +40,7 @@ UCRT64 and run the update again. Install the build tools and dependencies:
 pacman -S --needed git \
   mingw-w64-ucrt-x86_64-{toolchain,cmake,ninja,pkgconf} \
   mingw-w64-ucrt-x86_64-{SDL2,libarchive,enet,zstd,faad2} \
+  mingw-w64-ucrt-x86_64-{vulkan-loader,vulkan-headers,shaderc} \
   mingw-w64-ucrt-x86_64-{qt6-base,qt6-multimedia,qt6-svg,qt6-tools}
 ```
 
@@ -48,7 +49,7 @@ Configure and build:
 ```sh
 cmake -S . -B build -G Ninja \
   -DCMAKE_BUILD_TYPE=Release -DUSE_QT6=ON \
-  -DUSE_VCPKG=OFF -DBUILD_STATIC=OFF \
+  -DUSE_VCPKG=OFF -DBUILD_STATIC=OFF -DENABLE_VULKANRENDERER=ON \
   -DBUILD_POLICY_TESTS=ON -DBUILD_DEBUG_EXPORT_TESTS=ON \
   -DBUILD_RENDERER_SHADER_TESTS=ON
 cmake --build build --parallel
@@ -63,6 +64,10 @@ build below when distributing the executable.
 The renderer tests require OpenGL 4.3. On a machine without it, configure with
 `-DBUILD_RENDERER_SHADER_TESTS=OFF`; the other tests can still run.
 
+CMake copies the shared shaderc DLL beside the development executable.
+Leave `vulkan-1.dll` to the graphics driver. To build without Vulkan, omit
+the Vulkan and shaderc packages and set `-DENABLE_VULKANRENDERER=OFF`.
+
 ### Standalone release build
 
 To build a standalone x64 executable, use UCRT64 with static Qt 6 and other
@@ -71,6 +76,7 @@ dependencies supplied by vcpkg. With the UCRT64 build tools installed, run:
 ```sh
 cmake --preset release-mingw-x86_64 \
   -DUSE_QT6=ON -DENABLE_DEBUG_DEPS=OFF \
+  -DENABLE_VULKANRENDERER=ON -DVCPKG_MANIFEST_FEATURES=vulkan \
   -DBUILD_POLICY_TESTS=ON -DBUILD_DEBUG_EXPORT_TESTS=ON \
   -DBUILD_RENDERER_SHADER_TESTS=ON
 cmake --build --preset release-mingw-x86_64 --parallel
@@ -103,7 +109,7 @@ and Git. Open a Visual Studio developer shell for the target architecture,
 with `clang` and `llvm-rc` on `PATH`. For x64:
 
 ```sh
-cmake --preset release-windows-x86_64 -DENABLE_DEBUG_DEPS=OFF
+cmake --preset release-windows-x86_64 -DENABLE_DEBUG_DEPS=OFF -DENABLE_VULKANRENDERER=ON -DVCPKG_MANIFEST_FEATURES=vulkan
 cmake --build --preset release-windows-x86_64 --parallel
 ctest --test-dir build/release-windows-x86_64 --output-on-failure
 ```
@@ -115,14 +121,15 @@ on a machine with a suitable graphics context.
 ## Linux
 
 The [Ubuntu workflow](.github/workflows/build-ubuntu.yml) builds with Qt 6 on
-Ubuntu 22.04 for x64 and ARM64. For Ubuntu 22.04 or 24.04, install:
+Ubuntu 24.04 for x64 and ARM64. Install the following packages for Vulkan:
 
 ```sh
 sudo apt update
 sudo apt install build-essential git cmake ninja-build pkg-config \
   extra-cmake-modules libpcap0.8-dev libsdl2-dev libenet-dev \
   qt6-base-dev qt6-base-private-dev qt6-multimedia-dev qt6-wayland \
-  libqt6svg6-dev libarchive-dev libzstd-dev libfaad-dev
+  qt6-svg-dev libarchive-dev libzstd-dev libfaad-dev \
+  libvulkan-dev libshaderc-dev glslang-dev spirv-tools
 ```
 
 Then configure and build:
@@ -130,6 +137,7 @@ Then configure and build:
 ```sh
 cmake -S . -B build -G Ninja \
   -DCMAKE_BUILD_TYPE=Release -DUSE_QT6=ON \
+  -DENABLE_VULKANRENDERER=ON -DUSE_SHADERC_COMBINED=ON \
   -DBUILD_POLICY_TESTS=ON -DBUILD_DEBUG_EXPORT_TESTS=ON \
   -DBUILD_RENDERER_SHADER_TESTS=ON
 cmake --build build --parallel
@@ -140,24 +148,36 @@ ctest --test-dir build --output-on-failure
 Other distributions need the equivalent development packages. As on Windows,
 disable renderer tests if OpenGL 4.3 is unavailable.
 
-For headless testing, CI uses Mesa software OpenGL with Xvfb:
+For headless testing, CI uses Mesa software OpenGL and Vulkan with Xvfb.
+It runs a focused Vulkan texture test on both the installed binary and
+the AppImage. Omit the CTest exclusion below to run the full Vulkan suite.
 
 ```sh
-sudo apt install xvfb xauth mesa-utils libgl1-mesa-dri
+sudo apt install xvfb xauth mesa-utils libgl1-mesa-dri mesa-vulkan-drivers
+VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)" \
+  xvfb-run -a ./build/melonDS --test-vulkan-texture-2d
 LIBGL_ALWAYS_SOFTWARE=1 QT_QPA_PLATFORM=xcb \
-  xvfb-run -a ctest --test-dir build --output-on-failure --timeout 1200
+  xvfb-run -a ctest --test-dir build -E '^vulkan-' --output-on-failure --timeout 1200
 ```
 
 The Ubuntu workflow also stages an installation and packages an AppImage with
 linuxdeploy and its Qt plugin. Follow that workflow for the packaging steps;
-the executable in `build` alone still depends on system libraries.
+the executable in `build` alone still depends on system libraries including
+`libvulkan.so.1`. The AppImage includes the loader. Both use the host driver.
+
+## BSD
+
+The [BSD workflow](.github/workflows/build-bsd.yml) builds with
+`-DENABLE_VULKANRENDERER=ON` on FreeBSD, NetBSD and OpenBSD. Install
+`vulkan-headers`, `vulkan-loader` and `shaderc` alongside the Qt and SDL
+dependencies. The ZIP uses system libraries. These jobs check linkage and
+run policy tests without requiring a Vulkan device in the VM.
 
 ## macOS
 
 macOS's native OpenGL implementation does not support the OpenGL 4.3 compute
-shaders used by this fork. Building the app does not enable the Compute
-renderer or the enhancements that require compute shaders. Leave renderer
-shader tests disabled on macOS.
+shaders used by this fork. The release app provides Vulkan through
+MoltenVK alongside Classic OpenGL. Leave OpenGL Compute tests disabled.
 
 ### Development build
 
@@ -184,11 +204,14 @@ before distributing it.
 
 The [macOS workflow](.github/workflows/build-macos.yml) uses vcpkg presets
 `release-mac-x86_64` and `release-mac-arm64` for separate Intel and Apple
-Silicon builds. It then combines the executables with `lipo`, signs the
+Silicon builds. Each job selects the `vulkan` vcpkg feature and links
+against a checksum-verified universal MoltenVK dylib. The workflow copies
+it into `Contents/Frameworks` and signs each bundle before packaging.
+It then combines the executables with `lipo`, signs the
 resulting bundle with an ad hoc signature, and creates a universal ZIP.
 An ad hoc signature is not Apple notarization.
 
-For a native Apple Silicon build matching the preset:
+For an OpenGL-only Apple Silicon build using the preset:
 
 ```sh
 brew install git cmake ninja autoconf automake autoconf-archive \

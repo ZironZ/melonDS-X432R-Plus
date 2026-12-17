@@ -24,8 +24,13 @@
 #include <vector>
 
 #include "OpenGLSupport.h"
+#include "GLFinalFrameCapture.h"
+#include "MovieDetector.h"
+#include "GLReconstructionPrograms.h"
 #include "GPU.h"
 #include "CaptureCopyTracker.h"
+#include "CaptureCrossfade.h"
+#include "PresentationRouteGuard.h"
 #include "GPU2D_OpenGL.h"
 #include "GPU3D_OpenGL.h"
 #include "GPU3D_Compute.h"
@@ -33,16 +38,19 @@
 namespace melonDS
 {
 
+class GLMoviePresentation;
 class GLRenderer : public Renderer
 {
 public:
-    GLRenderer(melonDS::NDS& nds, bool compute);
+    GLRenderer(melonDS::NDS& nds, bool compute, bool enhancedCompositor = true);
     ~GLRenderer() override;
     bool Init() override;
     void Reset() override;
     void Stop() override;
 
-    void PostSavestate() override;
+    void PostSavestate(SavestateBoundary boundary) override;
+    bool RetainCheckpointCapture() override;
+    void RestoreCheckpointCapture() override;
 
     void SetRenderSettings(RendererSettings& settings) override;
 
@@ -56,10 +64,10 @@ public:
     void VBlankEnd() override;
 
     void AllocCapture(u32 bank, u32 start, u32 len) override;
-    void SetVRAMCaptureSyncReason(u32 reason) override;
     void NotifyDMA9Copy(u32 source, u32 destination, u32 bytes) override;
     void NotifyVRAMWrite(u32 bank, u32 offset, u32 bytes, bool changed) override;
-    void SyncVRAMCapture(u32 bank, u32 start, u32 len, bool complete, bool invalidate) override;
+    void SyncVRAMCapture(u32 bank, u32 start, u32 len, bool complete, bool invalidate,
+                                 CaptureSync reason = CaptureSync::Read) override;
 
     bool GetFramebuffers(void** top, void** bottom) override;
     bool ReadWholeScene2DDebugView(int screen,
@@ -108,11 +116,24 @@ public:
 
 private:
     friend struct GLRendererLifetimeTestAccess;
+    struct MovieTextureView { GLuint texture=0; u32 width=0, height=0; };
+    MovieTextureAtlas MovieAtlas() const;
+    MovieTextureView MoviePolygonTexture(const Polygon& polygon);
+    std::unique_ptr<GLMoviePresentation> Movies;
+    bool MovieTexturesEnabled = false;
+    struct OpaqueMovie
+    {
+        GLuint Texture = 0;
+        bool FullColor = false;
+    } OpaqueMovies[2] {};
+    bool PrepareOpaqueMovie(GLRenderer2D& renderer);
+    void NotifyCaptureBankMapping(u32 bank, u8 cnt) override;
     friend class GLRenderer2D;
     friend class GLRenderer3D;
     friend class ComputeRenderer3D;
 
     bool IsCompute {};
+    bool InitialEnhancedCompositor;
 
     int ScaleFactor {};
     int ScreenW {}, ScreenH {};
@@ -129,7 +150,8 @@ private:
     GLuint WideCaptureShader = 0;
     GLuint WideScratchTex = 0, WideScratchFB = 0;
     u64 WideFeedbackSerial[4] = {};
-    GLuint WideWindowUBO = 0;
+    GLuint WideWindowUBO = 0, WidePatternUBO = 0;
+    void BindWidePatterns(GLuint shader, const WidePatternRows& patterns, int ystart, int yend);
     struct WideWindowRow
     {
         u32 Current[4]; // engine A left/right, engine B left/right
@@ -141,7 +163,7 @@ private:
     GLuint WideCaptureFB[4] = {};
     GLuint WideCaptureReadFB = 0;
     int WideSourceScale = 1;
-    u8 WideNarrowBorderRows[192][2] = {}; // Per-display side bits, final presentation only.
+    std::array<u8,2> WideHorizontalRepair[192][2] = {}; // Native columns to retain on each side.
     u8 WideNarrowBorderColumns[256][2] = {}; // Top/bottom side bits for rotated output.
     struct WideCaptureState
     {
@@ -159,7 +181,8 @@ private:
     void RenderVerticalWings(int ystart, int yend);
     void RenderRectangularWings(int ystart, int yend);
     void BuildRectangularWindows(const GLRenderer2D& renderer, int layer, int engine,
-                                 bool raw, int ystart, int yend, WideWindowRow (&windows)[448]);
+                                 bool raw, int ystart, int yend, WideWindowRow (&windows)[448],
+                                 WidePatternRows* patterns = nullptr);
     int FindWideCapture(const GLRenderer2D& renderer, int ystart, int yend, int& layer) const;
     int FindWideVRAMDisplay(u32 dispCnt) const;
     const WideCaptureState* ResolveWideCapture(const GLRenderer2D& renderer,
@@ -179,11 +202,21 @@ private:
         u32 uBrightFactorA;
         u32 uBrightFactorB;
         float uAuxColorFactor;
-        u32 __pad0[3];
+        s32 uCaptureRowOffset;
+        u32 __pad0[2];
     } FinalPassConfig {};
 
     GLuint FPShader {};
     GLuint FPConfigUBO {};
+    struct MoviePlaneBinding
+    {
+        GLuint texture = 0, meta = 0, obj = 0;
+        int mask = 0, top = 0, height = 0, firstSprite = 0;
+        bool fullColor = false, bitmapColor = false;
+    } MoviePlanes[2];
+    GLint FPMoviePlaneLoc[2]{}, FPMoviePlaneColorLoc = -1;
+    GLint FPDecodeNativeAuxRGB555ULoc = -1;
+    GLint FPFullColorInputULoc = -1;
 
     GLuint FPVertexBufferID {};
     GLuint FPVertexArrayID {};
@@ -205,27 +238,14 @@ private:
     GLuint PhysicalFinalScaledFB[2] {};
     GLuint PhysicalFinalOutputLayerFB[2] {};
 
-    struct RollingFinalDebugSlot
-    {
-        bool Valid = false;
-        u64 Serial = 0;
-        WholeScene2DFinalDebugFrame Metadata;
-    };
-
-    bool RollingFinalDebugCaptureEnabled;
-    int RollingFinalDebugCapacity;
-    int RollingFinalDebugWriteIndex;
-    u64 RollingFinalDebugSerial;
     bool WholeSceneTimingFrameValid;
     u64 WholeSceneTimingFrame;
     WholeScenePhysicalPresentationLedger PhysicalPresentationLedger;
     u64 PhysicalPresentationSequence;
+    bool RestoreRasterAfterCompile = false;
     u64 PhysicalPresentationFrame;
-    GLuint RollingFinalDebugTex {};
-    GLuint RollingFinalDebugFB {};
-    int RollingFinalDebugWidth;
-    int RollingFinalDebugHeight;
-    std::vector<RollingFinalDebugSlot> RollingFinalDebugSlots;
+    GLFinalFrameCapture RollingFinalCapture;
+    GLReconstructionPrograms ReconstructionPrograms;
 
     struct sCaptureConfig
     {
@@ -368,6 +388,9 @@ private:
     GLuint HighResDisplayCaptureFullTex[4] {};
     GLuint HighResDisplayCaptureFullFB[4] {};
     GLuint HighResDisplayCaptureFullReadFB {};
+    CaptureCrossfade Crossfade;
+    GLuint CrossfadeShader {}, CrossfadeTex[2] {};
+    bool PresentCrossfade(int layer, const CaptureCrossfade::Blend& blend);
     CaptureCopyTracker CopiedCaptures;
     struct CopiedCaptureProduct
     {
@@ -442,7 +465,8 @@ private:
         u32 Len;
         bool Complete;
     } MainVRAMDisplayEpochInvalidationDebug;
-    u32 PendingVRAMCaptureSyncReason;
+    // Nonzero only while the completed capture range still matches native VRAM.
+    std::array<u8, 4> CompletedCaptureReadback {};
 
     struct sVRAMDisplayWriteDebug
     {
@@ -472,7 +496,21 @@ private:
 
     GLuint CaptureOutput256FB[4] {};
     GLuint CaptureOutput256Tex {};
+    GLuint CheckpointCapture[4] {};
+    std::array<sHighResDisplayCaptureEvent, 4> CheckpointDisplay {};
+    void ClearCheckpointCapture();
     bool CaptureOutput256Valid[4];
+    void Clear3DOutput();
+    std::array<bool, 4> CaptureBankSeedPending {};
+    void SeedCaptureBankFromVRAM(u32 bank, u32 start, u32 size);
+    struct CaptureGuestEdits
+    {
+        unsigned FirstRow = 256, EndRow = 0;
+        std::array<std::array<u32, 8>, 256> Mask {};
+    };
+    std::array<CaptureGuestEdits, 4> CaptureEdits {};
+    void ApplyCaptureGuestEdits(u32 bank);
+    GLuint CaptureEditShader {}, CaptureEditMaskTex {};
     GLuint CaptureOutput128FB[16] {};
     GLuint CaptureOutput128Tex {};
 
@@ -520,6 +558,19 @@ private:
     bool NeedPartialRender {};
     int LastLine {};
     int LastCapLine {};
+    struct DisplayCaptureBinding
+    {
+        s16 rowOffset = 0; // VCOUNT minus the physical scanout row
+        s8 allocation = -1;
+        bool pending = false; // CPU mirror still needs the captured words
+        bool packed = false;
+        bool acceptsScreenImage = false;
+        bool SameTextureRows(const DisplayCaptureBinding& other) const
+        {
+            return allocation == other.allocation && packed == other.packed && rowOffset == other.rowOffset;
+        }
+    };
+    std::array<DisplayCaptureBinding, 192> DisplayCaptureRows {};
     int Aux0VRAMCap {};
     bool FinalPassInvalidCaptureReseed;
     bool PhysicalFinalNativeRowValid[192];
@@ -561,21 +612,7 @@ private:
         int ExactEventProductUsable = 0;
     } FinalVRAMDisplayRenderTrace;
 
-    static constexpr u32 kFinalPresentationTransitionGuardFrames = 2;
-    static constexpr u32 kFinalPresentationStableRouteScanlines = 6 * 192;
-    static constexpr u32 kFinalPresentationDirectSwapGuardStableScanlines = 48 * 192;
-    static constexpr u32 kFinalPresentationScreenSwapExcursionMaxScanlines = 32 * 192;
-    struct sFinalPresentationState
-    {
-        bool Valid;
-        bool ScreenSwap;
-        u32 DispModeA;
-        u32 DispModeB;
-    } LastFinalPresentationState, FinalPresentationScreenSwapExcursionBaseline;
-    u32 FinalPresentationStateStableScanlines;
-    u32 FinalPresentationScreenSwapExcursionScanlines;
-    bool FinalPresentationScreenSwapExcursionActive;
-    u32 FinalPresentationTransitionGuardFrames;
+    PresentationRouteGuard RouteGuard;
 
     enum class FinalCaptureSourceKind : u32
     {
@@ -594,7 +631,6 @@ private:
     } FinalCaptureSourceDebug;
 
     bool GetFinalPassScreenSwapForRange(int ystart, int yend, bool& screenSwap) const;
-    void UpdateFinalPresentationTransitionGuard();
     bool IsFinalPresentationTransitionGuardActiveForRange(int ystart, int yend) const;
     bool IsEngineRoutedToFinalBottom(u32 engine) const;
     bool IsEngineRoutedToFinalBottom(u32 engine, int ystart, int yend) const;
@@ -637,10 +673,14 @@ private:
                                       GLuint mainInputTex,
                                       GLuint subInputTex,
                                       WholeSceneFinalPassPurpose purpose,
-                                      bool mainInputReplacesVRAMDisplay = false);
+                                      bool mainInputReplacesVRAMDisplay = false, bool fullColorMovie = false);
+    void DrawFinalPassRange(int ystart, int yend, u32 modeA, GLuint mainInputTex,
+                                    WholeSceneFinalPassPurpose purpose, bool mainInputReplacesVRAMDisplay,
+                                    bool mainInputBrightnessAlreadyApplied, bool subInputBrightnessAlreadyApplied,
+                                    DisplayCaptureBinding binding, bool fullColorMovie);
     void RenderMainVRAMDisplayNativeFallbackUpscale(int backbuf, int ystart, int yend);
-    bool EnsureRollingFinalDebugStorage();
-    void ClearRollingFinalDebugCapture();
+    int FinalDebugCaptureWidth() const;
+    int FinalDebugCaptureHeight() const;
     void CaptureRollingFinalDebugFrame(int backbuf);
     WholeScene2DFinalDebugFrame CaptureRollingFinalDebugMetadata(u64 serial) const;
     bool ReadFinalDebugFrameFromFramebuffer(int framebuffer,
@@ -728,8 +768,6 @@ private:
                                                 u32& sourceKind,
                                                 u32& productMask,
                                                 u32& rejectReason) const;
-    bool IsSourceAOnlyFullDisplayCapture(u32 capcnt) const;
-    bool IsFullDisplayCaptureFromSourceAOnly(u32 capcnt) const;
     bool IsCurrentSourceAOnlyFullDisplayCaptureBlock(u32 captureBank) const;
     bool IsCurrentSourceAOnlyFullDisplayCaptureBG(u32 type, u32 tileOffset) const;
     bool IsCurrentSourceAOnlyFullDisplayCaptureOBJ(u32 type, u32 tileStride) const;

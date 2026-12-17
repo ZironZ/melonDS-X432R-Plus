@@ -1,7 +1,8 @@
 // Copyright 2026 ZironZ
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
-static const char* kWideRectangularFS = R"(#version 140
+#include "../WideColorShader.h"
+static const std::string kWideRectangularSource = ::melonDS::WithWideColorRules(R"(#version 140
 uniform sampler2D InputA;
 uniform sampler2D InputB;
 uniform ivec2 uSize;
@@ -26,6 +27,9 @@ layout(std140) uniform ubFinalPassConfig
 smooth in vec3 fTexcoord;
 out vec4 oTopColor;
 out vec4 oBottomColor;
+// SHARED_WIDE_COLOR_RULES
+layout(std140) uniform ubWidePatterns { WidePatternRow uPatterns[192]; };
+uniform bool uUsePatterns;
 uint edgePolicy(vec2 native, int engine, bool backdrop)
 {
     ivec2 p = clamp(ivec2(floor(native)), ivec2(0), ivec2(255,191));
@@ -34,6 +38,8 @@ uint edgePolicy(vec2 native, int engine, bool backdrop)
     uint horizontal = backdrop ? uEdges[p.y].Captured[h] : uEdges[p.y].Current[h];
     uint vertical = backdrop ? uEdges[192+p.x].Captured[v] : uEdges[192+p.x].Current[v];
     bool useHorizontal = native.x < 0.0 || native.x >= 256.0 ||
+        (uOperation == 0 && native.y >= 0.0 && native.y < 192.0 &&
+         (p.x == 0 || p.x == 255) && (uEdges[p.y].Current[h] & (1u<<29)) != 0u) ||
         ((native.x < float(uOverlap.x) || native.x >= 256.0-float(uOverlap.x)) &&
          (uEdges[p.y].Current[h] & (1u<<28)) != 0u);
     bool useVertical = native.y < 0.0 || native.y >= 192.0 ||
@@ -43,37 +49,19 @@ uint edgePolicy(vec2 native, int engine, bool backdrop)
     if (!useHorizontal) return vertical;
     // Repair provenance does not change visibility, colour or effects. The
     // overlap can reach the same rendering policy through different proofs.
-    const uint renderingBits = ~(1u<<28);
-    return (horizontal & renderingBits) == (vertical & renderingBits) ? horizontal : 0u;
+    return WidePerimeterPolicy(horizontal,vertical,useHorizontal,useVertical);
 }
 ivec3 backdrop(uint policy)
 {
-    uint c = policy >> 9;
-    return ivec3((c & 31u)*2u, ((c>>5)&31u)*2u+((c>>15)&1u), (c>>9)&62u);
+    return WidePolicyBackdrop(policy);
 }
 ivec3 effect(ivec3 c, int mode, int factor)
 {
-    if (mode == 2) c += ((63-c)*factor+8)>>4;
-    if (mode == 3) c -= (c*factor+7)>>4;
-    return c;
+    return WideColorEffect(c,mode,factor);
 }
 ivec4 compose(vec4 raw, uint policy, uint backdropPolicy)
 {
-    if (raw.a == 0.0 && (policy & 2u) != 0u) policy = backdropPolicy;
-    if ((policy & 1u) == 0u) return ivec4(0);
-    ivec3 c = ivec3(raw.rgb*255.0)>>2;
-    if ((policy & 2u) == 0u || raw.a == 0.0) c = backdrop(policy);
-    if ((policy & (1u<<25)) != 0u)
-    {
-        if (raw.a == 0.0) c = effect(c, int((policy>>26)&3u), int((policy>>4)&31u));
-        else
-        {
-            int a = (int(raw.a*255.0)>>3)+1;
-            c = (c*a+backdrop(policy)*(32-a)+16)>>5;
-        }
-    }
-    else c = effect(c, int((policy>>2)&3u), int((policy>>4)&31u));
-    return ivec4((c<<2)|(c>>6),255);
+    return WideComposeRGBA8(raw,policy,backdropPolicy,2);
 }
 vec4 display(vec4 raw, vec2 native, int engine)
 {
@@ -83,9 +71,16 @@ vec4 display(vec4 raw, vec2 native, int engine)
     else if (uModes[engine] != 0 && (policy & 1u) != 0u)
         c = (uModes[engine] == 3 ? ivec4(raw*255.0) :
              compose(raw,policy,edgePolicy(native,engine,true))).rgb>>2;
+    int side = native.x<0.0 ? 0 : 1;
+    if (uUsePatterns && engine==0 && uModes.x==1 && uPresentation[0].x<0 &&
+        native.y>=0.0 && native.y<192.0 && (native.x<0.0 || native.x>=256.0))
+    {
+        int line=int(floor(native.y));
+        if ((uPatterns[line].policy[side]&3u)==1u)
+            c=WidePatternColor(uPatterns[line],side,int(floor(native.x)));
+    }
     ivec2 m = uPresentation[engine].yz;
-    if (m.x == 1) c += ((63-c)*m.y)>>4;
-    if (m.x == 2) c -= (c*m.y+15)>>4;
+    c=WideMasterBrightness(c,m.x,m.y);
     c = (c<<2)|(c>>6);
     return vec4(vec3(c)/255.0,1);
 }
@@ -117,4 +112,5 @@ void main()
     oTopColor = uDisplays.x ? (swap ? main : sub) : vec4(0,0,0,1);
     oBottomColor = uDisplays.y ? (swap ? sub : main) : vec4(0,0,0,1);
 }
-)";
+)");
+static const char* kWideRectangularFS=kWideRectangularSource.c_str();

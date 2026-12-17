@@ -35,6 +35,7 @@
 
 #include "main.h"
 #include "WideMelon.h"
+#include "GraphicsPreparation.h"
 
 #include "types.h"
 #include "version.h"
@@ -54,8 +55,7 @@
 #include "RTC.h"
 #include "DSi.h"
 #include "DSi_I2C.h"
-#include "GPU_Soft.h"
-#include "GPU_OpenGL.h"
+#include "RendererBackend.h"
 
 #include "Savestate.h"
 
@@ -250,7 +250,7 @@ void EmuThread::appendWholeSceneTimingLog(u32 nlines,
 
     if (!wholeSceneTimingLogHeaderWritten)
     {
-        wholeSceneTimingLogBuffer += "frame,total_us,runframe_us,drawscreen_us,present_pre_swap_us,present_swap_us,present_swap_count,nlines,key_mask,touch_active,touch_press,touch_release,touch_x,touch_y,renderer_timing,present_interval_us";
+        wholeSceneTimingLogBuffer += "frame,total_us,runframe_us,drawscreen_us,present_pre_swap_us,present_swap_us,present_swap_count,nlines,key_mask,touch_active,touch_press,touch_release,touch_x,touch_y,renderer_timing,present_interval_us,present_counter,present_frequency";
         wholeSceneTimingLogBuffer += "\n";
         wholeSceneTimingLogHeaderWritten = true;
     }
@@ -298,12 +298,19 @@ void EmuThread::appendWholeSceneTimingLog(u32 nlines,
     // Measure cadence across the whole loop, including work outside RunFrame
     // and drawScreen. A removed implicit GPU wait can move into SwapBuffers
     // without making successive presentation returns farther apart.
+    const u64 presentFrequency = SDL_GetPerformanceFrequency();
     const u64 presentIntervalUS = wholeSceneTimingLastPresentCounter
         ? static_cast<u64>((presentEndCounter - wholeSceneTimingLastPresentCounter) *
-                          1000000.0 / SDL_GetPerformanceFrequency() + 0.5) : 0;
+                          1000000.0 / presentFrequency + 0.5) : 0;
     wholeSceneTimingLastPresentCounter = presentEndCounter;
     wholeSceneTimingLogBuffer += ",";
     wholeSceneTimingLogBuffer += QString::number(presentIntervalUS);
+    // Absolute counter/frequency align external telemetry with the measured
+    // presentation intervals, excluding loading and replay warmup.
+    wholeSceneTimingLogBuffer += ",";
+    wholeSceneTimingLogBuffer += QString::number(presentEndCounter);
+    wholeSceneTimingLogBuffer += ",";
+    wholeSceneTimingLogBuffer += QString::number(presentFrequency);
     if (wholeSceneRendererLogHeaderWritten)
     {
         wholeSceneRendererLogBuffer += QString::number(timingFrame);
@@ -337,8 +344,6 @@ void EmuThread::attachWindow(MainWindow* window)
     connect(this, SIGNAL(windowEmuStop()), window, SLOT(onEmuStop()));
     connect(this, SIGNAL(windowEmuPause(bool)), window, SLOT(onEmuPause(bool)));
     connect(this, SIGNAL(windowEmuReset()), window, SLOT(onEmuReset()));
-    connect(this, SIGNAL(autoScreenSizingChange(int)), window->panel, SLOT(onAutoScreenSizingChanged(int)));
-    connect(this, SIGNAL(widescreenPresentationChange()), window->panel, SLOT(onScreenLayoutChanged()));
     connect(this, SIGNAL(windowFullscreenToggle()), window, SLOT(onFullscreenToggled()));
     connect(this, SIGNAL(screenEmphasisToggle()), window, SLOT(onScreenEmphasisToggled()));
 
@@ -370,6 +375,10 @@ void EmuThread::detachWindow(MainWindow* window)
 
 void EmuThread::run()
 {
+    melonDS::GraphicsPreparationCallback() = [this] {
+        if (!preparingGraphics.exchange(true))
+            emit graphicsPreparationChanged();
+    };
     Config::Table& globalCfg = emuInstance->getGlobalConfig();
     u32 mainScreenPos[3];
 
@@ -383,18 +392,9 @@ void EmuThread::run()
 
     //videoSettingsDirty = false;
 
-    if (emuInstance->usesOpenGL())
-    {
+    useOpenGL = emuInstance->usesOpenGL();
+    if (useOpenGL)
         emuInstance->initOpenGL(0);
-
-        useOpenGL = true;
-        videoRenderer = globalCfg.GetInt("3D.Renderer");
-    }
-    else
-    {
-        useOpenGL = false;
-        videoRenderer = 0;
-    }
 
     //updateRenderer();
     videoSettingsDirty = true;
@@ -500,23 +500,17 @@ void EmuThread::run()
             if (videoSettingsDirty)
             {
                 emuInstance->renderLock.lock();
-                if (useOpenGL)
-                {
+                if (useOpenGL || emuInstance->usesVulkanPresentation())
                     emuInstance->setVSyncGL(true);
-                    videoRenderer = globalCfg.GetInt("3D.Renderer");
-                }
-#ifdef OGLRENDERER_ENABLED
-                else
-#endif
-                {
-                    videoRenderer = 0;
-                }
-
                 updateRenderer();
 
                 videoSettingsDirty = false;
                 emuInstance->renderLock.unlock();
             }
+
+            std::optional<LCDRouteShadow::Scope> routeScope;
+            if (emuInstance->rendererTest && emuInstance->rendererTest->lcdRouteShadow())
+                routeScope.emplace(*emuInstance->rendererTest->lcdRouteShadow(), &emuInstance->nds->GPU);
 
             // renderer-test harness: advance the replay schedule before this
             // frame's input is applied, so scripted touches are frame-exact
@@ -683,9 +677,9 @@ void EmuThread::run()
             bool enablefastforward = emuInstance->hotkeyDown(HK_FastForward) | emuInstance->fastForwardToggled;
             bool enableslowmo = emuInstance->hotkeyDown(HK_SlowMo) | emuInstance->slowmoToggled;
 
-            if (useOpenGL)
+            if (useOpenGL || emuInstance->usesVulkanPresentation())
             {
-                // when using OpenGL: when toggling fast-forward or slowmo, change the vsync interval
+                // When toggling fast-forward or slowmo, change the vsync interval.
                 if ((enablefastforward || enableslowmo) && !(fastforward || slowmo))
                 {
                     emuInstance->setVSyncGL(false);
@@ -788,8 +782,17 @@ void EmuThread::run()
             emuInstance->drawScreen();
         }
 
+        // A frame can build several pipelines before it can be displayed.
+        // Compute's compilation-only iterations have not produced that frame yet.
+        if ((frameReady || !emuIsRunning()) && preparingGraphics.load())
+        {
+            preparingGraphics.store(false);
+            emit graphicsPreparationChanged();
+        }
         handleMessages(frameReady);
     }
+    melonDS::GraphicsPreparationCallback() = {};
+    if (preparingGraphics.exchange(false)) emit graphicsPreparationChanged();
 }
 
 std::shared_ptr<EmuThreadCommandReply> EmuThread::sendMessage(Message msg)
@@ -990,7 +993,7 @@ void EmuThread::handleMessages(bool frameReady)
         case msg_LoadState:
             {
                 bool ramped = emuInstance->audioJumpBegin();
-                result.Value = emuInstance->loadState(msg.param.value<QString>().toStdString());
+                result.Value = emuInstance->loadState(msg.param.value<QString>().toStdString(), result.Error);
                 emuInstance->audioMarkDiscontinuity();
                 emuInstance->audioJumpEnd(ramped);
             }
@@ -1206,9 +1209,11 @@ int EmuThread::saveState(const QString& filename)
     return waitMessage(sendMessage({.type = msg_SaveState, .param = filename})).Value;
 }
 
-int EmuThread::loadState(const QString& filename)
+int EmuThread::loadState(const QString& filename, QString& error)
 {
-    return waitMessage(sendMessage({.type = msg_LoadState, .param = filename})).Value;
+    const auto result = waitMessage(sendMessage({.type = msg_LoadState, .param = filename}));
+    error = result.Error;
+    return result.Value;
 }
 
 int EmuThread::undoStateLoad()
@@ -1235,33 +1240,21 @@ void EmuThread::updateRenderer()
     auto& cfg = emuInstance->getGlobalConfig();
     const bool computeShaders = emuInstance->getMainWindow()->supportsComputeShaders();
     Config::ConstrainVideoSettings(cfg, computeShaders);
-    if (!computeShaders && videoRenderer == renderer3D_OpenGLCompute)
+    int videoRenderer = RendererBackend::AvailableRenderer(cfg.GetInt("3D.Renderer"));
+    if (RendererBackend::RequiresOpenGLView(videoRenderer, WideMelon::CurrentConfiguration()) &&
+        !RendererBackend::RequiresOpenGL(videoRenderer))
         videoRenderer = renderer3D_OpenGL;
-    if (WideMelon::NeedsPresentation() && videoRenderer == renderer3D_Software)
-        videoRenderer = renderer3D_OpenGL;
+    else if (!useOpenGL && RendererBackend::RequiresOpenGL(videoRenderer))
+        videoRenderer = renderer3D_Software;
     auto nds = emuInstance->nds;
 
     if (videoRenderer != lastVideoRenderer)
-    {
-        switch (videoRenderer)
-        {
-            case renderer3D_Software:
-                nds->SetRenderer(std::make_unique<SoftRenderer>(*nds));
-                break;
-            case renderer3D_OpenGL:
-                nds->SetRenderer(std::make_unique<GLRenderer>(*nds, false));
-                break;
-            case renderer3D_OpenGLCompute:
-                nds->SetRenderer(std::make_unique<GLRenderer>(*nds, true));
-                break;
-            default: __builtin_unreachable();
-        }
-    }
+        nds->SetRenderer(RendererBackend::Create(*nds, videoRenderer, cfg.GetBool("3D.GL.WholeScene2DScale")));
     lastVideoRenderer = videoRenderer;
 
     auto readScaleAlgorithm = [&cfg](const char* algorithmKey, bool allowXBRZ)
     {
-        auto algorithm = melonDS::RendererSettings::GetGLScaleAlgorithm(cfg.GetInt(algorithmKey));
+        auto algorithm = melonDS::RendererSettings::GetScaleAlgorithm(cfg.GetInt(algorithmKey));
         if (!allowXBRZ && algorithm == melonDS::RendererSettings::GLScaleAlgorithm::XBRZ)
             algorithm = melonDS::RendererSettings::GLScaleAlgorithm::Spline36;
         return algorithm;
@@ -1287,6 +1280,7 @@ void EmuThread::updateRenderer()
             .FinalUpscale3DRepresentativeSemantics = cfg.GetBool("3D.GL.WholeScene2DScaleFinalUpscale3DRepresentativeSemantics"),
             .FinalUpscale3DSplitSemantics = cfg.GetBool("3D.GL.WholeScene2DScaleFinalUpscale3DSplitSemantics"),
             .FinalUpscale3DSharpenSplitCoverage = cfg.GetBool("3D.GL.WholeScene2DScaleFinalUpscale3DSharpenSplitCoverage"),
+            .LegacyFilteredCapture = cfg.GetBool("3D.GL.WholeScene2DScaleLegacyFilteredCapture"),
             .OverlayLegacyUnderlay = cfg.GetBool("3D.GL.WholeScene2DScaleOverlayLegacyUnderlay"),
             .HybridWindowEdgeAssist = cfg.GetBool("3D.GL.WholeScene2DScaleHybridWindowEdgeAssist"),
             .HybridTarget2AlphaBlendAssist = cfg.GetBool("3D.GL.WholeScene2DScaleHybridTarget2AlphaBlendAssist"),
@@ -1334,8 +1328,17 @@ void EmuThread::updateRenderer()
         .HiresCoordinates = cfg.GetBool("3D.GL.HiresCoordinates"),
         .HighPrecisionTextureCoordinates = cfg.GetBool("3D.GL.TextureScalingHighPrecisionCoordinates"),
         .MSAA = cfg.GetBool("3D.GL.MSAA"),
-        .BetterPolygons = cfg.GetBool("3D.GL.BetterPolygons")
+        .BetterPolygons = cfg.GetBool("3D.GL.BetterPolygons"),
+        .VulkanHighResolutionCapture = cfg.GetBool("3D.Vulkan.HighResolutionCapture"),
     };
+    settings.VulkanSceneMode = RendererSettings::GetVulkanSceneMode(int(settings.WholeScene2D.Mode));
+    settings.VulkanFinalNativeUpscale = settings.WholeScene2D.Enabled;
+    settings.VulkanFinal3DResolve = settings.WholeScene2D.Enabled;
+    settings.CutsceneScaler = cfg.GetInt("3D.GL.CutsceneScaler");
+    settings.CutsceneTextures = cfg.GetBool("3D.GL.CutsceneTextures");
+    settings.VulkanFinalUpscaleAlgorithm = settings.WholeScene2D.Algorithm;
+    if (emuInstance->rendererTest)
+        emuInstance->rendererTest->applyVulkanScreenFixture(settings);
 
     nds->GetRenderer().SetRenderSettings(settings);
 }

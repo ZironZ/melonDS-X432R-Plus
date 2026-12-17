@@ -50,11 +50,23 @@ CommandLineOptions* ManageArgs(QApplication& melon)
     parser.addOption(QCommandLineOption({"A", "archive-file-gba"}, "Specify file to load inside an archive given (GBA)", "rom"));
 #endif
 
+#ifdef BUILD_VIDEO_SETTINGS_TESTS
+    parser.addOption(QCommandLineOption("test-video-settings", "Run video settings control tests and exit"));
+#ifdef VULKANRENDERER_ENABLED
+    parser.addOption(QCommandLineOption("test-vulkan-window-lifecycle", "Run native Vulkan Qt window lifecycle tests and exit"));
+#endif
+#endif
     parser.process(melon);
 
     CommandLineOptions* options = new CommandLineOptions;
 
     options->fullscreen = parser.isSet("fullscreen");
+#ifdef BUILD_VIDEO_SETTINGS_TESTS
+    options->videoSettingsTest = parser.isSet("test-video-settings");
+#ifdef VULKANRENDERER_ENABLED
+    options->vulkanWindowLifecycleTest = parser.isSet("test-vulkan-window-lifecycle");
+#endif
+#endif
 
     if (parser.isSet("renderer-test"))
         options->rendererTestPath = parser.value("renderer-test");

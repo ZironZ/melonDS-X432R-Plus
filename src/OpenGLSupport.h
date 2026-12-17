@@ -23,13 +23,11 @@
 #include <string.h>
 
 #include "Platform.h"
+#include "ShaderCache.h"
 #include "PlatformOGL.h"
 
 namespace melonDS::OpenGL
 {
-
-void LoadShaderCache();
-void SaveShaderCache();
 
 // OpenGL normally has only a small finite set of sticky error flags, but a
 // proxy/runtime can keep returning an error after its context is lost during
@@ -43,6 +41,20 @@ struct AttributeTarget
     u32 Location;
 };
 
+
+// Per-link state. A hit owns a normal linked GL program and follows the
+// same uniform/sampler initialization as a fresh link.
+class ProgramBinary
+{
+    ShaderCache::Key Id {};
+    bool Missing = false;
+
+public:
+    bool Restore(GLuint program, const std::string& first, const std::string* second,
+                 std::initializer_list<AttributeTarget> inputs,
+                 std::initializer_list<AttributeTarget> outputs, const std::string& name);
+    void Save(GLuint program) const;
+};
 
 bool CompileVertexFragmentProgram(GLuint& result,
     const std::string& vs, const std::string& fs,

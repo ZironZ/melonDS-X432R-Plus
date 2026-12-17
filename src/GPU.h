@@ -25,6 +25,7 @@
 
 #include "GPU2D.h"
 #include "GPU3D.h"
+#include "VRAMDisplayRow.h"
 #include "NonStupidBitfield.h"
 #include "RendererDebug.h"
 #include "RendererSettings.h"
@@ -34,8 +35,12 @@ namespace melonDS
 {
 class GPU3D;
 class ARMJIT;
+class LCDRouteShadow;
+class VRAMDisplayAuthority;
+class CaptureCopyTracker;
 
 static constexpr u32 VRAMDirtyGranularity = 512;
+class MovieDetector;
 class GPU;
 
 template <u32 Size, u32 MappingGranularity>
@@ -62,6 +67,7 @@ class Renderer;
 class GPU
 {
 public:
+    MovieDetector* MovieObserver = nullptr; // Owned by the active Hybrid renderer.
     explicit GPU(melonDS::NDS& nds, std::unique_ptr<Renderer>&& renderer = nullptr) noexcept;
     ~GPU() noexcept;
     void Reset() noexcept;
@@ -109,13 +115,13 @@ public:
         TODO: make checks more efficient
     */
 
-    void SyncVRAM_LCDC(u32 addr, bool write)
+    void SyncVRAM_LCDC(u32 addr, bool write, u32 bytes = 0)
     {
         u32 bank = (addr >> 17) & 0x7;
         if (bank >= 4) return;
 
         if (VRAMMap_LCDC & (1<<bank))
-            SyncVRAMCaptureBlock((addr >> 15) & 0xF, write);
+            SyncVRAMCaptureBlock((addr >> 15) & 0xF, write, addr & 0x1FFFF, bytes);
     }
 
     void SyncVRAM_ABG(u32 addr, bool write)
@@ -151,10 +157,32 @@ public:
     }
 
     int GetCaptureBlock_LCDC(u32 offset);
-    bool IsCompleteCaptureCopy(u32 source, u32 bytes) const;
+    std::optional<DisplayCaptureLayout> GetVRAMDisplayCapture(const VRAMDisplayRow& row) const;
+    std::optional<DisplayCaptureLayout> GetCompletedCaptureLayout(u32 bank,u32 block) const;
+    struct CaptureCopy
+    {
+        u32 Bank;
+        u32 RAMOffset;
+        const u8* Data;
+    };
+    std::optional<CaptureCopy> ObserveCaptureCopy(CaptureCopyTracker& tracker, u32 source,
+                                                  u32 destination, u32 bytes) const;
     bool HasUnsyncedVRAMCaptureBlock(u32 block) const;
     void SyncVRAMCaptureBlockForRead(u32 block);
     void NotifyVRAMWrite(u32 bank, u32 offset, u32 bytes, bool changed) noexcept;
+
+    // The caller has selected a mapped small bank. Keep write notifications
+    // consistent across BG, OBJ and LCDC aliases, including identical writes.
+    template<typename T>
+    void WriteVRAM_SmallBank(u32 bank, u32 addr, T val)
+    {
+        const u32 offset = addr & VRAMMask[bank];
+        T& dst = *(T*)&VRAM[bank][offset];
+        const bool changed = dst != val;
+        dst = val;
+        VRAMDirty[bank][offset / VRAMDirtyGranularity] = true;
+        NotifyVRAMWrite(bank, offset, sizeof(T), changed);
+    }
 
     void GetCaptureInfo_ABG(int* info);
     void GetCaptureInfo_AOBJ(int* info);
@@ -293,8 +321,7 @@ public:
             const bool changed = dst != val;
             dst = val;
             VRAMDirty[bank][addr / VRAMDirtyGranularity] = true;
-            if (bank < 4)
-                NotifyVRAMWrite(bank, addr, sizeof(T), changed);
+            NotifyVRAMWrite(bank, addr, sizeof(T), changed);
         }
     }
 
@@ -362,18 +389,15 @@ public:
         }
         if (mask & (1<<4))
         {
-            VRAMDirty[4][(addr & 0xFFFF) / VRAMDirtyGranularity] = true;
-            *(T*)&VRAM_E[addr & 0xFFFF] = val;
+            WriteVRAM_SmallBank<T>(4, addr, val);
         }
         if (mask & (1<<5))
         {
-            VRAMDirty[5][(addr & 0x3FFF) / VRAMDirtyGranularity] = true;
-            *(T*)&VRAM_F[addr & 0x3FFF] = val;
+            WriteVRAM_SmallBank<T>(5, addr, val);
         }
         if (mask & (1<<6))
         {
-            VRAMDirty[6][(addr & 0x3FFF) / VRAMDirtyGranularity] = true;
-            *(T*)&VRAM_G[addr & 0x3FFF] = val;
+            WriteVRAM_SmallBank<T>(6, addr, val);
         }
     }
 
@@ -421,18 +445,15 @@ public:
         }
         if (mask & (1<<4))
         {
-            VRAMDirty[4][(addr & 0xFFFF) / VRAMDirtyGranularity] = true;
-            *(T*)&VRAM_E[addr & 0xFFFF] = val;
+            WriteVRAM_SmallBank<T>(4, addr, val);
         }
         if (mask & (1<<5))
         {
-            VRAMDirty[5][(addr & 0x3FFF) / VRAMDirtyGranularity] = true;
-            *(T*)&VRAM_F[addr & 0x3FFF] = val;
+            WriteVRAM_SmallBank<T>(5, addr, val);
         }
         if (mask & (1<<6))
         {
-            VRAMDirty[6][(addr & 0x3FFF) / VRAMDirtyGranularity] = true;
-            *(T*)&VRAM_G[addr & 0x3FFF] = val;
+            WriteVRAM_SmallBank<T>(6, addr, val);
         }
     }
 
@@ -469,13 +490,11 @@ public:
         }
         if (mask & (1<<7))
         {
-            VRAMDirty[7][(addr & 0x7FFF) / VRAMDirtyGranularity] = true;
-            *(T*)&VRAM_H[addr & 0x7FFF] = val;
+            WriteVRAM_SmallBank<T>(7, addr, val);
         }
         if (mask & (1<<8))
         {
-            VRAMDirty[8][(addr & 0x3FFF) / VRAMDirtyGranularity] = true;
-            *(T*)&VRAM_I[addr & 0x3FFF] = val;
+            WriteVRAM_SmallBank<T>(8, addr, val);
         }
     }
 
@@ -511,8 +530,7 @@ public:
         }
         if (mask & (1<<8))
         {
-            VRAMDirty[8][(addr & 0x3FFF) / VRAMDirtyGranularity] = true;
-            *(T*)&VRAM_I[addr & 0x3FFF] = val;
+            WriteVRAM_SmallBank<T>(8, addr, val);
         }
     }
 
@@ -610,10 +628,11 @@ public:
         addr &= 0x7FF;
 
         *(T*)&Palette[addr] = val;
-        if (addr & 0x3FE)
-            PaletteDirty |= 1 << (addr / VRAMDirtyGranularity);
-        else
-            PaletteDirty |= 0x10 << (addr / VRAMDirtyGranularity);
+        // A word at BG palette offset zero also writes visible entry 1.
+        // Only a backdrop-only write can skip the palette texture upload.
+        const bool backdrop = (addr & 0x3FE) == 0;
+        const u32 dirty = backdrop ? (sizeof(T) == 4 ? 0x11u : 0x10u) : 1u;
+        PaletteDirty |= dirty << (addr / VRAMDirtyGranularity);
     }
 
     template<typename T>
@@ -681,6 +700,18 @@ public:
     u16 TotalScanlines = 0;
     u16 DispStat[2] {};
     u8 VRAMCNT[9] {};
+    // Derived source dependency, shared by renderers; never guest/save data.
+    // Every effective mapping change (including a change restored in one row)
+    // advances this generation. Reset/load cache reconstruction advances it too.
+    u64 VRAMMappingGeneration = 0;
+    u64 FlatAOBJRevision = 0;
+    u64 FlatBOBJRevision = 0, FlatAOBJExtPalRevision = 0;
+    u64 FlatABGRevision = 0;
+    // Visible bytes feeding Engine A display-only rows (BG VRAM and extended palettes).
+    u64 EngineAOperandRevision = 0;
+    u64 FlatBBGRevision = 0;
+    u64 FlatBGExtPalRevision[2] {};
+    u64 FlatBOBJExtPalRevision = 0;
     u8 VRAMSTAT = 0;
 
     u16 MasterBrightnessA;
@@ -764,6 +795,9 @@ public:
     u32 PaletteDirty = 0;
 
 private:
+    friend class LCDRouteShadow;
+    VRAMDisplayAuthority* VRAMWriteObserver = nullptr;
+
     void ResetVRAMCache() noexcept;
 
     template<typename T>
@@ -814,11 +848,13 @@ private:
     }
 
     template <u32 MappingGranularity, u32 Size>
-    constexpr bool CopyLinearVRAM(u8* flat, const u32* mappings, NonStupidBitField<Size>& dirty, u64 (GPU::* const slowAccess)(u32) const noexcept) noexcept
+    constexpr bool CopyLinearVRAM(u8* flat, const u32* mappings, NonStupidBitField<Size>& dirty,
+                                  u64 (GPU::* const slowAccess)(u32) const noexcept, u64* contentRevision = nullptr) noexcept
     {
         const u32 VRAMBitsPerMapping = MappingGranularity / VRAMDirtyGranularity;
 
         bool change = false;
+        bool bytesChanged = false;
 
         typename NonStupidBitField<Size>::Iterator it = dirty.Begin();
         while (it != dirty.End())
@@ -828,16 +864,25 @@ private:
             u8* fastAccess = GetUniqueBankPtr(mappings[*it / VRAMBitsPerMapping], offset);
             if (fastAccess)
             {
+                if (contentRevision && !bytesChanged)
+                    bytesChanged = std::memcmp(dst, fastAccess, VRAMDirtyGranularity) != 0;
                 memcpy(dst, fastAccess, VRAMDirtyGranularity);
             }
             else
             {
                 for (u32 i = 0; i < VRAMDirtyGranularity; i += 8)
-                    *(u64*)&dst[i] = (this->*slowAccess)(offset + i);
+                {
+                    const u64 value = (this->*slowAccess)(offset + i);
+                    if (contentRevision && value != *(u64*)&dst[i]) bytesChanged = true;
+                    *(u64*)&dst[i] = value;
+                }
             }
             change = true;
             it++;
         }
+        // A dirty block can be rewritten with identical bytes. Other callers
+        // still need the original dirty indication for their own observations.
+        if (bytesChanged) ++*contentRevision;
         return change;
     }
 
@@ -847,8 +892,8 @@ private:
     void VRAMCBFlagsOr(u32 bank, u32 block, u16 val);
     void CheckCaptureStart();
     void CheckCaptureEnd();
-    void SyncVRAMCaptureBlock(u32 block, bool write);
-    void SyncAllVRAMCaptures();
+    void SyncVRAMCaptureBlock(u32 block, bool write, u32 offset = 0, u32 bytes = 0);
+    void SyncAllVRAMCaptures(bool invalidate);
     void GetCaptureInfo(int* info, u16** cbf, int len);
 
     void SetDispStatIRQ(int cpu, int num);
@@ -874,6 +919,8 @@ private:
 };
 
 
+enum class SavestateBoundary { Save, Load, FailedLoad };
+
 class Renderer
 {
 public:
@@ -883,8 +930,11 @@ public:
     virtual void Reset() = 0;
     virtual void Stop() = 0;
 
+    // Optional presentation history for a verified same-session checkpoint.
+    virtual bool RetainCheckpointCapture() { return false; }
+    virtual void RestoreCheckpointCapture() {}
     virtual void PreSavestate() {}
-    virtual void PostSavestate() {}
+    virtual void PostSavestate(SavestateBoundary boundary) {}
 
     virtual void SetRenderSettings(RendererSettings& settings) = 0;
 
@@ -899,14 +949,39 @@ public:
     virtual void VBlankEnd() = 0;
 
     virtual void AllocCapture(u32 bank, u32 start, u32 len) = 0;
-    virtual void SetVRAMCaptureSyncReason(u32 reason) {}
+    // A partial access can retire the core's capture flags while scanout
+    // continues writing. Check these later writes even on an untracked block.
+    void PublishPendingCaptureBlock(u32 block, u32 offset, u32 writeBytes)
+    {
+        if (PendingCaptureBlocks & (1u << block))
+            PublishCaptureBank(block >> 2, offset, writeBytes);
+    }
+
+    void PublishPendingCaptures(u32 blocks = 0xFFFFu)
+    {
+        const u32 pending = PendingCaptureBlocks & blocks;
+        if (!pending) return;
+        for (u32 bank = 0; bank < 4; ++bank)
+            if (pending & (0xFu << (bank * 4)))
+                PublishCaptureBank(bank);
+    }
+
     virtual void NotifyVRAMWrite(u32 bank, u32 offset, u32 bytes, bool changed) {}
+    virtual void NotifyCaptureBankMapping(u32 bank, u8 cnt) {}
     virtual void NotifyDMA9Copy(u32 source, u32 destination, u32 bytes) {}
-    virtual void SyncVRAMCapture(u32 bank, u32 start, u32 len, bool complete, bool invalidate) = 0;
+    virtual void SyncVRAMCapture(u32 bank, u32 start, u32 len, bool complete, bool invalidate,
+                                 CaptureSync reason = CaptureSync::Read) = 0;
 
     // a renderer may render to RAM buffers, or to something else (ie. OpenGL)
     // if the renderer uses RAM buffers, they should be 32-bit BGRA, 256x192 for each screen
     virtual bool GetFramebuffers(void** top, void** bottom) = 0;
+    // CPU presentation can have a different size from the native capture frame.
+    virtual bool GetPresentationFramebuffers(void** top, void** bottom, int& width, int& height)
+    {
+        width = 256;
+        height = 192;
+        return GetFramebuffers(top, bottom);
+    }
     virtual bool ReadWholeScene2DDebugView(int screen,
                                            WholeScene2DDebugView view,
                                            int& width,
@@ -1030,6 +1105,10 @@ protected:
     melonDS::GPU& GPU;
 
     int BackBuffer;
+
+    // Four 32 KiB blocks per bank, A-D. Only the owning renderer sets bits.
+    u16 PendingCaptureBlocks = 0;
+    virtual void PublishCaptureBank(u32 bank, u32 offset = 0, u32 writeBytes = 0) {}
 
     std::unique_ptr<Renderer2D> Rend2D_A;
     std::unique_ptr<Renderer2D> Rend2D_B;

@@ -81,6 +81,12 @@ int RunNNEDI3CompositionDiagnostic(const QStringList& args)
         QFile source(QString(SHADER_SOURCE_DIR) + '/' + file);
         Require(source.open(QIODevice::ReadOnly), "read production shader");
         QByteArray code = source.readAll();
+        if (code.contains("// SHARED_TRANSPARENT_RGB_PADDING"))
+        {
+            QFile shared(QString(SHADER_SOURCE_DIR)+"/TransparentRGBPadding.glsl");
+            Require(shared.open(QIODevice::ReadOnly),"shared RGB padding");
+            code.replace("// SHARED_TRANSPARENT_RGB_PADDING",shared.readAll());
+        }
         // Qt's shader preamble detection needs the version before long license
         // comments. Preserve those comments while moving only the directive.
         const int version = code.indexOf("#version");

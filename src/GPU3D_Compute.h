@@ -24,6 +24,7 @@
 #include "types.h"
 
 #include "GPU3D.h"
+#include "GPU3D_RasterLimits.h"
 #include "GPU3D_TextureTypes.h"
 
 #include "OpenGLSupport.h"
@@ -39,6 +40,7 @@
 namespace melonDS
 {
 class GLRenderer;
+namespace OpenGL { class ProgramBatch; }
 
 class ComputeRenderer3D : public Renderer3D
 {
@@ -177,7 +179,6 @@ private:
     };
 
     int TileSize {};
-    static constexpr int CoarseTileCountX = 8;
     int CoarseTileCountY {};
     int CoarseTileArea {};
     int CoarseTileW {};
@@ -187,7 +188,7 @@ private:
     static constexpr int BinStride = 2048/32;
     static constexpr int CoarseBinStride = BinStride/32;
 
-    static constexpr int MaxVariants = 256;
+    static constexpr int MaxVariants = RasterMaterialVariantLimit;
 
     static constexpr int UniformIdxCurVariant = 0;
     static constexpr int UniformIdxTextureSize = 1;
@@ -197,15 +198,6 @@ private:
     static constexpr int UniformIdxReconstructionTexelScale = 5;
 
     static constexpr int MaxFullscreenLayers = 16;
-
-    struct BinResultHeader
-    {
-        u32 VariantWorkCount[MaxVariants*4];
-        u32 SortedWorkOffset[MaxVariants];
-        u32 VariantWorkRealCount[MaxVariants];
-
-        u32 SortWorkWorkCount[4];
-    };
 
     static const int MaxYSpanSetups = 6144*2;
     std::vector<SetupIndices> YSpanIndices {};
@@ -253,6 +245,8 @@ private:
     RendererSettings::TextureScalingSettings TextureScaling {};
 
     int ShaderStepIdx = 0;
+    std::unique_ptr<OpenGL::ProgramBatch> PendingPrograms;
+    bool SerialCompile = false;
 
     void DeleteShaders();
 

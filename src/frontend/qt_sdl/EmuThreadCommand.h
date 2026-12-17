@@ -24,6 +24,8 @@ public:
         Ready.release();
     }
 
+    bool isComplete() const { return Ready.available() != 0; }
+
     EmuThreadCommandResult wait()
     {
         Ready.acquire();

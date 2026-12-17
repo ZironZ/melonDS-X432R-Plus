@@ -21,6 +21,9 @@
 #include "WideTransitionPolicy.h"
 #include "WideTransitionMask.h"
 #include "GPU3D_Texture2DPolicy.h"
+#include "GPU3D_TextureBoundsPolicy.h"
+#include "GPU3D_TextureMarginPolicy.h"
+#include "GPU3D_TextureSamplingPolicy.h"
 
 #include <assert.h>
 #include <algorithm>
@@ -31,6 +34,7 @@
 #include "Utils.h"
 
 #include "OpenGLSupport.h"
+#include "OpenGLProgramBatch.h"
 
 #include "GPU3D_Compute_shaders.h"
 #include "GPU3D_ComputeGeometry.h"
@@ -64,325 +68,6 @@ static bool AddUniquePositionCoord(s32 value, s32 values[4], int& count)
 
     values[count++] = value;
     return true;
-}
-
-static bool BuildSpriteUVInsetBounds(const Polygon* poly, u32 texWidth, u32 texHeight,
-                                     TextureSpriteUVInsetBounds& bounds)
-{
-    bounds = {};
-    if (poly->Type == 1 || poly->NumVertices != 4)
-        return false;
-    if (((poly->TexParam >> 16) & 0xF) != 0)
-        return false;
-    if (((poly->TexParam >> 30) & 0x3) != 0)
-        return false;
-
-    s32 uniqueX[4] = {};
-    s32 uniqueY[4] = {};
-    int uniqueXCount = 0;
-    int uniqueYCount = 0;
-    s16 uniqueU[4] = {};
-    s16 uniqueV[4] = {};
-    int uniqueUCount = 0;
-    int uniqueVCount = 0;
-    const s32 maxTexU = static_cast<s32>(texWidth << 4);
-    const s32 maxTexV = static_cast<s32>(texHeight << 4);
-    s32 minU = 0x7FFFFFFF, minV = 0x7FFFFFFF;
-    s32 maxU = -0x7FFFFFFF, maxV = -0x7FFFFFFF;
-
-    for (u32 i = 0; i < poly->NumVertices; i++)
-    {
-        const Vertex* vtx = poly->Vertices[i];
-        if (!AddUniquePositionCoord(vtx->FinalPosition[0], uniqueX, uniqueXCount) ||
-            !AddUniquePositionCoord(vtx->FinalPosition[1], uniqueY, uniqueYCount))
-            return false;
-
-        const s32 u = vtx->TexCoords[0];
-        const s32 v = vtx->TexCoords[1];
-        if (u < 0 || v < 0 || u > maxTexU || v > maxTexV)
-            return false;
-        if (!AddUniqueTexcoord(static_cast<s16>(u), uniqueU, uniqueUCount) ||
-            !AddUniqueTexcoord(static_cast<s16>(v), uniqueV, uniqueVCount))
-            return false;
-
-        minU = std::min(minU, u);
-        minV = std::min(minV, v);
-        maxU = std::max(maxU, u);
-        maxV = std::max(maxV, v);
-    }
-
-    if (uniqueXCount != 2 || uniqueYCount != 2 ||
-        uniqueUCount != 2 || uniqueVCount != 2)
-        return false;
-    if (maxU - minU < 32 || maxV - minV < 32)
-        return false;
-
-    bounds.Valid = true;
-    bounds.U0 = static_cast<u16>(minU);
-    bounds.V0 = static_cast<u16>(minV);
-    bounds.U1 = static_cast<u16>(maxU);
-    bounds.V1 = static_cast<u16>(maxV);
-    return true;
-}
-
-static bool BuildSafeTextureSamplingBounds(const Polygon* poly, u32 texWidth, u32 texHeight, TextureSamplingBounds& bounds)
-{
-    bounds = {};
-    if (poly->Type == 1 || poly->NumVertices != 4)
-        return false;
-    if (((poly->TexParam >> 16) & 0xF) != 0)
-        return false;
-
-    const s32 maxTexU = static_cast<s32>(texWidth << 4);
-    const s32 maxTexV = static_cast<s32>(texHeight << 4);
-    s32 minU = 0x7FFFFFFF, minV = 0x7FFFFFFF;
-    s32 maxU = -0x7FFFFFFF, maxV = -0x7FFFFFFF;
-    s16 uniqueU[4] = {};
-    s16 uniqueV[4] = {};
-    int uniqueUCount = 0;
-    int uniqueVCount = 0;
-
-    for (u32 i = 0; i < poly->NumVertices; i++)
-    {
-        const s32 u = poly->Vertices[i]->TexCoords[0];
-        const s32 v = poly->Vertices[i]->TexCoords[1];
-        if (u < 0 || v < 0 || u > maxTexU || v > maxTexV)
-            return false;
-        if (!AddUniqueTexcoord(static_cast<s16>(u), uniqueU, uniqueUCount) ||
-            !AddUniqueTexcoord(static_cast<s16>(v), uniqueV, uniqueVCount))
-            return false;
-
-        minU = std::min(minU, u);
-        minV = std::min(minV, v);
-        maxU = std::max(maxU, u);
-        maxV = std::max(maxV, v);
-    }
-
-    if (uniqueUCount != 2 || uniqueVCount != 2 || minU >= maxU || minV >= maxV)
-        return false;
-
-    u32 x0 = static_cast<u32>(minU >> 4);
-    u32 y0 = static_cast<u32>(minV >> 4);
-    u32 x1 = std::min<u32>(texWidth, static_cast<u32>((maxU + 15) >> 4));
-    u32 y1 = std::min<u32>(texHeight, static_cast<u32>((maxV + 15) >> 4));
-
-    if (x0 > 0) x0--;
-    if (y0 > 0) y0--;
-    if (x1 < texWidth) x1++;
-    if (y1 < texHeight) y1++;
-    if (x0 >= x1 || y0 >= y1)
-        return false;
-    if (x0 == 0 && y0 == 0 && x1 == texWidth && y1 == texHeight)
-        return false;
-
-    bounds.Valid = true;
-    bounds.X0 = static_cast<u16>(x0);
-    bounds.Y0 = static_cast<u16>(y0);
-    bounds.X1 = static_cast<u16>(x1);
-    bounds.Y1 = static_cast<u16>(y1);
-    return true;
-}
-
-static bool IsLargeTranslucentTextureDraw(const Polygon* poly)
-{
-    if (poly->Type == 1 || poly->NumVertices < 3)
-        return false;
-    if (!poly->Translucent && (((poly->Attr >> 16) & 0x1F) == 31))
-        return false;
-
-    s32 minX = 0x7FFFFFFF, minY = 0x7FFFFFFF;
-    s32 maxX = -0x7FFFFFFF, maxY = -0x7FFFFFFF;
-    for (u32 i = 0; i < poly->NumVertices; i++)
-    {
-        const Vertex* vtx = poly->Vertices[i];
-        const s32 x = static_cast<s32>(vtx->FinalPosition[0]);
-        const s32 y = static_cast<s32>(vtx->FinalPosition[1]);
-        minX = std::min(minX, x);
-        minY = std::min(minY, y);
-        maxX = std::max(maxX, x);
-        maxY = std::max(maxY, y);
-    }
-
-    const s32 width = maxX - minX;
-    const s32 height = maxY - minY;
-    const s64 area = static_cast<s64>(width) * static_cast<s64>(height);
-    return (width >= 80 && height >= 40) ||
-           (width >= 160 && height >= 24) ||
-           (width >= 40 && height >= 80) ||
-           (area >= 4096 && (width >= 64 || height >= 64));
-}
-
-static s32 ClampTextureCoordinate(s32 coord, s32 maxCoord)
-{
-    return std::min<s32>(std::max<s32>(coord, 0), maxCoord);
-}
-
-struct TextureFrameEdgeExtendCandidate
-{
-    u32 TexParam = 0;
-    u32 TexPalette = 0;
-    u32 Width = 0;
-    u32 Height = 0;
-    bool Valid = true;
-    bool Seen = false;
-    u32 X0 = 0;
-    u32 Y0 = 0;
-    u32 X1 = 0;
-    u32 Y1 = 0;
-};
-
-using TextureFrameEdgeExtendCandidateMap = std::unordered_map<u64, size_t>;
-
-static u64 MakeTextureFrameEdgeExtendCandidateKey(u32 texParam, u32 texPalette)
-{
-    return (static_cast<u64>(texParam) << 32) | texPalette;
-}
-
-static bool GetTextureDrawBounds(const Polygon* poly, u32 texWidth, u32 texHeight,
-                                 u32& x0, u32& y0, u32& x1, u32& y1)
-{
-    if (poly->Type == 1 || poly->NumVertices < 3 || poly->NumVertices > 10)
-        return false;
-
-    const s32 maxTexU = static_cast<s32>(texWidth << 4);
-    const s32 maxTexV = static_cast<s32>(texHeight << 4);
-    s32 minU = 0x7FFFFFFF, minV = 0x7FFFFFFF;
-    s32 maxU = -0x7FFFFFFF, maxV = -0x7FFFFFFF;
-
-    for (u32 i = 0; i < poly->NumVertices; i++)
-    {
-        const s32 u = ClampTextureCoordinate(poly->Vertices[i]->TexCoords[0], maxTexU);
-        const s32 v = ClampTextureCoordinate(poly->Vertices[i]->TexCoords[1], maxTexV);
-        minU = std::min(minU, u);
-        minV = std::min(minV, v);
-        maxU = std::max(maxU, u);
-        maxV = std::max(maxV, v);
-    }
-
-    if (minU >= maxU || minV >= maxV)
-        return false;
-
-    x0 = static_cast<u32>(std::max<s32>(0, minU >> 4));
-    y0 = static_cast<u32>(std::max<s32>(0, minV >> 4));
-    x1 = std::min<u32>(texWidth, static_cast<u32>((maxU + 15) >> 4));
-    y1 = std::min<u32>(texHeight, static_cast<u32>((maxV + 15) >> 4));
-    return x0 < x1 && y0 < y1;
-}
-
-static TextureFrameEdgeExtendCandidate& FindOrAddEdgeExtendCandidate(
-    std::vector<TextureFrameEdgeExtendCandidate>& candidates,
-    TextureFrameEdgeExtendCandidateMap& candidateMap,
-    u32 texParam, u32 texPalette, u32 width, u32 height)
-{
-    const u64 key = MakeTextureFrameEdgeExtendCandidateKey(texParam, texPalette);
-    auto it = candidateMap.find(key);
-    if (it != candidateMap.end())
-        return candidates[it->second];
-
-    candidates.push_back({});
-    candidateMap.emplace(key, candidates.size() - 1);
-    TextureFrameEdgeExtendCandidate& candidate = candidates.back();
-    candidate.TexParam = texParam;
-    candidate.TexPalette = texPalette;
-    candidate.Width = width;
-    candidate.Height = height;
-    return candidate;
-}
-
-static void AccumulateTextureFrameEdgeExtendCandidates(
-    Polygon* const* polygons, int npolys, bool texEnable,
-    std::vector<TextureFrameEdgeExtendCandidate>& candidates,
-    TextureFrameEdgeExtendCandidateMap& candidateMap)
-{
-    for (int i = 0; i < npolys; i++)
-    {
-        const Polygon* poly = polygons[i];
-        const u32 texParam = poly->TexParam & ~0xC00F0000;
-        const u32 textype = (texParam >> 26) & 0x7;
-        if (!texEnable || !textype)
-            continue;
-
-        const u32 texWidth = TextureWidth(texParam);
-        const u32 texHeight = TextureHeight(texParam);
-        TextureFrameEdgeExtendCandidate& candidate =
-            FindOrAddEdgeExtendCandidate(candidates, candidateMap, texParam, poly->TexPalette, texWidth, texHeight);
-
-        u32 x0, y0, x1, y1;
-        const bool eligible = ((poly->TexParam >> 16) & 0xF) == 0 &&
-            GetTextureDrawBounds(poly, texWidth, texHeight, x0, y0, x1, y1);
-        if (!eligible)
-        {
-            candidate.Valid = false;
-            continue;
-        }
-
-        if (!candidate.Seen)
-        {
-            candidate.Seen = true;
-            candidate.X0 = x0;
-            candidate.Y0 = y0;
-            candidate.X1 = x1;
-            candidate.Y1 = y1;
-        }
-        else
-        {
-            candidate.X0 = std::min(candidate.X0, x0);
-            candidate.Y0 = std::min(candidate.Y0, y0);
-            candidate.X1 = std::max(candidate.X1, x1);
-            candidate.Y1 = std::max(candidate.Y1, y1);
-        }
-    }
-}
-
-static bool FindTextureFrameEdgeExtendBounds(const std::vector<TextureFrameEdgeExtendCandidate>& candidates,
-                                             const TextureFrameEdgeExtendCandidateMap& candidateMap,
-                                             u32 texParam, u32 texPalette, TextureSamplingBounds& bounds)
-{
-    const u64 key = MakeTextureFrameEdgeExtendCandidateKey(texParam, texPalette);
-    auto it = candidateMap.find(key);
-    if (it == candidateMap.end() || it->second >= candidates.size())
-        return false;
-
-    const TextureFrameEdgeExtendCandidate& candidate = candidates[it->second];
-    if (!candidate.Valid || !candidate.Seen)
-        return false;
-    if (candidate.Width == 0 || candidate.Height == 0 ||
-        candidate.X0 >= candidate.X1 || candidate.Y0 >= candidate.Y1)
-        return false;
-    if (candidate.X0 == 0 && candidate.Y0 == 0 &&
-        candidate.X1 == candidate.Width && candidate.Y1 == candidate.Height)
-        return false;
-
-    const u32 horizontalTailThreshold = std::max<u32>(16, candidate.Width / 8);
-    const u32 verticalTailThreshold = std::max<u32>(16, candidate.Height / 8);
-    const bool hasSignificantTail =
-        candidate.X0 >= horizontalTailThreshold ||
-        candidate.Width - candidate.X1 >= horizontalTailThreshold ||
-        candidate.Y0 >= verticalTailThreshold ||
-        candidate.Height - candidate.Y1 >= verticalTailThreshold;
-    if (!hasSignificantTail)
-        return false;
-
-    bounds = {};
-    bounds.Valid = true;
-    bounds.EdgeExtendMargins = true;
-    bounds.X0 = static_cast<u16>(candidate.X0);
-    bounds.Y0 = static_cast<u16>(candidate.Y0);
-    bounds.X1 = static_cast<u16>(candidate.X1);
-    bounds.Y1 = static_cast<u16>(candidate.Y1);
-    return true;
-}
-
-static bool TextureBoundsRemapCoordinates(const TextureSamplingBounds& bounds)
-{
-    return bounds.Valid && !bounds.EdgeExtendMargins;
-}
-
-static s32 AdjustTextureCoord(s32 value, u16 origin, u16 end)
-{
-    const s32 start = static_cast<s32>(origin) << 4;
-    const s32 limit = static_cast<s32>(end) << 4;
-    return std::min<s32>(std::max<s32>(value, start), limit) - start;
 }
 
 ComputeRenderer3D::ComputeRenderer3D(melonDS::GPU3D& gpu3D, GLRenderer& parent)
@@ -440,6 +125,8 @@ bool ComputeRenderer3D::CompileShader(GLuint& shader, const std::string& source,
     shaderSource += ComputeRendererShaders::Common;
     shaderSource += source;
 
+    if (PendingPrograms)
+        return PendingPrograms->AddCompute(shader, shaderSource, shaderName);
     return OpenGL::CompileComputeProgram(shader, shaderSource.c_str(), shaderName.c_str());
 }
 
@@ -451,6 +138,8 @@ void ComputeRenderer3D::ShaderCompileStep(int& current, int& count)
     switch (current)
     {
     case 0:
+        if (!SerialCompile && OpenGL::ParallelCompilerFunction())
+            PendingPrograms = std::make_unique<OpenGL::ProgramBatch>();
         CompileShader(ShaderInterpXSpans[0], ComputeRendererShaders::InterpSpans, {"InterpSpans", "ZBuffer"});
         return;
     case 1:
@@ -548,6 +237,16 @@ void ComputeRenderer3D::ShaderCompileStep(int& current, int& count)
         return;
     case 32:
         CompileShader(ShaderFinalPass[7], ComputeRendererShaders::FinalPass, {"FinalPass", "AntiAliasing", "EdgeMarking", "Fog"});
+        if (PendingPrograms)
+        {
+            if (!PendingPrograms->Finish())
+            {
+                // Retry through the original compiler once for this instance.
+                SerialCompile = true;
+                ShaderStepIdx = 0;
+            }
+            PendingPrograms.reset();
+        }
         return;
     default:
         __builtin_unreachable();
@@ -654,6 +353,7 @@ ComputeRenderer3D::~ComputeRenderer3D()
 
 void ComputeRenderer3D::DeleteShaders()
 {
+    PendingPrograms.reset();
     std::initializer_list<GLuint*> allPrograms =
     {
         &ShaderInterpXSpans[0],
@@ -763,37 +463,25 @@ void ComputeRenderer3D::SetRenderSettings(int scale, bool highResolutionCoordina
         return;
     }
 
-    u8 TileScale;
-
     ScaleFactor = scale;
     OutputWidth = WideMelon::Width() * ScaleFactor;
     OutputHeight = WideMelon::Height() * ScaleFactor;
-
-    //Starting at 4.5x we want to double TileSize every time scale doubles
-    TileScale = 2 * ScaleFactor / 9;
-    TileScale = GetMSBit(TileScale);
-    TileScale <<= 1;
-    TileScale += TileScale == 0;
+    const auto layout = MakeComputeRasterLayout(OutputWidth, OutputHeight, ScaleFactor);
 
     std::printf("Scale: %d\n", ScaleFactor);
-    std::printf("TileScale: %d\n", TileScale);
+    std::printf("TileScale: %d\n", layout.TileScale);
 
-    TileSize = std::min(8 * TileScale, 32);
-    CoarseTileCountY = TileSize < 32 ? 4 : 6;
-    ClearCoarseBinMaskLocalSize = TileSize < 32 ? 64 : 48;
-    CoarseTileArea = CoarseTileCountX * CoarseTileCountY;
-    CoarseTileW = CoarseTileCountX * TileSize;
-    CoarseTileH = CoarseTileCountY * TileSize;
-
-    // Storage/dispatches cover complete coarse tiles. Projection and the
-    // published image retain the exact requested dimensions, without stretching.
-    ScreenWidth = ((OutputWidth + CoarseTileW - 1) / CoarseTileW) * CoarseTileW;
-    ScreenHeight = ((OutputHeight + CoarseTileH - 1) / CoarseTileH) * CoarseTileH;
-
-    TilesPerLine = ScreenWidth/TileSize;
-    TileLines = ScreenHeight/TileSize;
-
-    MaxWorkTiles = TilesPerLine*TileLines*16;
+    TileSize = layout.TileSize;
+    CoarseTileCountY = layout.CoarseTilesY;
+    ClearCoarseBinMaskLocalSize = layout.ClearBinLocalSize;
+    CoarseTileArea = layout.CoarseArea();
+    CoarseTileW = layout.CoarseWidth();
+    CoarseTileH = layout.CoarseHeight();
+    ScreenWidth = layout.Width;
+    ScreenHeight = layout.Height;
+    TilesPerLine = layout.TilesPerLine();
+    TileLines = layout.TileLines();
+    MaxWorkTiles = layout.MaxWorkTiles();
 
     updateTextureSamplers();
 
@@ -806,7 +494,7 @@ void ComputeRenderer3D::SetRenderSettings(int scale, bool highResolutionCoordina
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, FinalTileMemory);
     glBufferData(GL_SHADER_STORAGE_BUFFER, 4*3*2*ScreenWidth*ScreenHeight, nullptr, GL_DYNAMIC_DRAW);
 
-    int binResultSize = sizeof(BinResultHeader)
+    int binResultSize = sizeof(RasterBinResultHeader)
         + TilesPerLine*TileLines*CoarseBinStride*4 // BinnedMaskCoarse
         + TilesPerLine*TileLines*BinStride*4 // BinnedMask
         + TilesPerLine*TileLines*BinStride*4; // WorkOffsets
@@ -1100,7 +788,7 @@ void ComputeRenderer3D::RenderFrame()
     LastRenderFrameSkipped = false;
 
     u8 clrBitmapDirty;
-    if (!Texcache.Update(clrBitmapDirty) && GPU3D.RenderFrameIdentical)
+    if (!Texcache.Update(clrBitmapDirty) && GPU3D.RenderFrameIdentical && Parent.Output3DSerial != 0)
     {
         LastRenderFrameSkipped = true;
         return;
@@ -1110,7 +798,7 @@ void ComputeRenderer3D::RenderFrame()
     const auto transitionPlan = BuildWideTransitionPlan(GPU3D.RenderPolygonRAM.data(), GPU3D.RenderNumPolygons,
         WideMelon::Enabled() && WideMelon::ExtendWindows, WideMelon::ExpandNarrowBorders);
 
-    auto transitionScene = BuildWideTransitionMaskScene(GPU3D.RenderPolygonRAM.data(), GPU3D.RenderNumPolygons,
+    auto transitionScene = BuildWideTransitionMaskScene(GPU3D.PresentationPolygons(), GPU3D.PresentationCount(),
         WideMelon::Enabled() && WideMelon::ExtendWindows && (GPU3D.RenderDispCnt & 1),
         WideMelon::Width(), WideMelon::Height(), [&](const Polygon& p, std::vector<u32>& pixels) {
             pixels.resize(TextureWidth(p.TexParam)*TextureHeight(p.TexParam));
@@ -1194,6 +882,8 @@ void ComputeRenderer3D::RenderFrame()
     const TextureReconstructionPlan* reconstructionPlan = &emptyReconstruction;
     std::vector<GLuint> reconstructedTextures;
     std::vector<u32> reconstructedVariants;
+    u32 movieVariant = ~0u;
+    GLuint previousMovie = 0;
     if (TextureScaling.ReconstructCompatible3D && TextureScaling.Enabled && ScaleFactor > 1 && enableTextureMaps)
     {
         std::vector<Polygon*> inputs(framePolygons.begin(), framePolygons.begin() + framePolygonCount);
@@ -1260,13 +950,19 @@ void ComputeRenderer3D::RenderFrame()
     };
 
     int previousGroup = -1;
+    const auto atlas = Parent.MovieTexturesEnabled && enableTextureMaps && CanScaleTextureRowBand(TextureScaling.Enabled, TextureScaling.Algorithm,
+        ScaleFactor)
+        ? Parent.MovieAtlas() : MovieTextureAtlas{};
+    u32 previousTextureParam = 0;
     bool previousNativeTexture = false, previousForceNearestTexture = false;
     TextureSamplingBounds previousSamplingBounds;
     for (int i = 0; i < framePolygonCount; i++)
     {
         Polygon* polygon = framePolygons[i];
         int groupIndex = reconstruction.Membership.empty() ? -1 : reconstruction.Membership[i];
-        if (transitionScene.Masks.count(polygon)) groupIndex = -1;
+        const auto movie = Parent.MovieTexturesEnabled && enableTextureMaps && !transitionScene.Masks.count(polygon)
+            ? Parent.MoviePolygonTexture(*polygon) : GLRenderer::MovieTextureView{};
+        if (movie.texture || transitionScene.Masks.count(polygon)) groupIndex = -1;
         if (groupIndex >= 0 && !reconstructedTextures[groupIndex]) groupIndex = -1;
         Polygon reconstructedPolygon;
         std::array<Vertex,4> reconstructedVertices;
@@ -1280,7 +976,8 @@ void ComputeRenderer3D::RenderFrame()
         const bool nativeTexture = groupIndex < 0 && useNativeTexture(polygon);
         const auto transitionMask = transitionScene.Masks.find(polygon);
         const bool marginMask = transitionMask != transitionScene.Masks.end() && transitionMask->second.Margin;
-        if (groupIndex < 0 && !marginMask) buildSamplingBounds(polygon, nativeTexture, samplingBounds);
+        if (groupIndex < 0 && !marginMask && !movie.texture)
+            buildSamplingBounds(polygon, nativeTexture, samplingBounds);
         const bool currentForceNearestTexture = groupIndex < 0 && shouldForceNearestTexture(polygon, nativeTexture, samplingBounds);
 
         u32 nverts = polygon->NumVertices;
@@ -1295,8 +992,13 @@ void ComputeRenderer3D::RenderFrame()
         for (unsigned c = 0; c < 2; ++c)
             RenderPolygons[i].TransitionMaskUVScale[c] = mask == transitionScene.Masks.end() ? 1.0f : mask->second.UVScale[c];
 
+        const u32 textureParam = atlas.key && !movie.texture && groupIndex < 0 && !nativeTexture &&
+            !samplingBounds.Valid && transitionMask == transitionScene.Masks.end()
+            ? atlas.ArtworkParam(*polygon, TextureFilter.Anisotropy > 1 ? ScaleFactor : 0,
+                RendererSettings::GetTextureFilterMipMinDimension(TextureFilter.MipDepth),
+                MovieTextureAtlas::Gradients::CoveredSpans, !WideMelon::Enabled()) : polygon->TexParam;
         bool foundVariant = false;
-        if (i > 0)
+        if (i > 0 && textureParam == previousTextureParam && movie.texture == previousMovie)
         {
             // if the whole texture attribute matches
             // the texture layer will also match
@@ -1314,6 +1016,8 @@ void ComputeRenderer3D::RenderFrame()
                     currentForceNearestTexture == previousForceNearestTexture;
             }
         }
+        previousTextureParam = textureParam;
+        previousMovie = movie.texture;
         previousGroup = groupIndex;
         previousNativeTexture = nativeTexture;
         previousSamplingBounds = samplingBounds;
@@ -1358,7 +1062,16 @@ void ComputeRenderer3D::RenderFrame()
                     }
                 }
 
-                if (groupIndex >= 0)
+                if (movie.texture) {
+                    variant.Texture = movie.texture;
+                    variant.Width = movie.width; variant.Height = movie.height;
+                    variant.TextureScaleFactor = Parent.ScaleFactor;
+                    variant.BinaryAlphaTexture = true;
+                    variant.CaptureYOffset = -1;
+                    prevTexLayer = 0;
+                    textureLastVariant = &movieVariant;
+                }
+                else if (groupIndex >= 0)
                 {
                     variant.Texture = reconstructedTextures[groupIndex];
                     variant.Width = reconstruction.Groups[groupIndex].Width;
@@ -1389,7 +1102,8 @@ void ComputeRenderer3D::RenderFrame()
                 }
                 else
                 {
-                    Texcache.GetTexture(polygon->TexParam, polygon->TexPalette, variant.Texture, prevTexLayer, textureLastVariant,
+                    variant.Height = TextureHeight(textureParam);
+                    Texcache.GetTexture(textureParam, polygon->TexPalette, variant.Texture, prevTexLayer, textureLastVariant,
                                         &variant.BinaryAlphaTexture, samplingBounds.Valid ? &samplingBounds : nullptr,
                                         nullptr, &variant.TextureScaleFactor, nativeTexture);
                     variant.CaptureYOffset = -1;
@@ -1431,6 +1145,11 @@ void ComputeRenderer3D::RenderFrame()
                 }
 
                 prevVariant = numVariants;
+                if(numVariants>=MaxVariants)
+                {
+                    Platform::Log(Platform::LogLevel::Error,"OpenGL Compute: material variant capacity exceeded\n");
+                    return;
+                }
                 variants[numVariants] = variant;
                 numVariants++;
                 assert(numVariants <= MaxVariants);
@@ -1462,16 +1181,9 @@ void ComputeRenderer3D::RenderFrame()
             const u32 texHeight = TextureHeight(polygon->TexParam);
             if (BuildSpriteUVInsetBounds(polygon, texWidth, texHeight, spriteUVInsetBounds))
             {
-                const float invTexWidth = 1.0f / static_cast<float>(texWidth);
-                const float invTexHeight = 1.0f / static_cast<float>(texHeight);
-                RenderPolygons[i].TextureInsetU0 =
-                    ((static_cast<float>(spriteUVInsetBounds.U0) * (1.0f / 16.0f)) + 0.5f) * invTexWidth;
-                RenderPolygons[i].TextureInsetV0 =
-                    ((static_cast<float>(spriteUVInsetBounds.V0) * (1.0f / 16.0f)) + 0.5f) * invTexHeight;
-                RenderPolygons[i].TextureInsetU1 =
-                    ((static_cast<float>(spriteUVInsetBounds.U1) * (1.0f / 16.0f)) - 0.5f) * invTexWidth;
-                RenderPolygons[i].TextureInsetV1 =
-                    ((static_cast<float>(spriteUVInsetBounds.V1) * (1.0f / 16.0f)) - 0.5f) * invTexHeight;
+                const auto inset=TextureSpriteInsetNormalized(spriteUVInsetBounds,texWidth,texHeight);
+                RenderPolygons[i].TextureInsetU0=inset[0];RenderPolygons[i].TextureInsetV0=inset[1];
+                RenderPolygons[i].TextureInsetU1=inset[2];RenderPolygons[i].TextureInsetV1=inset[3];
             }
         }
 
@@ -1479,33 +1191,9 @@ void ComputeRenderer3D::RenderFrame()
         s32 ytop = ScreenHeight, ybot = 0;
         for (int i = 0; i < polygon->NumVertices; i++)
         {
-            if (HiresCoordinates)
-            {
-                scaledPositions[i][0] = (polygon->Vertices[i]->HiresPosition[0] * ScaleFactor) >> 4;
-                scaledPositions[i][1] = (polygon->Vertices[i]->HiresPosition[1] * ScaleFactor) >> 4;
-            }
-            else
-            {
-                scaledPositions[i][0] = polygon->Vertices[i]->FinalPosition[0] * ScaleFactor;
-                scaledPositions[i][1] = polygon->Vertices[i]->FinalPosition[1] * ScaleFactor;
-            }
-            if (WideMelon::Enabled())
-            {
-                const u64 wideX = static_cast<u64>(polygon->Vertices[i]->HiresPosition[0]) * WideMelon::Width();
-                scaledPositions[i][0] = HiresCoordinates
-                    ? static_cast<s32>((wideX * ScaleFactor) / (16 * 256))
-                    : static_cast<s32>(wideX / (16 * 256)) * ScaleFactor;
-            }
-            if (WideMelon::Vertical())
-            {
-                const auto* vertex = polygon->Vertices[i];
-                const s64 nativeY = s64(vertex->NativeSourcePosition[1]) + (WideMelon::Height() - 192) * 8;
-                const s64 wideY = vertex->NativeSourceValid && nativeY >= 0 && nativeY <= WideMelon::Height() * 16
-                    ? nativeY : (u64(vertex->HiresPosition[1]) * WideMelon::Height()) / 192;
-                scaledPositions[i][1] = HiresCoordinates
-                    ? static_cast<s32>((wideY * ScaleFactor) >> 4)
-                    : static_cast<s32>(wideY >> 4) * ScaleFactor;
-            }
+            const auto& vertex = *polygon->Vertices[i];
+            const auto projected=ScaleComputeViewPosition(vertex,ScaleFactor,HiresCoordinates,WideMelon::Width(),WideMelon::Height());
+            std::copy(projected.begin(),projected.end(),scaledPositions[i]);
             scaledPositions[i][0] = WideTransitionX(transitionPlan, polygon, polygon->Vertices[i],
                 scaledPositions[i][0], OutputWidth);
             scaledPositions[i][1] = WideTransitionY(transitionPlan, polygon, polygon->Vertices[i],
@@ -1786,7 +1474,7 @@ void ComputeRenderer3D::RenderFrame()
         // sort shader work
         glUseProgram(ShaderSortWork);
         glBindBuffer(GL_DISPATCH_INDIRECT_BUFFER, BinResultMemory);
-        glDispatchComputeIndirect(offsetof(BinResultHeader, SortWorkWorkCount));
+        glDispatchComputeIndirect(offsetof(RasterBinResultHeader, SortWorkWorkCount));
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_COMMAND_BARRIER_BIT);
 
         glActiveTexture(GL_TEXTURE1);
@@ -1892,7 +1580,7 @@ void ComputeRenderer3D::RenderFrame()
                 glUniform1i(UniformIdxBinaryAlphaTexture,
                             (TextureFilter.BinaryAlphaHandling && variants[i].BinaryAlphaTexture) ? 1 : 0);
                 glBindBuffer(GL_DISPATCH_INDIRECT_BUFFER, BinResultMemory);
-                glDispatchComputeIndirect(offsetof(BinResultHeader, VariantWorkCount) + i*4*4);
+                glDispatchComputeIndirect(offsetof(RasterBinResultHeader, VariantWorkCount) + i*4*4);
             }
         }
     }

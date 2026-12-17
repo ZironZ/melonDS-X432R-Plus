@@ -22,6 +22,40 @@ void Require(bool value, const char* message)
 int RunTextureScaleRegionTests(bool corruptOrigin)
 {
     using namespace melonDS;
+    // Exercise the effective source descriptor independently of any movie/game fixture.
+    constexpr u32 sheet = (7u << 26) | (5u << 23) | (2u << 20) | (1u << 17) | 0x200;
+    const u32 band = TextureRowBandParam(sheet, 175 * 16 + 1, 182 * 16);
+    Require(TextureWidth(band) == 32 && TextureHeight(band) == 128, "keep row stride and scaler context");
+    Require((band & 0xffff) == 0x200 + 128 * 32 / 4, "map the second half of the 32x256 sheet");
+    // The 16-row neighbourhood on both sides must address exactly the same source bytes.
+    for (u32 y = 159; y <= 198; ++y)
+        Require((band & 0xffff) * 8 + (y % TextureHeight(band)) * 64 ==
+                (sheet & 0xffff) * 8 + y * 64, "source identity across kernel footprint");
+    Require(TextureRowBandParam(sheet, 8 * 16, 249 * 16) == sheet, "wide draw needs full sheet");
+    Require(TextureRowBandParam(sheet, -1, 2048) == sheet, "negative wrap uses full sheet");
+    Require(TextureRowBandParam(sheet, 2048, 256 * 16) == sheet, "crossing wrap uses full sheet");
+    for (u32 unsupported : {sheet ^ (1u << 17), sheet | (1u << 19), sheet ^ (1u << 26), sheet | 0xffffu})
+        Require(TextureRowBandParam(unsupported, 175 * 16, 182 * 16) == unsupported,
+                "preserve clamp, mirror, indexed or wrapped storage");
+    using Algorithm = RendererSettings::GLScaleAlgorithm;
+    for (int scale = 2; scale <= RendererSettings::MaxVulkanRasterScale; ++scale)
+        Require(CanScaleTextureRowBand(true, Algorithm::NNEDI3, scale), "local scaler");
+    Require(!CanScaleTextureRowBand(true, Algorithm::NNEDI3, 1), "native scaling");
+    const TextureRowBandFilter shallow {16, 4, 2, 32};
+    Require(TextureRowBandParam(sheet, 175 * 16, 182 * 16, &shallow) == band,
+            "filtered view retains mip grid and sampled neighbours");
+    const TextureRowBandFilter deep {2048, 4, 2, 1};
+    Require(TextureRowBandParam(sheet, 175 * 16, 182 * 16, &deep) == sheet,
+            "coarse mips need pixels outside the band");
+    const u32 wideSheet = (sheet & ~(7u << 20)) | (5u << 20);
+    const TextureRowBandFilter shortenedMips {16 * 8, 0, 2, 32};
+    Require(TextureRowBandParam(wideSheet, 175 * 16, 182 * 16, &shortenedMips) == wideSheet,
+            "retain the sheet when the view would truncate a sampled mip level");
+    const TextureRowBandFilter wideTaps {256, 256, 2, 32};
+    Require(TextureRowBandParam(sheet, 175 * 16, 182 * 16, &wideTaps) == sheet,
+            "anisotropic taps need the full texture");
+    Require(TextureRowBandParam(sheet, 254 * 16, 255 * 16, &shallow) == sheet,
+            "bilinear repeat across the real sheet boundary");
     constexpr int width = 256, height = 128;
     const auto full = MakeTextureScaleRegion(width, height, nullptr);
     TextureSamplingBounds invalid {true, true, 10, 10, 9, 12};
@@ -89,7 +123,8 @@ int RunTextureScaleRegionTests(bool corruptOrigin)
         gl->glDispatchCompute(d.GroupsX, d.GroupsY, 1);
         gl->glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT | GL_FRAMEBUFFER_BARRIER_BIT);
     };
-    auto render = [&](bool useCuNNy, int scale, const TextureScaleRegion& region, int alphaMode = 0) {
+    auto renderSource = [&](GLuint input, int width, int height, bool useCuNNy,
+                            int scale, const TextureScaleRegion& region, int alphaMode) {
         GLuint current = input;
         int w = width, h = height;
         if (useCuNNy)
@@ -153,6 +188,31 @@ int RunTextureScaleRegionTests(bool corruptOrigin)
         Require(gl->glGetError()==GL_NO_ERROR, "GL pipeline error");
         return result;
     };
+    auto render = [&](bool useCuNNy, int scale, const TextureScaleRegion& region, int alphaMode = 0) {
+        return renderSource(input, width, height, useCuNNy, scale, region, alphaMode);
+    };
+    // Exercise a second layout with random independent neighbours on both
+    // sides of the sampling interval, including the filter's native context.
+    constexpr u32 otherSheet = (7u << 26) | (4u << 23) | (5u << 20) | (1u << 17);
+    const u32 view = TextureRowBandParam(otherSheet, 81 * 16, 104 * 16);
+    const int startRow = (view & 0xffff) * 4 / width, rows = TextureHeight(view);
+    Require(startRow == 64 && rows == 64, "256x128 sheet selects its lower 64 rows");
+    std::vector<float> bandPixels(pixels.begin() + startRow * width * 4,
+                                  pixels.begin() + (startRow + rows) * width * 4);
+    GLuint bandInput = texture(width, rows, &bandPixels);
+    for (bool useCuNNy : {false, true})
+    for (int scale : {2, 4})
+    {
+        const auto entire = render(useCuNNy, scale, full);
+        const auto part = renderSource(bandInput, width, rows, useCuNNy, scale,
+                                       MakeTextureScaleRegion(width, rows, nullptr), 0);
+        const size_t stride = size_t(width) * scale * 4;
+        const size_t begin = 81 * scale * stride, end = 105 * scale * stride;
+        Require(std::equal(entire.begin() + begin, entire.begin() + end,
+                           part.begin() + (begin - startRow * scale * stride)),
+                "scaling a row band changed a sampled pixel");
+    }
+    gl->glDeleteTextures(1, &bandInput);
     const std::array<TextureSamplingBounds, 6> bounds {{
         {true,true,117,45,142,61}, {true,true,0,0,24,16},
         {true,true,230,107,256,128}, {true,true,35,0,79,128},

@@ -33,8 +33,10 @@ add_library(core STATIC
     FIFO.h
     GBACart.cpp
     GBACartMotionPak.cpp
+    MovieDetector.cpp
     GPU.cpp
     GPU_Soft.cpp
+    NativeCapturePresentation.cpp
     GPU2D.cpp
     GPU2D_Soft.cpp
     GPU3D.cpp
@@ -45,7 +47,12 @@ add_library(core STATIC
     WholeSceneCapturePolicy.h
     WholeSceneCompositorInput.cpp
     WholeSceneCompositorInput.h
+    LCDRouteShadow.cpp
+    VRAMDisplayAuthority.cpp
+    WholeSceneCoordinator.cpp
+    WholeSceneCoordinator.h
     WholeSceneOutputPlan.cpp
+    WholeSceneNativeProductLedger.cpp
     WholeSceneOutputPlan.h
     WholeSceneOBJBandPolicy.cpp
     WholeSceneOBJBandPolicy.h
@@ -75,6 +82,9 @@ add_library(core STATIC
     DSP_HLE/G711Ucode.cpp
     DSP_HLE/GraphicsUcode.cpp
 
+    WideRomMatcher.cpp
+    widescreen/PokemonGen5.cpp
+    widescreen/Runtime.cpp
     NDSCart/CartCommon.cpp
     NDSCart/CartRetail.cpp
     NDSCart/CartRetailNAND.cpp
@@ -91,6 +101,7 @@ add_library(core STATIC
 
     sha1/sha1.c
     tiny-AES-c/aes.c
+    ShaderCache.cpp
     xxhash/xxhash.c
     xbrz/xbrz.cpp
     xbrz/xbrz.h
@@ -107,12 +118,21 @@ if (ENABLE_GDBSTUB)
     )
 endif()
 
-if (ENABLE_OGLRENDERER)
+if (ENABLE_OGLRENDERER OR ENABLE_VULKANRENDERER)
     add_subdirectory(OpenGL_shaders)
+endif()
+
+if (ENABLE_OGLRENDERER)
     target_sources(core PRIVATE
         GPU_OpenGL.cpp
+        GPU_OpenGL_Diagnostics.cpp
+        GLFinalFrameCapture.cpp
+        GPU_OpenGL_Widescreen.cpp
         GPU2D_OpenGL_CaptureAdapter.cpp
         GPU2D_OpenGL.cpp
+        GPU2D_OpenGL_Reuse.cpp
+        GPU2D_OpenGL_Diagnostics.cpp
+        GPU2D_OpenGL_Reconstruction.cpp
         GPU3D_OpenGL.cpp
         GPU3D_Compute.cpp
         GPU3D_TexcacheOpenGL.cpp
@@ -120,6 +140,157 @@ if (ENABLE_OGLRENDERER)
         OpenGLSupport.cpp)
 
     target_compile_definitions(core PUBLIC OGLRENDERER_ENABLED)
+endif()
+
+if (ENABLE_VULKANRENDERER)
+    if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        option(USE_SHADERC_COMBINED "Link the static shaderc compiler and SPIR-V backend" OFF)
+    endif()
+    if (WIN32 AND USE_VCPKG AND "vulkan" IN_LIST VCPKG_MANIFEST_FEATURES)
+        # Windows resolves the system loader at runtime, including on ARM64.
+        find_package(VulkanHeaders CONFIG REQUIRED)
+        get_target_property(Vulkan_INCLUDE_DIRS Vulkan::Headers INTERFACE_INCLUDE_DIRECTORIES)
+    else()
+        find_package(Vulkan REQUIRED)
+    endif()
+    find_package(PkgConfig REQUIRED)
+    set(shaderc_target PkgConfig::Shaderc)
+    if (USE_VCPKG AND "vulkan" IN_LIST VCPKG_MANIFEST_FEATURES)
+        # Get the cache version from the .pc file, but use the exported
+        # target for the compiler's transitive static dependencies.
+        pkg_check_modules(Shaderc REQUIRED shaderc)
+        find_package(unofficial-shaderc CONFIG REQUIRED)
+        set(shaderc_target unofficial::shaderc::shaderc)
+    elseif (MINGW AND BUILD_STATIC)
+        # MSYS2's shaderc_combined.pc omits the static compiler backends.
+        # Resolve the archives for both the pack generator and runtime compiler.
+        pkg_check_modules(Shaderc REQUIRED IMPORTED_TARGET shaderc_combined)
+        foreach(dep IN ITEMS glslang SPIRV-Tools-opt SPIRV-Tools)
+            find_library(Shaderc_${dep}_LIBRARY NAMES ${dep} HINTS ${Shaderc_LIBRARY_DIRS})
+            if (NOT Shaderc_${dep}_LIBRARY)
+                message(FATAL_ERROR "Static shaderc requires the ${dep} archive")
+            endif()
+            target_link_libraries(PkgConfig::Shaderc INTERFACE "${Shaderc_${dep}_LIBRARY}")
+        endforeach()
+    elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND USE_SHADERC_COMBINED)
+        # Ubuntu's combined archive needs the distribution's SPIR-V backend.
+        pkg_check_modules(Shaderc REQUIRED IMPORTED_TARGET shaderc_combined)
+        pkg_check_modules(Spirv REQUIRED IMPORTED_TARGET spirv)
+        target_link_libraries(PkgConfig::Shaderc INTERFACE SPIRV PkgConfig::Spirv)
+    else()
+        pkg_check_modules(Shaderc REQUIRED IMPORTED_TARGET shaderc)
+        if (CMAKE_SYSTEM_NAME STREQUAL "NetBSD")
+            # pkgsrc shaderc-2026.3nb2 leaves BitVector::Or unresolved. Only
+            # the static SPIRV-Tools archive exports it. Use it after shaderc
+            # for both the pack generator and the runtime compiler.
+            find_library(Shaderc_SPIRV_TOOLS_ARCHIVE NAMES libSPIRV-Tools.a
+                         HINTS ${Shaderc_LIBRARY_DIRS} REQUIRED)
+            target_link_libraries(PkgConfig::Shaderc INTERFACE "${Shaderc_SPIRV_TOOLS_ARCHIVE}")
+        endif()
+    endif()
+
+    # Native builds compile portable renderer programs once at build time.
+    # A cross build can run the generator through its CMake host emulator, or
+    # use the same source factories through the runtime compiler.
+    if (NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
+        add_executable(vulkan-shader-pack ../tools/vulkan-shader-pack.cpp VulkanShaderPrograms.cpp VulkanCuNNyShaders.cpp)
+        target_include_directories(vulkan-shader-pack PRIVATE ${Vulkan_INCLUDE_DIRS} "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}")
+        target_link_libraries(vulkan-shader-pack PRIVATE ${shaderc_target})
+        pkg_check_modules(VulkanShaderZstd QUIET IMPORTED_TARGET libzstd)
+        if (VulkanShaderZstd_FOUND)
+            target_link_libraries(core PRIVATE PkgConfig::VulkanShaderZstd)
+            target_link_libraries(vulkan-shader-pack PRIVATE PkgConfig::VulkanShaderZstd)
+            target_compile_definitions(vulkan-shader-pack PRIVATE MELONDS_PACK_ZSTD)
+            set_property(SOURCE VulkanSupport.cpp APPEND PROPERTY COMPILE_DEFINITIONS MELONDS_PACK_ZSTD)
+        endif()
+        add_dependencies(vulkan-shader-pack OpenGL_shaders)
+        set(shader_pack "${CMAKE_CURRENT_BINARY_DIR}/VulkanShaderPack.h")
+        add_custom_command(OUTPUT "${shader_pack}"
+            COMMAND vulkan-shader-pack "${shader_pack}.tmp"
+            COMMAND "${CMAKE_COMMAND}" -E rename "${shader_pack}.tmp" "${shader_pack}"
+            DEPENDS vulkan-shader-pack VERBATIM)
+        target_sources(core PRIVATE "${shader_pack}")
+        set_property(SOURCE VulkanSupport.cpp APPEND PROPERTY COMPILE_DEFINITIONS MELONDS_VULKAN_SHADER_PACK)
+    endif()
+
+    target_sources(core PRIVATE
+        GPU3D_Vulkan.cpp
+        GPU3D_VulkanReconstruction.cpp
+        GPU_VulkanScanout.cpp
+        GPU_Vulkan_Widescreen.cpp
+        VulkanFinalUpscale.cpp
+        VulkanHybridCompositor.cpp
+        VulkanTextureModelWorkspace.cpp
+        VulkanTextureMipWorkspace.cpp
+        VulkanTextureScaler.cpp
+        VulkanShaderPrograms.cpp
+        VulkanNNEDI3.cpp
+        VulkanArtCNN.cpp
+        VulkanArtCNNShaders.cpp
+        VulkanCuNNy.cpp
+        VulkanCuNNyShaders.cpp
+        VulkanNativeReconstruction.cpp
+        VulkanUpscaleShaders.cpp
+        VulkanOBJSources.cpp
+        VulkanResolvedOBJ.cpp
+        VulkanArtworkFilter.cpp
+        VulkanOBJReconstruction.cpp
+        VulkanMaskedEdgeSmoothing.cpp
+        VulkanArtworkPreparation.cpp
+        VulkanArtworkMask.cpp
+        VulkanNativeLayerUpscale.cpp
+        VulkanNativeLayerResolve.cpp
+        VulkanNativeLayerModel.cpp
+        VulkanNative3DResolve.cpp
+        VulkanBGModelWorkspace.cpp
+        VulkanBGReconstruction.cpp
+        VulkanBitmapSources.cpp
+        VulkanScanoutPass.cpp
+        VulkanMoviePresentation.cpp
+        VulkanWidePresentation.cpp
+        VulkanWideCapture.cpp
+        VulkanWindowCompositor.cpp
+        VulkanWindowHistory.cpp
+        VulkanWindowPresenter.cpp
+        VulkanSupport.cpp)
+    target_include_directories(core SYSTEM PUBLIC ${Vulkan_INCLUDE_DIRS})
+    if (WIN32)
+        # The frontend must start even on machines without a Vulkan runtime.
+        target_link_libraries(core PRIVATE dwmapi)
+    else()
+        target_link_libraries(core PRIVATE Vulkan::Vulkan)
+    endif()
+
+    if (WIN32 AND shaderc_target STREQUAL "PkgConfig::Shaderc" AND "shaderc_shared" IN_LIST Shaderc_LIBRARIES)
+        # Keep the build-time generator linked normally. Stage the matching
+        # optional compiler beside the executables, including the test runner.
+        find_file(Shaderc_DLL NAMES libshaderc_shared.dll shaderc_shared.dll
+            HINTS "${Shaderc_PREFIX}/bin" "${Shaderc_LIBDIR}/../bin")
+        if (NOT Shaderc_DLL)
+            message(FATAL_ERROR "Cannot locate the shaderc_shared runtime DLL")
+        endif()
+        get_filename_component(shaderc_dll_name "${Shaderc_DLL}" NAME)
+        target_include_directories(core SYSTEM PRIVATE ${Shaderc_INCLUDE_DIRS})
+        set_property(SOURCE VulkanSupport.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+            "MELONDS_SHADERC_DLL=L\"${shaderc_dll_name}\"")
+        set(shaderc_stage_dir "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
+        if (CMAKE_CONFIGURATION_TYPES)
+            string(APPEND shaderc_stage_dir "/$<CONFIG>")
+        endif()
+        add_custom_target(stage-shaderc
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${shaderc_stage_dir}"
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${Shaderc_DLL}" "${shaderc_stage_dir}"
+            VERBATIM)
+        add_dependencies(core stage-shaderc)
+        if (TARGET vulkan-shader-pack)
+            add_dependencies(vulkan-shader-pack stage-shaderc)
+        endif()
+    else()
+        target_link_libraries(core PRIVATE ${shaderc_target})
+    endif()
+    set_property(SOURCE VulkanSupport.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+        "MELONDS_SHADERC_VERSION=\"${Shaderc_VERSION}\"")
+    target_compile_definitions(core PUBLIC VULKANRENDERER_ENABLED)
 endif()
 
 if (ENABLE_JIT)

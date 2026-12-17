@@ -534,6 +534,7 @@ void ARMJIT::CompileBlock(ARM* cpu) noexcept
     bool thumb = cpu->CPSR & 0x20;
 
     u32 blockAddr = cpu->R[15] - (thumb ? 2 : 4);
+    const auto* hooks = thumb && cpu->Num == 0 ? cpu->NDS.AREngine.GetThumbHooks(cpu->NDS.MainRAMMask) : nullptr;
 
     u32 localAddr = LocaliseCodeAddress(cpu->Num, blockAddr);
     if (!localAddr)
@@ -777,7 +778,8 @@ void ARMJIT::CompileBlock(ARM* cpu) noexcept
                         JIT_DEBUGPRINT("found %s idle loop %d in block %08x\n", thumb ? "thumb" : "arm", cpu->Num, blockAddr);
                     }
                 }
-                else if (hasBranched && !isBackJump && i + 1 < MaxBlockSize)
+                else if (hasBranched && !isBackJump && i + 1 < MaxBlockSize &&
+                         !(hooks && hooks->Contains(target)))
                 {
                     if (link)
                     {
@@ -819,7 +821,8 @@ void ARMJIT::CompileBlock(ARM* cpu) noexcept
         bool secondaryFlagReadCond = !canCompile || (instrs[i - 1].BranchFlags & (branch_FollowCondTaken | branch_FollowCondNotTaken));
         if (instrs[i - 1].Info.ReadFlags != 0 || secondaryFlagReadCond)
             FloodFillSetFlags(instrs, i - 2, !secondaryFlagReadCond ? instrs[i - 1].Info.ReadFlags : 0xF);
-    } while(!instrs[i - 1].Info.EndBlock && i < MaxBlockSize && !cpu->Halted && (!cpu->IRQ || (cpu->CPSR & 0x80)));
+    } while(!instrs[i - 1].Info.EndBlock && i < MaxBlockSize && !cpu->Halted &&
+            !(hooks && hooks->Contains(nextInstrAddr[0])) && (!cpu->IRQ || (cpu->CPSR & 0x80)));
 
     if (numLiterals)
     {

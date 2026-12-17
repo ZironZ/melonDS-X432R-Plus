@@ -30,6 +30,8 @@
 #include <QSemaphore>
 #include <QMutex>
 #include <QTemporaryFile>
+#include <QSaveFile>
+#include <QFileInfo>
 #include <SDL_loadso.h>
 
 #include "Platform.h"
@@ -163,6 +165,17 @@ std::string GetLocalFilePath(const std::string& filename)
 FileHandle* OpenLocalFile(const std::string& path, FileMode mode)
 {
     return OpenFile(GetLocalFilePath(path), mode);
+}
+
+bool WriteLocalFileAtomically(const std::string& name, const void* data, size_t length)
+{
+    if (emuDirectory.isEmpty()) return false;
+    const QString path = QString::fromStdString(GetLocalFilePath(name));
+    if (!QDir().mkpath(QFileInfo(path).absolutePath())) return false;
+    QSaveFile file(path);
+    return file.open(QIODevice::WriteOnly) &&
+        file.write(static_cast<const char*>(data), length) == static_cast<qint64>(length) &&
+        file.commit();
 }
 
 bool CloseFile(FileHandle* file)

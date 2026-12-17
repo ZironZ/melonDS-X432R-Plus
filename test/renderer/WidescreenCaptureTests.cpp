@@ -43,14 +43,9 @@ int main(int argc, char** argv)
         return reinterpret_cast<void*>(QOpenGLContext::currentContext()->getProcAddress(name));
     }), "load GL");
     QOpenGLShaderProgram program;
-    Check(program.addShaderFromSourceCode(QOpenGLShader::Vertex, R"(#version 140
-        smooth out vec3 fTexcoord;
-        void main() {
-            vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
-            fTexcoord = vec3(p, 0);
-            gl_Position = vec4(p * 2 - 1, 0, 1);
-        })"), "vertex shader");
+    Check(program.addShaderFromSourceFile(QOpenGLShader::Vertex, FINAL_PASS_VERTEX_SHADER), "production vertex shader");
     Check(program.addShaderFromSourceCode(QOpenGLShader::Fragment, kWidePresentationFS), "production fragment shader");
+    program.bindAttributeLocation("vPosition", 0);
     glBindFragDataLocation(program.programId(), 0, "oTopColor");
     glBindFragDataLocation(program.programId(), 1, "oBottomColor");
     Check(program.link(), "link shader");
@@ -60,6 +55,13 @@ int main(int argc, char** argv)
     GLuint vao, ubo, windowUbo, fbo, textures[4];
     glGenVertexArrays(1, &vao);
     glBindVertexArray(vao);
+    constexpr float positions[] = {-1, -1, 3, -1, -1, 3};
+    GLuint vertices;
+    glGenBuffers(1, &vertices);
+    glBindBuffer(GL_ARRAY_BUFFER, vertices);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(positions), positions, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+    glEnableVertexAttribArray(0);
     glGenBuffers(1, &ubo);
     glBindBuffer(GL_UNIFORM_BUFFER, ubo);
     glBindBufferBase(GL_UNIFORM_BUFFER, 0, ubo);
@@ -166,6 +168,7 @@ int main(int argc, char** argv)
     glDeleteFramebuffers(1, &fbo);
     glDeleteBuffers(1, &ubo);
     glDeleteBuffers(1, &windowUbo);
+    glDeleteBuffers(1, &vertices);
     glDeleteVertexArrays(1, &vao);
     std::puts("Widescreen capture presentation passed.");
 }

@@ -199,7 +199,8 @@ POLICY_TEST(MipChainPackingPreservesPerLevelPolicyAndPreview)
                 ConvertRGBA8BufferToOutput<outputFmt_BGRA8>(2, 2, source.data(), reference.data(), false, level.RepackPolicy);
                 break;
             }
-            CHECK(level.Packed == reference);
+            CHECK(level.UploadPixels() == reference);
+            CHECK((level.UploadPixels().data() == level.PreviewRGBA8.data()) == (format == outputFmt_RGBA8));
             CHECK(level.PreviewRGBA8 == source);
         }
     }

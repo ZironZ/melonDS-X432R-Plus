@@ -8,8 +8,20 @@
 
 #include "PolicyTestHarness.h"
 #include "WholeSceneCapturePolicy.h"
+#include "DisplayCaptureLayout.h"
 
 using namespace melonDS;
+
+POLICY_TEST(FinalNativeCaptureSourceEligibilityPreservesGLRule)
+{
+    for(u32 size=0;size<4;++size)for(u32 mode=0;mode<4;++mode)
+    for(u32 eva:{0u,1u,16u,31u})for(u32 evb:{0u,1u,16u,31u})for(u32 direct:{0u,1u})
+    {
+        const u32 control=(size<<20)|(mode<<29)|(direct<<24)|eva|(evb<<8)|(3u<<18)|(2u<<16);
+        const bool original=size==3&&(mode==0||((mode==2||mode==3)&&std::min(eva,16u)>0&&std::min(evb,16u)==0));
+        CHECK_EQ(DisplayCaptureLayout::IsFullSourceAOnly(control),original);
+    }
+}
 
 namespace
 {

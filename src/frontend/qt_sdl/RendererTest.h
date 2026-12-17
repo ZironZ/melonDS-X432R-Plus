@@ -9,14 +9,19 @@
 #include <QString>
 #include <QStringList>
 #include <QVector>
+#include <QImage>
 
 #include <atomic>
 #include <vector>
 
 #include "RendererDebug.h"
+#include "LCDRouteShadow.h"
+#include <QFile>
+#include <memory>
 #include "RendererTestEnvironment.h"
 
 class EmuInstance;
+namespace melonDS { struct RendererSettings; }
 
 // One scheduled input step of a renderer replay test. Touch/key changes are
 // applied at the start of the step's first frame, before that frame's input
@@ -57,6 +62,8 @@ struct RendererTestFrameCapture
     qulonglong frame = 0;
     bool finalTop = false;
     bool finalBottom = false;
+    bool window = false;
+    QImage windowImage;
     QVector<melonDS::WholeScene2DDebugView> debugViews;
     QVector<QString> debugViewNames;
 
@@ -125,6 +132,8 @@ public:
 
     QString romPath() const { return rom; }
     bool failed() const { return runFailed; }
+    void applyVulkanScreenFixture(melonDS::RendererSettings& settings) const;
+    melonDS::LCDRouteShadow* lcdRouteShadow() const { return routeShadow.get(); }
     bool deterministicRTC() const { return environment.deterministicRTC(); }
     QDateTime bootRTCSeed() const { return environment.fixedDateTime; }
     void recordHostRTCWrite() { hostRTCWrites.fetch_add(1, std::memory_order_relaxed); }
@@ -149,6 +158,7 @@ private slots:
 private:
     explicit RendererTestRunner(QObject* parent = nullptr);
 
+    void armPausedReplay();
     bool advanceStep(EmuInstance* inst);
     RendererTestFrameCapture* captureForFrame(qulonglong frame);
     void armExactFrameCapture(EmuInstance* inst, qulonglong frame);
@@ -172,8 +182,15 @@ private:
     std::atomic<melonDS::u64> observedProbeReadbacks { 0 };
     std::atomic<melonDS::u64> environmentFramesChecked { 0 };
     std::atomic_bool environmentViolation { false };
+    QJsonObject vulkanScreenFixture;
     int warmupFrames = 0;
     bool captureWholeSceneCsv = true;
+    std::unique_ptr<melonDS::LCDRouteShadow> routeShadow;
+    bool traceLCDRoutes = false;
+    QFile hybridFile;
+    void writeHybridDemand(qulonglong frame);
+    QFile routeFile;
+    void writeLCDRoutes(qulonglong frame);
     bool rollingDumpAtEnd = false;
     bool profileDebugReads = false;
     bool testDebugFrameHandoff = false;

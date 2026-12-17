@@ -21,6 +21,11 @@ struct TexcacheMipLevel
         : Width(width), Height(height), RepackPolicy(repackPolicy)
     {}
 
+    const std::vector<u32>& UploadPixels() const
+    {
+        return Packed.empty() ? PreviewRGBA8 : Packed;
+    }
+
     std::vector<u32> PreviewRGBA8;
     std::vector<u32> Packed;
     u32 Width;
@@ -140,10 +145,11 @@ inline void TextureMipPadTransparentRGB(u32 width, u32 height, u32* data, bool q
         PadTransparentTextureRGBFast(width, height, data);
 }
 
-inline void TextureMipApplyBinaryAlphaCutout(std::vector<u32>& level)
+inline void TextureMipApplyBinaryAlphaCutout(u32* level,size_t count)
 {
-    for (u32& color : level)
+    for (size_t i=0;i<count;++i)
     {
+        u32& color=level[i];
         if ((color >> 24) >= 128)
             color |= 0xFF000000;
         else
@@ -151,29 +157,39 @@ inline void TextureMipApplyBinaryAlphaCutout(std::vector<u32>& level)
     }
 }
 
-inline void TextureMipPackLevels(TexcacheMipChain& chain, int outputFmt)
+inline void TextureMipApplyBinaryAlphaCutout(std::vector<u32>& level)
+{
+    TextureMipApplyBinaryAlphaCutout(level.data(),level.size());
+}
+
+inline void TextureMipPackLevels(TexcacheMipChain& chain, int outputFmt, bool uniform = false)
 {
     for (auto& level : chain.Levels)
     {
-        level.Packed.resize(static_cast<size_t>(level.Width) * static_cast<size_t>(level.Height));
+        if (outputFmt == outputFmt_RGBA8)
+        {
+            // The mip builder has already produced the exact upload bytes.
+            level.Packed.clear();
+            continue;
+        }
+        const u32 width = uniform ? 1 : level.Width;
+        const u32 height = uniform ? 1 : level.Height;
+        level.Packed.resize(size_t(width) * height);
         switch (outputFmt)
         {
         case outputFmt_RGB6A5:
-            ConvertRGBA8BufferToOutputLUT<outputFmt_RGB6A5>(level.Width, level.Height,
+            ConvertRGBA8BufferToOutputLUT<outputFmt_RGB6A5>(width, height,
                                                          level.PreviewRGBA8.data(), level.Packed.data(),
                                                          false, level.RepackPolicy);
             break;
-        case outputFmt_RGBA8:
-            ConvertRGBA8BufferToOutputLUT<outputFmt_RGBA8>(level.Width, level.Height,
-                                                        level.PreviewRGBA8.data(), level.Packed.data(), false,
-                                                        level.RepackPolicy);
-            break;
         case outputFmt_BGRA8:
-            ConvertRGBA8BufferToOutputLUT<outputFmt_BGRA8>(level.Width, level.Height,
+            ConvertRGBA8BufferToOutputLUT<outputFmt_BGRA8>(width, height,
                                                         level.PreviewRGBA8.data(), level.Packed.data(), false,
                                                         level.RepackPolicy);
             break;
         }
+        if (uniform)
+            level.Packed.resize(size_t(level.Width) * level.Height, level.Packed.front());
     }
 }
 
@@ -466,6 +482,25 @@ inline void TextureMipBuildBinaryAlphaLevel(u32 srcWidth,
     {
         for (u32 x = 0; x < dstWidth; x++)
         {
+            // Equal alpha makes the weighted RGB average identical to the
+            // four-color mean, including the all-transparent fallback. Two
+            // 16-bit lanes hold four byte samples plus the rounding bias.
+            if (!useImprovedMipColors && srcWidth == dstWidth * 2 && srcHeight == dstHeight * 2)
+            {
+                const u32* p = srcLevel.data() + size_t(y * 2) * srcWidth + x * 2;
+                const u32 a = p[0], b = p[1], c = p[srcWidth], d = p[srcWidth + 1];
+                if ((((a ^ b) | (a ^ c) | (a ^ d)) >> 24) == 0)
+                {
+                    constexpr u32 rb = 0x00FF00FF;
+                    const u32 rbSum = (a & rb) + (b & rb) + (c & rb) + (d & rb) + 0x00020002;
+                    const u32 gSum = (a & 0xFF00) + (b & 0xFF00) + (c & 0xFF00) + (d & 0xFF00) + 0x200;
+                    const size_t index = size_t(y) * dstWidth + x;
+                    avgAlpha[index] = float(a >> 24);
+                    dstLevel[index] = (a & 0xFF000000) | ((rbSum >> 2) & rb) | ((gSum >> 2) & 0xFF00);
+                    ++alphaHistogram[a >> 24];
+                    continue;
+                }
+            }
             // Four byte-valued samples sum to at most 1020, or 260100 for
             // alpha-weighted RGB. These integers were also exact in float;
             // defer conversion until division without changing the averages.
@@ -668,6 +703,12 @@ void TextureMipBuildAlphaAwareChain(TexcacheMipChain& chain,
         TextureMipApplyIslandAwareFringe(scaledWidth, scaledHeight, chain.Levels.back().PreviewRGBA8, islandLabels.back());
     }
 
+    // Uniform transparent input keeps its hidden RGB through averaging,
+    // coverage correction and padding. Island-aware fringe rules differ.
+    const auto& top = topLevel.PreviewRGBA8;
+    const bool flat = !useImprovedMipColors && !top.empty() && !(top.front() >> 24) &&
+        std::all_of(top.begin(), top.end(), [first = top.front()](u32 c) { return c == first; });
+
     size_t mipLevelLimit = static_cast<size_t>(-1);
     if (texLoader.UseNativeMipFloor() && effectiveScaleFactor > 1)
     {
@@ -689,6 +730,11 @@ void TextureMipBuildAlphaAwareChain(TexcacheMipChain& chain,
             break;
 
         auto& nextLevel = chain.AddLevel(nextWidth, nextHeight, repackPolicy);
+        if (flat)
+        {
+            nextLevel.PreviewRGBA8.assign(size_t(nextWidth) * nextHeight, mipRGBA8[0]);
+            continue;
+        }
         if (useImprovedMipColors)
             islandLabels.emplace_back();
         TextureMipBuildBinaryAlphaLevel(
@@ -704,7 +750,7 @@ void TextureMipBuildAlphaAwareChain(TexcacheMipChain& chain,
             texLoader.UseQualityAlphaHandling());
     }
 
-    TextureMipPackLevels(chain, outputFmt);
+    TextureMipPackLevels(chain, outputFmt, flat);
 }
 
 }

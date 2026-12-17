@@ -457,7 +457,7 @@ void NDS::Reset()
     else
     {
         ARM9ClockShift = 1;
-        MainRAMMask = 0x3FFFFF;
+        MainRAMMask = AREngine.ConfiguredDSRAMMask();
     }
     // has to be called before InitTimings
     // otherwise some PU settings are completely
@@ -625,11 +625,13 @@ u32 NDS::GetSavestateConfig()
 
     if (ConsoleType == 1)
         ret |= SC_Console_DSi;
+    else if (MainRAMMask == WideGamePatches::ExpandedDSRAMMask)
+        ret |= SC_NDS_WideMapRAM;
 
     return ret;
 }
 
-bool NDS::DoSavestate(Savestate* file)
+bool NDS::DoSavestate(Savestate* file, SavestateConfigMismatch* mismatch)
 {
     file->Section("NDSG");
 
@@ -640,10 +642,12 @@ bool NDS::DoSavestate(Savestate* file)
     }
     else
     {
-        u32 config_chk;
+        u32 config_chk = 0;
         file->Var32(&config_chk);
+        if (file->Error) return false;
         if (config_chk != config)
         {
+            if (mismatch) *mismatch = {config, config_chk};
             Log(LogLevel::Error, "savestate: Expected config word %08X, got %08X. cannot load.\n", config, config_chk);
             return false;
         }
@@ -1636,6 +1640,11 @@ void NDS::NocashPrint(u32 ncpu, u32 addr, bool appendNewline)
 
 void NDS::MonitorARM9Jump(u32 addr)
 {
+    if (ARM9.CPSR & 0x20)
+    {
+        const auto* hooks = AREngine.GetThumbHooks(MainRAMMask);
+        if (hooks && hooks->Contains(addr)) AREngine.OnThumbEntry(addr);
+    }
     // checkme: can the entrypoint addr be THUMB?
     // also TODO: make it work in DSi mode
 
@@ -2233,7 +2242,7 @@ void NDS::ARM9Write16(u32 addr, u16 val)
         case 0x00200000: GPU.SyncVRAM_BBG(addr, true); GPU.WriteVRAM_BBG<u16>(addr, val); return;
         case 0x00400000: GPU.SyncVRAM_AOBJ(addr, true); GPU.WriteVRAM_AOBJ<u16>(addr, val); return;
         case 0x00600000: GPU.SyncVRAM_BOBJ(addr, true); GPU.WriteVRAM_BOBJ<u16>(addr, val); return;
-        default: GPU.SyncVRAM_LCDC(addr, true); GPU.WriteVRAM_LCDC<u16>(addr, val); return;
+        default: GPU.SyncVRAM_LCDC(addr, true, sizeof(u16)); GPU.WriteVRAM_LCDC<u16>(addr, val); return;
         }
 
     case 0x07000000:
@@ -2293,7 +2302,7 @@ void NDS::ARM9Write32(u32 addr, u32 val)
         case 0x00200000: GPU.SyncVRAM_BBG(addr, true); GPU.WriteVRAM_BBG<u32>(addr, val); return;
         case 0x00400000: GPU.SyncVRAM_AOBJ(addr, true); GPU.WriteVRAM_AOBJ<u32>(addr, val); return;
         case 0x00600000: GPU.SyncVRAM_BOBJ(addr, true); GPU.WriteVRAM_BOBJ<u32>(addr, val); return;
-        default: GPU.SyncVRAM_LCDC(addr, true); GPU.WriteVRAM_LCDC<u32>(addr, val); return;
+        default: GPU.SyncVRAM_LCDC(addr, true, sizeof(u32)); GPU.WriteVRAM_LCDC<u32>(addr, val); return;
         }
 
     case 0x07000000:

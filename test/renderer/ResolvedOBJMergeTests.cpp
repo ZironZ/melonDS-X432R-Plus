@@ -35,15 +35,19 @@ void RunResolvedOBJMergeTests()
     shader.setUniformValue("SemanticOBJLayerTex", 0);
     shader.setUniformValue("OrdinaryPresentationTex", 1);
     shader.setUniformValue("NativeOrdinaryOBJLayerTex", 2);
-    shader.setUniformValue("uScaleFactor", 4);
-    auto texture = [&](int size, bool array, const unsigned char* data) {
+    constexpr int scale = 4;
+    shader.setUniformValue("uScaleFactor", scale);
+    // The production shader derives the artwork scale from its width / 256.
+    // Only the first eight rows are sampled by this fixture.
+    constexpr int presentationWidth = 256 * scale;
+    auto texture = [&](int width, int height, bool array, const unsigned char* data) {
         GLuint id; gl->glGenTextures(1, &id);
         GLenum target = array ? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D;
         gl->glBindTexture(target, id);
         gl->glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         gl->glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        if (array) gl->glTexImage3D(target, 0, GL_RGBA8, size, size, 3, 0, GL_RGBA, GL_UNSIGNED_BYTE, data);
-        else gl->glTexImage2D(target, 0, GL_RGBA8, size, size, 0, GL_RGBA, GL_UNSIGNED_BYTE, data);
+        if (array) gl->glTexImage3D(target, 0, GL_RGBA8, width, height, 3, 0, GL_RGBA, GL_UNSIGNED_BYTE, data);
+        else gl->glTexImage2D(target, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, data);
         return id;
     };
     GLuint fb, vao; gl->glGenFramebuffers(1, &fb); gl->glGenVertexArrays(1, &vao);
@@ -53,7 +57,7 @@ void RunResolvedOBJMergeTests()
     std::array<GLenum, 3> attachments;
     for (int i = 0; i < 3; i++)
     {
-        outputs[i] = texture(8, false, nullptr);
+        outputs[i] = texture(8, 8, false, nullptr);
         int location = gl->glGetFragDataLocation(shader.programId(), names[i]);
         Check(location >= 0 && location < 3, "merge output location");
         attachments[i] = GL_COLOR_ATTACHMENT0 + location;
@@ -63,11 +67,11 @@ void RunResolvedOBJMergeTests()
     gl->glDrawBuffers(3, buffers);
     Check(gl->glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "merge framebuffer");
     gl->glViewport(0, 0, 8, 8);
-    for (int scenario = 0; scenario < 21; scenario++)
+    for (int scenario = 0; scenario < 25; scenario++)
     {
         std::array<unsigned char, 2*2*4*3> native {};
         std::array<unsigned char, 8*8*4*3> semantic {};
-        std::array<unsigned char, 8*8*4> presentation {};
+        std::array<unsigned char, presentationWidth*8*4> presentation {};
         for (int x = 0; x < 2; x++)
         {
             native[x*4+3] = 255;
@@ -88,16 +92,28 @@ void RunResolvedOBJMergeTests()
             native[16] = native[20] = 1; // mode-1 material
             native[34] = native[38] = 51; // one unambiguous sprite
             if (scenario == 14) native[20] = 0; // mixed material
-            if (scenario == 15) native[38] = 52; // different special sprite
+            if (scenario == 15) native[38] = 53; // intervening order is unknown
             if (scenario == 16) native[23] = 1; // different priority
             if (scenario == 17) native[16] = native[20] = 2; // bitmap alpha
             if (scenario == 18) native[21] = 255; // mosaic
             if (scenario == 19) native[22] = 255; // OBJ window
             if (scenario == 20) native[37] = 255; // affine
+            if (scenario == 21) native[38] = 52; // adjacent mode-1 pieces
+            if (scenario == 22) native[34] = 52; // frontmost encountered last
+            if (scenario >= 23)
+            {
+                native[15] = 255;
+                native[28] = 1;
+                native[31] = 2;
+                native[44] = 255;
+                native[46] = scenario == 23 ? 52 : 53;
+                native[38] = 53; // middle ID arrives last or is missing
+            }
         }
         for (int i = 0; i < 64; i++)
         {
-            presentation[i*4] = 80; presentation[i*4+3] = scenario == 9 || scenario == 13 ? 1 : 81;
+            const int pixel = (i / 8 * presentationWidth + i % 8) * 4;
+            presentation[pixel] = 80; presentation[pixel+3] = scenario == 9 || scenario == 13 ? 1 : 81;
             if (scenario == 10 || scenario == 11)
             {
                 semantic[i*4] = 120; semantic[i*4+3] = 255;
@@ -107,7 +123,9 @@ void RunResolvedOBJMergeTests()
                 semantic[512+i*4+2] = 3;
             }
         }
-        GLuint inputs[] = {texture(8, true, semantic.data()), texture(8, false, presentation.data()), texture(2, true, native.data())};
+        GLuint inputs[] = {texture(8, 8, true, semantic.data()),
+                           texture(presentationWidth, 8, false, presentation.data()),
+                           texture(2, 2, true, native.data())};
         for (int i = 0; i < 3; i++)
         { gl->glActiveTexture(GL_TEXTURE0+i); gl->glBindTexture(i == 1 ? GL_TEXTURE_2D : GL_TEXTURE_2D_ARRAY, inputs[i]); }
         gl->glDrawArrays(GL_TRIANGLES, 0, 3);
@@ -126,7 +144,7 @@ void RunResolvedOBJMergeTests()
             Check(result[0][0] == 80 && result[1][0] == 1 && result[1][3] == 1 && result[2][2] == 3, "preserve existing ordinary winner semantics");
         else if (scenario == 11)
             Check(result[0][0] == 120 && result[2][0] == 255 && result[2][1] == 255 && result[2][2] == 3, "preserve existing affine winner");
-        else if (scenario == 12 || scenario == 13)
+        else if (scenario == 12 || scenario == 13 || (scenario >= 21 && scenario <= 23))
         {
             Check(result[0][0] == 80 && result[0][3] == 255,
                   "semi-transparent sprite admits reconstructed exterior");
@@ -142,5 +160,5 @@ void RunResolvedOBJMergeTests()
         gl->glDeleteTextures(3, inputs);
     }
     gl->glDeleteTextures(3, outputs.data()); gl->glDeleteFramebuffers(1, &fb); gl->glDeleteVertexArrays(1, &vao);
-    std::puts("21 resolved OBJ merge cases passed");
+    std::puts("25 resolved OBJ merge cases passed");
 }

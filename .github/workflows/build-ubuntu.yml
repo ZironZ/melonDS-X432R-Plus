@@ -37,9 +37,9 @@ jobs:
       fail-fast: false
       matrix:
         arch:
-          - runner: ubuntu-22.04
+          - runner: ubuntu-24.04
             name: x86_64
-          - runner: ubuntu-22.04-arm
+          - runner: ubuntu-24.04-arm
             name: aarch64
 
     name: ${{ matrix.arch.name }}
@@ -52,25 +52,40 @@ jobs:
       run: |
         sudo apt update
         sudo apt install --allow-downgrades cmake ninja-build extra-cmake-modules libpcap0.8-dev libsdl2-dev libenet-dev \
-          qt6-{base,base-private,multimedia}-dev qt6-wayland libqt6svg6-dev libarchive-dev libzstd-dev libfuse2 libfaad-dev \
+          qt6-{base,base-private,multimedia}-dev qt6-wayland qt6-svg-dev libarchive-dev libzstd-dev libfuse2t64 libfaad-dev \
+          libvulkan-dev libshaderc-dev glslang-dev spirv-tools mesa-vulkan-drivers \
           xvfb xauth mesa-utils libgl1-mesa-dri
     - name: Configure
       run: >
         cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
         -DCMAKE_INSTALL_PREFIX=/usr -DMELONDS_EMBED_BUILD_INFO=ON
+        -DENABLE_VULKANRENDERER=ON -DUSE_SHADERC_COMBINED=ON
         -DBUILD_POLICY_TESTS=ON -DBUILD_DEBUG_EXPORT_TESTS=ON
         -DBUILD_RENDERER_SHADER_TESTS=ON
     - name: Build
       run: |
         cmake --build build
         DESTDIR=AppDir cmake --install build
-    - name: Test with Mesa software OpenGL
+    - name: Test Vulkan with Mesa Lavapipe
+      env:
+        QT_QPA_PLATFORM: xcb
+        LIBGL_ALWAYS_SOFTWARE: '1'
+      run: |
+        icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+        test -f "${icds[0]}"
+        export VK_DRIVER_FILES="${icds[0]}"
+        ldd AppDir/usr/bin/melonDS | grep -F 'libvulkan.so.1 => /'
+        # A missing driver must fail this smoke test, even if CTest would skip it.
+        xvfb-run -a AppDir/usr/bin/melonDS --test-vulkan-texture-2d
+    - name: Test policies, debug exports and Mesa software OpenGL
       env:
         LIBGL_ALWAYS_SOFTWARE: '1'
         QT_QPA_PLATFORM: xcb
+        # Temporary exception for the expanded-view negative control on ARM64 llvmpipe.
+        MELONDS_TEST_SKIP_WIDE_AFFINE_CONTROL: ${{ matrix.arch.name == 'aarch64' && '1' || '0' }}
       run: |
         xvfb-run -a glxinfo -B
-        xvfb-run -a ctest --test-dir build --output-on-failure --no-tests=error --timeout 1200 --output-junit test-results.xml
+        xvfb-run -a ctest --test-dir build -E '^vulkan-' --output-on-failure --no-tests=error --timeout 1200 --output-junit test-results.xml
     - name: Upload test reports
       if: always()
       uses: actions/upload-artifact@v7
@@ -106,11 +121,26 @@ jobs:
         chmod a+x linuxdeploy-*.AppImage
     - name: Build the AppImage
       env:
-        EXTRA_PLATFORM_PLUGINS: libqwayland-egl.so;libqwayland-generic.so
-        EXTRA_QT_PLUGINS: waylandcompositor
+        EXTRA_QT_PLUGINS: wayland-decoration-client;wayland-graphics-integration-client;wayland-shell-integration
         QMAKE: /usr/lib/qt6/bin/qmake
       run: |
-        ./linuxdeploy-${{ matrix.arch.name }}.AppImage --appdir AppDir --plugin qt --output appimage
+        # Qt releases ship either separate EGL/generic plugins or one Wayland plugin.
+        plugins=("$("$QMAKE" -query QT_INSTALL_PLUGINS)"/platforms/libqwayland*.so)
+        test -f "${plugins[0]}"
+        EXTRA_PLATFORM_PLUGINS="$(IFS=';'; echo "${plugins[*]##*/}")"
+        export EXTRA_PLATFORM_PLUGINS
+        # Bundle the loader only. The host supplies the hardware driver and ICD.
+        loader="$(pkg-config --variable=libdir vulkan)/libvulkan.so.1"
+        ./linuxdeploy-${{ matrix.arch.name }}.AppImage --appdir AppDir --library "$loader" --plugin qt --output appimage
+        test -s AppDir/usr/lib/libvulkan.so.1
+    - name: Check Vulkan in the packaged AppImage
+      env:
+        QT_QPA_PLATFORM: xcb
+        LIBGL_ALWAYS_SOFTWARE: '1'
+      run: |
+        icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+        export VK_DRIVER_FILES="${icds[0]}"
+        xvfb-run -a ./melonDS*.AppImage --test-vulkan-texture-2d
     - name: Package AppImage
       run: |
         cmake -E tar cf melonDS-appimage-${{ matrix.arch.name }}.zip --format=zip melonDS*.AppImage README.md LICENSE

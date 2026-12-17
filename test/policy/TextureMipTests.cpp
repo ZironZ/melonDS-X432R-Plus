@@ -2,11 +2,44 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "PolicyTestHarness.h"
 #include "GPU3D_TexcacheMip.h"
+#include "GPU3D_TextureMipPolicy.h"
 
 #include <cstring>
 #include <limits>
 
 using namespace melonDS;
+
+POLICY_TEST(TextureSourceMipsUsePowerOfTwoNativeSourceLevels)
+{
+    for(u32 scale:{0u,1u,2u,3u,4u,5u,8u})for(bool requested:{false,true})for(bool filtered:{false,true})
+        CHECK(TextureSourceMipScalingEnabled(requested,filtered,scale)==
+            (requested&&filtered&&(scale==2||scale==4||scale==8)));
+}
+
+POLICY_TEST(TextureMipDepthPolicyMatchesGLAndAccountsForEveryRetainedLevel)
+{
+    CHECK(TextureMipmapLevelCount(8,8,1)==4);
+    CHECK(TextureMipmapTexels(8,8,4)==85);
+    CHECK(TextureMipmapLevelCount(8,8,8)==1);
+    CHECK(TextureMipmapLevelCount(16,64,8)==2);
+    CHECK(TextureMipmapLevelCount(16,64,32)==1);
+    CHECK(TextureMipmapLevelCount(1,16,1)==5);
+    CHECK(TextureMipmapTexels(1,16,5)==31);
+    CHECK(TextureNativeMipmapLevelCount(256,256,2,1)==2);
+    CHECK(TextureNativeMipmapLevelCount(256,256,3,1)==2);
+    CHECK(TextureNativeMipmapLevelCount(256,256,4,1)==3);
+    CHECK(TextureNativeMipmapLevelCount(16,16,4,16)==1);
+    for(u32 width:{1u,8u,16u,64u,1024u})for(u32 height:{1u,8u,32u,256u})
+        for(u32 minimum:{1u,8u,16u,32u})
+        {
+            u32 levels=1,w=width,h=height,texels=w*h;
+            while(w>1||h>1){u32 nw=w>1?w/2:1,nh=h>1?h/2:1;
+                if(minimum>1&&(nw<minimum||nh<minimum))break;
+                w=nw;h=nh;++levels;texels+=w*h;}
+            CHECK(TextureMipmapLevelCount(width,height,minimum)==levels);
+            CHECK(TextureMipmapTexels(width,height,levels)==texels);
+        }
+}
 
 POLICY_TEST(TextureMipChannelRoundingMatchesHalfwayBoundaries)
 {
@@ -42,6 +75,27 @@ POLICY_TEST(TextureMipChannelRoundingMatchesFiniteFloatSamples)
         std::memcpy(&sample, &bits, sizeof(sample));
         if (std::isfinite(sample) && sample <= 255.0f)
             CHECK_EQ(TextureMipRoundChannel(sample), std::lround(sample));
+    }
+}
+
+POLICY_TEST(TextureMipEqualAlphaBlocksPreserveRGBRounding)
+{
+    // Include zero-alpha hidden RGB and partially opaque texels. Each channel
+    // exercises a different rounding boundary and sums can exceed one byte.
+    for (u32 alpha : {0u, 1u, 127u, 128u, 255u})
+    {
+        std::vector<u32> source{0x00FF00, 0xFF02F0, 0xFE02F0, 0xFF0402};
+        for (auto& pixel : source) pixel |= alpha << 24;
+        std::vector<u32> level;
+        TextureMipBuildBinaryAlphaLevel(2, 2, source, nullptr, 1, 1, level, nullptr, false, false);
+        u32 expected = 0;
+        for (unsigned shift : {0u, 8u, 16u})
+        {
+            u32 sum = 0;
+            for (u32 pixel : source) sum += (pixel >> shift) & 255;
+            expected |= ((sum + 2) / 4) << shift;
+        }
+        CHECK_EQ(level[0] & 0xFFFFFF, expected);
     }
 }
 
@@ -162,6 +216,46 @@ POLICY_TEST(TexturePaddingMatchesBoundedNeighborhoodReference)
             CHECK(actual == expected);
         }
     }
+}
+
+POLICY_TEST(TransparentMipLevelsPreserveHiddenColorsAndCheckEveryTexel)
+{
+    std::vector<u32> level;
+    struct Policy
+    {
+        bool UseNativeMipFloor() const { return false; }
+        bool UseQualityAlphaHandling() const { return false; }
+        u32 FilterableMipMinDimension() const { return 32; }
+    } policy;
+    for (u32 color : {0u, 0xffffffu, 0xefefefu, 0x000378a5u})
+    {
+        std::vector<u32> pixels(256 * 256, color);
+        PadTransparentTextureRGB(256, 256, pixels.data());
+        TexcacheMipChain chain;
+        constexpr auto repack = RGB6RepackPolicy::PreserveExpandedRGB6;
+        TextureMipBuildAlphaAwareChain(chain, policy, 256, 256, 1, pixels.data(), repack, outputFmt_RGB6A5, false);
+        u32 packed;
+        ConvertRGBA8BufferToOutputLUT<outputFmt_RGB6A5>(1, 1, &color, &packed, false, repack);
+        CHECK_EQ(chain.Levels.size(), 4u);
+        for (const auto& mip : chain.Levels)
+        {
+            CHECK(mip.PreviewRGBA8 == std::vector<u32>(mip.Width * mip.Height, color));
+            CHECK(mip.UploadPixels() == std::vector<u32>(mip.Width * mip.Height, packed));
+        }
+    }
+
+    // A transparent nonuniform sheet still uses the four-color mean.
+    std::vector<u32> pixels(64, 0);
+    pixels.back() = 0x00ff8040;
+    PadTransparentTextureRGBFast(8, 8, pixels.data());
+    TextureMipBuildBinaryAlphaLevel(8, 8, pixels, nullptr, 4, 4, level, nullptr, false, false);
+    CHECK_EQ(level.back(), 0x00402010u);
+    pixels.back() |= 0xff000000;
+    PadTransparentTextureRGBFast(8, 8, pixels.data());
+    CHECK_EQ(pixels[54], 0x00ff8040u);
+    CHECK_EQ(pixels[53], 0u);
+    TextureMipBuildBinaryAlphaLevel(8, 8, pixels, nullptr, 4, 4, level, nullptr, false, false);
+    CHECK_EQ(level.back() & 0xffffffu, 0x00ff8040u);
 }
 
 POLICY_TEST(TextureMipWeightedRGBMatchesFloatReference)

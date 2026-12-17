@@ -5,6 +5,10 @@
 // precedence that the renderer-details CSV serializes as a_path/b_path.
 
 #include "PolicyTestHarness.h"
+#include "AffineScanlinePresentation.h"
+#include "AffineLayerStack.h"
+#include "RetainedLCDEdits.h"
+#include "RendererSettings.h"
 #include "WholeSceneScalePolicy.h"
 #include "WholeSceneOutputPlan.h"
 
@@ -12,6 +16,99 @@ using namespace melonDS;
 
 namespace
 {
+
+POLICY_TEST(RetainedLCDSpansRespectSubwordWritesAndScanlineSnapshots)
+{
+    RetainedLCDEdits history;
+    history.Write(3,2);
+    CHECK(history.Latch(0,0)==0);
+    history.Reset(true);
+    CHECK(history.Latch(0,8)==3);
+    history.Write(3,2); // high byte of x=1, low byte of x=2
+    const u32 first=history.Latch(0,0);
+    CHECK(first==(2u | (1u<<3) | (125u<<10)));
+    history.Write(16,16);
+    CHECK(history.Latch(0,0)==(2u | (1u<<3) | (112u<<10)));
+    CHECK(first==(2u | (1u<<3) | (125u<<10)));
+    CHECK(history.Latch(1,1)==(2u | (111u<<10)));
+    CHECK(history.Latch(2,1)==3u);
+    history.Discard(0);
+    CHECK(history.Latch(0,1)==2u);
+    history.Reset(true);
+    CHECK(history.Latch(0,8)==3u);
+}
+
+POLICY_TEST(RetainedLCDSpansCrossHalvesAndClipAtBankEdges)
+{
+    RetainedLCDEdits history;
+    history.Reset(true);
+    history.Write(254,4);
+    CHECK(history.Latch(0,0)==((127u<<3) | (127u<<24)));
+    CHECK(history.Latch(0,3)==((124u<<3) | (124u<<24)));
+    history.Write(510,4);
+    CHECK(history.Latch(0,0)==(127u<<3));
+    CHECK(history.Latch(1,0)==(2u | (127u<<10)));
+    history.Write(192*512-1,4);
+    CHECK(history.Latch(191,0)==(1u | (127u<<17)));
+    history.Write(0,192*512);
+    CHECK(history.Latch(0,1)==0);
+    CHECK(history.Latch(191,1)==0);
+    history.Reset();
+    CHECK(history.Latch(40,3)==0);
+}
+
+POLICY_TEST(DenseLCDEditsKeepUntouchedRowsAndInvalidateOnlyWrittenHalves)
+{
+    RetainedLCDEdits history;
+    history.Reset(true);
+    for (u32 y=0; y<64; ++y) history.Write(y*512+16,2);
+    CHECK(history.Latch(63,0) == (2u | (8u<<3) | (119u<<10)));
+    CHECK(history.Latch(63,1) == 2u);
+    CHECK(history.Latch(64,1) == 3u);
+    history.Discard(126);
+    CHECK(history.Latch(63,1) == 2u);
+    CHECK(history.Latch(62,1) == (2u | (7u<<3) | (118u<<10)));
+}
+
+POLICY_TEST(AffinePresentationPacksObservedStepsInsteadOfTheRegisterStep)
+{
+    const AffineScanlineTransform row{16384,16224,128,0,0,256};
+    const auto repeated=ChooseAffineScanlinePresentation(row,row);
+    CHECK(repeated && u32(repeated->X)==0x40000000u && u32(repeated->Y)==0x40000000u);
+
+    auto next=row;
+    next.X-=128;
+    next.Y+=192;
+    --next.DX;
+    const auto warped=ChooseAffineScanlinePresentation(row,next);
+    CHECK(warped && u32(warped->X)==0x401fff80u && u32(warped->Y)==0x400000c0u);
+
+    next=row;
+    ++next.Y;
+    const auto subTexel=ChooseAffineScanlinePresentation(row,next);
+    CHECK(subTexel && u32(subTexel->Y)==0x40000001u);
+}
+
+POLICY_TEST(AffinePresentationKeepsConstantTransformsAndRejectsLargeRasterJumps)
+{
+    const AffineScanlineTransform row{0,0,128,0,0,256};
+    auto next=row;
+    next.Y=256;
+    CHECK(!ChooseAffineScanlinePresentation(row,next));
+    next.X=513;
+    CHECK(!ChooseAffineScanlinePresentation(row,next));
+    next.X=0;
+    next.DX=136; // Small local slope change, but eight texels apart at the right edge.
+    CHECK(!ChooseAffineScanlinePresentation(row,next));
+}
+
+POLICY_TEST(VulkanAffineFilteringAdmitsOnlyQualifiedScales)
+{
+    for (int scale : {-1, 0, 1, 3, 5, 8})
+        CHECK(!RendererSettings::SupportsVulkanFilteredAffineBG(scale));
+    CHECK(RendererSettings::SupportsVulkanFilteredAffineBG(2));
+    CHECK(RendererSettings::SupportsVulkanFilteredAffineBG(4));
+}
 
 POLICY_TEST(BitmapRowCapabilitiesFollowConsumerRequirements)
 {
@@ -148,7 +245,7 @@ POLICY_TEST(StrictAffineDebugProductsUseScaleOneAsPairedControl)
 
 POLICY_TEST(StrictAffineHighResAdmitsDualExtendedAffineOBJ)
 {
-    // Mario Kart race map, whole-scene-2d-both-20260803-223157, Engine B.
+    // Mario Kart race map, Engine B.
     auto inputs = MakeStrictAffineEligibleInputs();
     constexpr u32 bg2 = 1u << 2;
     constexpr u32 bg3 = 1u << 3;
@@ -264,7 +361,7 @@ POLICY_TEST(StrictAffineHighResAdmitsDualExtendedAffineOBJ)
 
 POLICY_TEST(StrictAffineHighResAdmitsEffectFreeDirect3DAffineOBJOverlay)
 {
-    // Pokemon Diamond menu, renderer-details 20260804-032108, Engine A:
+    // Pokemon Diamond menu, Engine A:
     // high-resolution Direct3D under tiled text BGs and an opaque affine OBJ.
     // The scene is stable and full-frame; the rotating Poke Ball is the affine
     // geometry while the existing whole-scene reconstruction owns text and
@@ -290,6 +387,7 @@ POLICY_TEST(StrictAffineHighResAdmitsEffectFreeDirect3DAffineOBJOverlay)
         static_cast<u64>(WholeSceneOutputChannel::DisplaySelection) |
         static_cast<u64>(WholeSceneOutputChannel::PhysicalRouting);
     CHECK_EQ(inputs.RequiredChannels, 0x5023Dull);
+    inputs.HasOrdinaryOBJ = true; // The resolved ordinary surface can accompany affine OBJ and live 3D.
     CHECK_EQ(ChooseStrictAffineHighResBlockReason(inputs),
              StrictAffineHighResBlockReason::None);
     CHECK_EQ(ChooseStrictAffineDebugProductClass(inputs),
@@ -398,11 +496,10 @@ POLICY_TEST(StrictAffineHighResRejectsEveryUnmodeledSceneClass)
 
 POLICY_TEST(StrictAffineHighResAdmitsBitmapAffineOBJOverTextUnderlay)
 {
-    // Lego Harry Potter Years 5-7, renderer-details 20260822-135526,
-    // Engine B: BG0/BG1 are tiled text, all visible OBJ are direct-color
-    // bitmap material, and the selected 32x32 spell icon is affine. Its
-    // PalOffset alpha must be resolved against BG1 before presentation
-    // coverage softens the transformed contour.
+    // Lego Harry Potter Years 5-7, Engine B: BG0/BG1 are tiled text, all
+    // visible OBJ are direct-color bitmap material, and the selected 32x32
+    // spell icon is affine. Its PalOffset alpha must be resolved against BG1
+    // before presentation coverage softens the transformed contour.
     auto inputs = MakeStrictAffineEligibleInputs();
     constexpr u32 bg0 = 1u << 0;
     constexpr u32 bg1 = 1u << 1;
@@ -445,6 +542,79 @@ POLICY_TEST(StrictAffineHighResAdmitsBitmapAffineOBJOverTextUnderlay)
     rejected.HasSemiTransparentAffineOBJ = true;
     CHECK_EQ(ChooseStrictAffineHighResBlockReason(rejected),
              StrictAffineHighResBlockReason::UnsupportedActiveChannel);
+}
+
+POLICY_TEST(StrictAffineMode1SpritesOverTextRequireOrderedMaterial)
+{
+    using Channel = WholeSceneOutputChannel;
+    auto inputs = MakeStrictAffineEligibleInputs();
+    inputs.VisibleLayerMask = (1u << 1) | (1u << 4);
+    inputs.TextTiledBGMask = 1u << 1;
+    inputs.TiledAffineBGMask = 0;
+    inputs.HasSemiTransparentAffineOBJ = true;
+    inputs.AlphaBlendTarget2Mask = 1u << 1;
+    inputs.RequiredChannels = u64(Channel::TextBGGeometry) | u64(Channel::OBJGeometry) |
+        u64(Channel::AffineOBJGeometry) | u64(Channel::Priority) | u64(Channel::SemiTransparentOBJ);
+
+    CHECK(!CanUseStrictAffineHighResCandidate(inputs));
+    inputs.OrderedAffineOBJMaterialAvailable = true;
+    CHECK(CanUseStrictAffineHighResCandidate(inputs));
+
+    auto mixed = inputs;
+    mixed.HasBitmapAffineOBJ = true;
+    CHECK(!CanUseStrictAffineHighResCandidate(mixed));
+    mixed = inputs;
+    mixed.HasOrdinaryOBJ = true;
+    CHECK(!CanUseStrictAffineHighResCandidate(mixed));
+    inputs.RequiredChannels |= u64(Channel::AlphaBlend);
+    CHECK(!CanUseStrictAffineHighResCandidate(inputs));
+}
+
+POLICY_TEST(StrictAffineBitmapWithoutTargetRetainsGeometry)
+{
+    using Channel = WholeSceneOutputChannel;
+    auto inputs = MakeStrictAffineEligibleInputs();
+    inputs.VisibleLayerMask = 1u << 4;
+    inputs.TiledAffineBGMask = 0;
+    inputs.HasBitmapAffineOBJ = true;
+    inputs.AlphaBlendTarget2Mask = 0;
+    inputs.ColorEffectMode = 0;
+    inputs.RequiredChannels = u64(Channel::OBJGeometry) | u64(Channel::AffineOBJGeometry) |
+        u64(Channel::SemiTransparentOBJ);
+    CHECK(CanUseStrictAffineHighResCandidate(inputs));
+    inputs.VisibleLayerMask |= 4;
+    inputs.TextTiledBGMask = 4;
+    inputs.RequiredChannels |= u64(Channel::Priority) | u64(Channel::TextBGGeometry);
+    CHECK(CanUseStrictAffineHighResCandidate(inputs));
+    inputs.HasOrdinaryOBJ = true;
+    CHECK(!CanUseStrictAffineHighResCandidate(inputs));
+    inputs.HasOrdinaryOBJ = false;
+    inputs.RequiredChannels |= u64(Channel::AlphaBlend);
+    CHECK(!CanUseStrictAffineHighResCandidate(inputs));
+}
+
+POLICY_TEST(StrictAffineForcedAlphaNeedsAnOrderedLive3DTarget)
+{
+    using Channel = WholeSceneOutputChannel;
+    auto inputs = MakeStrictAffineEligibleInputs();
+    inputs.VisibleLayerMask = (1u << 4) | 1u;
+    inputs.TiledAffineBGMask = 0;
+    inputs.Direct3DLayerMask = 1;
+    inputs.HasSemiTransparentAffineOBJ = true;
+    inputs.AlphaBlendTarget2Mask = 1;
+    inputs.ColorEffectMode = 0;
+    inputs.RequiredChannels = u64(Channel::OBJGeometry) | u64(Channel::AffineOBJGeometry) |
+        u64(Channel::Direct3D) | u64(Channel::Priority) | u64(Channel::SemiTransparentOBJ);
+    CHECK(!CanUseStrictAffineHighResCandidate(inputs));
+    inputs.OrderedAffineOBJMaterialAvailable = true;
+    CHECK(CanUseStrictAffineHighResCandidate(inputs));
+    inputs.AlphaBlendTarget2Mask = 32;
+    CHECK(!CanUseStrictAffineHighResCandidate(inputs));
+    inputs.AlphaBlendTarget2Mask = 1;
+    inputs.VisibleLayerMask |= 2;
+    inputs.TextTiledBGMask = 2;
+    inputs.RequiredChannels |= u64(Channel::TextBGGeometry);
+    CHECK(!CanUseStrictAffineHighResCandidate(inputs));
 }
 
 POLICY_TEST(StrictAffineHighResYieldsToEquivalentNativeGeometry)
@@ -508,6 +678,85 @@ POLICY_TEST(StrictAffineGeometryDemandAlwaysIncludesAffineOBJ)
     const auto result = UpdateStrictAffineGeometryDemand(inputs);
     CHECK_EQ(result.TransformedAffineBGMask, 0u);
     CHECK(result.HighResolutionGeometryRequired);
+}
+
+POLICY_TEST(IdentityGeometryUsesSubpixelPhaseMosaicAndLayerLifetime)
+{
+    CHECK(IsIdentityAffineScanline(256, 0, 0, 256, -256, 512, false));
+    CHECK(!IsIdentityAffineScanline(256, 0, 0, 256, 0, 1, false));
+    CHECK(!IsIdentityAffineScanline(256, 0, 0, 256, 0, 0, true));
+    CHECK(!IsIdentityAffineScanline(256, 1, 0, 256, 0, 0, false));
+
+    StrictAffineGeometryHistory history;
+    StrictAffineFrameGeometry frame;
+    frame.VisibleBGs = 8;
+    CHECK(!history.Update(frame, 0).HighResolutionGeometryRequired);
+    frame.TransformedBGs = 8;
+    auto demand = history.Update(frame, 0);
+    CHECK(demand.HighResolutionGeometryRequired);
+    frame.TransformedBGs = 0;
+    for (int i = 1; i <= 4; ++i)
+    {
+        demand = history.Update(frame, demand.TransformedAffineBGMask);
+        CHECK_EQ(demand.HighResolutionGeometryRequired, i < 4);
+    }
+    frame.TransformedBGs = 8;
+    demand = history.Update(frame, 0);
+    frame.TransformedBGs = 0;
+    ++frame.Roles[1].MapOffset;
+    CHECK(!history.Update(frame, demand.TransformedAffineBGMask).HighResolutionGeometryRequired);
+    frame.HasAffineOBJ = true;
+    CHECK(history.Update(frame, 0).HighResolutionGeometryRequired);
+}
+
+POLICY_TEST(FilteredOBJWindowRequiresOneBackgroundOverBackdrop)
+{
+    CHECK(CanFilterOBJWindow(0x8000, 8, 0xffff3f00, 0));
+    CHECK(CanFilterOBJWindow(0x8000, 4, 0xffff0402, 0x3f3f));
+    CHECK(!CanFilterOBJWindow(0, 8, 0xffff3f00, 0));
+    CHECK(CanFilterOBJWindow(0xa000, 8, 0xffff3f00, 0));
+    CHECK(CanFilterOBJWindow(0x8000, 8, 0xffff003f, 0));
+    CHECK(SeparateWindowSpans(0, 32, 34, 66));
+    CHECK(!SeparateWindowSpans(0, 32, 31, 65));
+    CHECK(!DiscontinuousWindowStep(0, 0, 512, -512, 0, 0));
+    CHECK(DiscontinuousWindowStep(0, 0, -513, 0, 0, 0));
+    CHECK(!DiscontinuousWindowStep(0, 0, 0, 768, 0, 768));
+    CHECK(CanFilterOBJWindow(0xc000, 8, 0xffff3f00, 0));
+    CHECK(!CanFilterOBJWindow(0x8000, 0, 0xffff3f00, 0));
+    CHECK(!CanFilterOBJWindow(0x8000, 12, 0xffff3f00, 0));
+    CHECK(!CanFilterOBJWindow(0x8000, 8, 0xffff3f08, 0));
+    CHECK(!CanFilterOBJWindow(0x8000, 8, 0xffff3700, 0));
+    CHECK(!CanFilterOBJWindow(0x8000, 8, 0xffff3f00, 0x40));
+    CHECK(!CanFilterOBJWindow(0x8000, 8, 0xffff3f00, 0x80));
+}
+
+POLICY_TEST(AffineLayerStackRequiresKnownWindowAndBlendOperands)
+{
+    // Tiled BG alone behind a window or paired with live BG0.
+    CHECK(SupportsAffineLayerStack(8, 8, 0, false, true, false, false));
+    CHECK(SupportsAffineLayerStack(8, 8, 0, false, false, true, false));
+    CHECK(SupportsAffineLayerStack(5, 4, 0, true, false, false, false));
+    // An affine sprite supplies either color over a text layer or the mask.
+    CHECK(SupportsAffineLayerStack(4, 0, 4, false, true, false, true));
+    CHECK(SupportsAffineLayerStack(4, 0, 4, false, false, true, false));
+    CHECK(!SupportsAffineLayerStack(4, 0, 4, false, false, true, true));
+    CHECK(!SupportsAffineLayerStack(9, 8, 0, true, true, false, false));
+    CHECK(!SupportsAffineLayerStack(9, 8, 0, true, false, false, true));
+    CHECK(!SupportsAffineLayerStack(13, 12, 0, true, false, false, false));
+    CHECK(!SupportsAffineLayerStack(8, 0, 0, false, true, false, false));
+
+    auto inputs = MakeStrictAffineEligibleInputs();
+    inputs.RequiredChannels |= static_cast<u64>(WholeSceneOutputChannel::Windows);
+    CHECK(!CanUseStrictAffineHighResCandidate(inputs));
+    inputs.OrderedAffineStack = true;
+    CHECK(CanUseStrictAffineHighResCandidate(inputs));
+    for (auto bit : {WholeSceneOutputChannel::Mosaic, WholeSceneOutputChannel::DisplayCapture,
+                     WholeSceneOutputChannel::CaptureFeedback, WholeSceneOutputChannel::VRAMDisplay})
+    {
+        auto unsafe = inputs;
+        unsafe.RequiredChannels |= static_cast<u64>(bit);
+        CHECK(!CanUseStrictAffineHighResCandidate(unsafe));
+    }
 }
 
 POLICY_TEST(StrictAffineOBJWindowRequiresEnabledMode2Participant)
@@ -597,6 +846,43 @@ POLICY_TEST(StrictAffineCompanionTextBGMaskAllowsResolvedBitmapMaterial)
     CHECK(!HasStrictAffineResolvedBitmapOBJMaterial(inputs));
 }
 
+POLICY_TEST(OriginalAffineEdgesKeepNativeCoverageAcrossFirstBrightnessStep)
+{
+    constexpr u32 bg2 = 1u << 2;
+    for (u32 effect : {2u, 3u})
+    {
+        for (u32 evy : {0u, 1u, 16u})
+        {
+            CHECK_EQ(ChooseStrictAffineConstantBackdropCompositeMask(
+                         bg2, true, false, effect, 63u, 0u, evy, false, bg2), 0u);
+            CHECK_EQ(ChooseStrictAffineConstantBackdropCompositeMask(
+                         bg2, true, true, effect, 63u, 0u, evy, false, bg2), evy ? bg2 : 0u);
+        }
+    }
+    CHECK_EQ(ChooseStrictAffineConstantBackdropCompositeMask(
+                 bg2, true, false, 0u, 0u, 0u, 0u, false, bg2), 0u);
+}
+
+POLICY_TEST(DisabledBlendSourcePreservesFilteredAffineBackdrop)
+{
+    constexpr u32 bg1 = 2, bg2 = 4, bg3 = 8, obj = 16, backdrop = 32;
+    const auto composite = [](u32 first, u32 enabled, bool resolved, bool coverage = true)
+    {
+        return ChooseStrictAffineConstantBackdropCompositeMask(
+            bg3, true, coverage, 1, first, bg3 | backdrop, 0, resolved, enabled);
+    };
+    // The game can arm alpha before enabling its foreground. Never claim
+    // the absent text as a resolved blend or ignore an enabled contributor.
+    CHECK_EQ(composite(bg2, bg3 | obj, false), bg3);
+    CHECK_EQ(composite(bg1 | bg2, bg3, false), bg3);
+    CHECK_EQ(composite(bg2, bg3, false, false), 0u);
+    CHECK_EQ(composite(bg1 | bg2, bg1 | bg3, false), 0u);
+    CHECK_EQ(composite(bg2 | obj, bg3, false), 0u);
+    CHECK_EQ(composite(bg2 | backdrop, bg3, false), 0u);
+    CHECK_EQ(composite(bg2, bg2 | bg3, false), 0u);
+    CHECK_EQ(composite(bg2, bg2 | bg3, true), bg3);
+}
+
 POLICY_TEST(StrictAffineCompanionTextBGMaskAllowsResolvedTextBGAlphaBlend)
 {
     constexpr u32 bg2 = 1u << 2;
@@ -628,18 +914,18 @@ POLICY_TEST(StrictAffineCompanionTextBGMaskAllowsResolvedTextBGAlphaBlend)
                  HasStrictAffineResolvedTextBGAlphaBlend(inputs)),
              0u);
     CHECK_EQ(ChooseStrictAffineConstantBackdropCompositeMask(
-                 bg3, true, 1,
+                 bg3, true, true, 1,
                  inputs.AlphaBlendTarget1Mask,
                  inputs.AlphaBlendTarget2Mask,
                  0,
-                 HasStrictAffineResolvedTextBGAlphaBlend(inputs)),
+                 HasStrictAffineResolvedTextBGAlphaBlend(inputs), inputs.VisibleLayerMask),
              bg3);
     CHECK_EQ(ChooseStrictAffineConstantBackdropCompositeMask(
-                 bg3, true, 1,
+                 bg3, true, true, 1,
                  inputs.AlphaBlendTarget1Mask,
                  inputs.AlphaBlendTarget2Mask,
                  0,
-                 false),
+                 false, inputs.VisibleLayerMask),
              0u);
 
     // OBJ as a blend operand would no longer be the bounded BG2-over-BG3
@@ -939,6 +1225,60 @@ POLICY_TEST(StrictAffineSourceEnhancementIsOptInAndPostAuthority)
              StrictAffineSourceEnhancementDecision::XBRZCachedAffineSources);
 }
 
+POLICY_TEST(CachedArtworkAlphaInterpolationMatchesExplicitGLChoices)
+{
+    using Alpha = RendererSettings::AffineAlphaReconstruction;
+    CHECK(!UseLinearCachedArtworkAlpha(Alpha::NativeMask));
+    CHECK(!UseLinearCachedArtworkAlpha(Alpha::XBRZ));
+    CHECK(UseLinearCachedArtworkAlpha(Alpha::Bilinear));
+    CHECK(UseLinearCachedArtworkAlpha(Alpha::Spline36));
+    CHECK(UseLinearCachedArtworkAlpha(Alpha::NNEDI3));
+    // These are the serialized choices consumed by GL's explicit-alpha shader.
+    CHECK_EQ(static_cast<int>(Alpha::NativeMask), 0);
+    CHECK_EQ(static_cast<int>(Alpha::XBRZ), 4);
+}
+
+POLICY_TEST(CachedArtworkRGBPlacementRetainsGLSpriteAndXBRZRules)
+{
+    using Placement = CachedArtworkPlacement;
+    CHECK(UseLinearCachedArtworkRGB(Placement::Background, false));
+    CHECK(!UseLinearCachedArtworkRGB(Placement::Background, true));
+    CHECK(!UseLinearCachedArtworkRGB(Placement::SpriteOutputGrid, false));
+    CHECK(!UseLinearCachedArtworkRGB(Placement::SpriteOutputGrid, true));
+    CHECK(UseLinearCachedArtworkRGB(Placement::SpriteSupersample2x, false));
+    CHECK(!UseLinearCachedArtworkRGB(Placement::SpriteSupersample2x, true));
+}
+
+POLICY_TEST(CachedArtworkPaddingMatchesExistingGLSourceFootprints)
+{
+    using Algorithm = RendererSettings::GLScaleAlgorithm;
+    using Decision = StrictAffineSourceEnhancementDecision;
+    struct Case { Algorithm AlgorithmValue; Decision DecisionValue; int SpriteRadius; };
+    const Case cases[] {
+        {Algorithm::Spline36, Decision::Spline36CachedAffineSources, 3},
+        {Algorithm::ArtCNN, Decision::ArtCNNCachedAffineSources, 7},
+        {Algorithm::ArtCNNDN, Decision::ArtCNNCachedAffineSources, 7},
+        {Algorithm::CuNNy4x32, Decision::CuNNyCachedAffineSources, 6},
+        {Algorithm::NNEDI3, Decision::NNEDI3CachedAffineSources, 8},
+        {Algorithm::XBRZ, Decision::XBRZCachedAffineSources, 2},
+    };
+    for (const auto& c : cases)
+    {
+        CHECK_EQ(CachedArtworkPaddingRadius(c.AlgorithmValue), c.SpriteRadius);
+        CHECK_EQ(StrictAffineCachedSourcePaddingRadius(c.DecisionValue), c.SpriteRadius);
+        const int backgroundRadius = c.AlgorithmValue == Algorithm::Spline36 ? 3 : 1;
+        CHECK_EQ(CachedArtworkPaddingRadius(c.AlgorithmValue, true), backgroundRadius);
+        CHECK_EQ(StrictAffineCachedSourcePaddingRadius(c.DecisionValue, true), backgroundRadius);
+    }
+    for (auto decision : {Decision::NativeCachedAffineSources, Decision::Spline36Inline,
+                           Decision::Disabled, Decision::StrictAffinePathNotSelected,
+                           Decision::AlgorithmUnsupported})
+    {
+        CHECK_EQ(StrictAffineCachedSourcePaddingRadius(decision), 1);
+        CHECK_EQ(StrictAffineCachedSourcePaddingRadius(decision, true), 1);
+    }
+}
+
 POLICY_TEST(StrictAffineCachedSourceScaleCompletesSupportedChainsAtFourTimes)
 {
     CHECK_EQ(StrictAffineCachedSourceScale(
@@ -1189,7 +1529,6 @@ POLICY_TEST(SuppressedDirect3DOverlayDistinguishesNSMBFromMetroid)
     const u32 obj = 1u << 4;
 
     // NSMB title:
-    // Debug Exports/NSMB/whole-scene-2d-both-20260729-103206
     // Direct3D is target1 at zero weight and BG1-3 are target2 at full weight.
     // This is target2 pass-through and must remain in Conservative Hybrid so
     // the already-validated clean native-stack candidate can own the frame.
@@ -1200,7 +1539,6 @@ POLICY_TEST(SuppressedDirect3DOverlayDistinguishesNSMBFromMetroid)
         bg1 | bg2 | bg3 | obj));
 
     // Metroid Prime Hunters title:
-    // Debug Exports/Metroid Prime Hunters/whole-scene-2d-both-20260729-110113
     // Both standard operands have zero weight, and current Direct3D contains a
     // different menu scene. Preserve the presentation-overlay override.
     CHECK(ShouldUseSuppressedDirect3DPresentationOverlay(
@@ -1269,6 +1607,76 @@ POLICY_TEST(JokerIncompleteFinalizerRebuildsMissingCurrentPrefix)
 
     inputs.LastLine = 0;
     CHECK_EQ(ChooseIncompleteFinalizerCurrentStart(inputs), 0);
+}
+
+POLICY_TEST(WholeSceneIncompleteFinalizationPreservesCaptureAndCurrentScopes)
+{
+    const auto capture = ChooseWholeSceneIncompleteFinalization(
+        {101, false}, MakeWholeSceneSourceACaptureReplacementPlan());
+    CHECK_EQ(capture.Path, WholeSceneRenderPath::SourceACaptureReplacement);
+    CHECK_EQ(capture.YStart, 101);
+
+    const auto current = ChooseWholeSceneIncompleteFinalization(
+        {101, true}, MakeWholeSceneCaptureBackedHandoffPlan());
+    CHECK_EQ(current.Path, WholeSceneRenderPath::Current);
+    CHECK_EQ(current.YStart, 101);
+
+    const auto rebuild = ChooseWholeSceneIncompleteFinalization({101, false}, {});
+    CHECK_EQ(rebuild.Path, WholeSceneRenderPath::Current);
+    CHECK_EQ(rebuild.YStart, 0);
+}
+
+POLICY_TEST(WholeSceneOverlayEndpointsRequireSingleChunkAndDirect3DAlphaBlend)
+{
+    using Mode = WholeSceneOverlayEndpointFinalMode;
+    const u16 alphaBlend = 1u << 6;
+    const u16 target1BG0 = 1u << 1;
+    const u16 target2Direct3D = 1u << 8;
+    const u16 blend = alphaBlend | target1BG0 | target2Direct3D;
+    CHECK_EQ(ChooseWholeSceneOverlayEndpointFinalMode(1, 0, blend), Mode::ExactCompositor);
+    CHECK_EQ(ChooseWholeSceneOverlayEndpointFinalMode(2, 0, blend), Mode::MetadataResolve);
+    CHECK_EQ(ChooseWholeSceneOverlayEndpointFinalMode(1, 1, blend), Mode::MetadataResolve);
+    CHECK_EQ(ChooseWholeSceneOverlayEndpointFinalMode(1, 0, blend & ~alphaBlend), Mode::MetadataResolve);
+    CHECK_EQ(ChooseWholeSceneOverlayEndpointFinalMode(1, 0, blend & ~target1BG0), Mode::MetadataResolve);
+    CHECK_EQ(ChooseWholeSceneOverlayEndpointFinalMode(1, 0, blend & ~target2Direct3D), Mode::MetadataResolve);
+}
+
+POLICY_TEST(WholeSceneFrameFinalizationPreservesCaptureCadenceAndPreparedPath)
+{
+    using Action = WholeSceneFrameFinalizationAction;
+    WholeSceneFrameFinalizationInputs inputs = {};
+    CHECK_EQ(ChooseWholeSceneFrameFinalization(inputs).Action, Action::None);
+
+    inputs.FinalizerPathSeen = true;
+    CHECK_EQ(ChooseWholeSceneFrameFinalization(inputs).Action, Action::IncompleteNativeProduct);
+
+    inputs.PreparedPath = WholeSceneRenderPath::ConservativeHybridUpscale;
+    inputs.ConservativeHybridMode = true;
+    inputs.CaptureHandoffGuardActive = true;
+    inputs.NativeProductPixelsComplete = true;
+    CHECK_EQ(ChooseWholeSceneFrameFinalization(inputs).Action, Action::IncompleteNativeProduct);
+
+    inputs.NativeProductIdentityComplete = true;
+    auto finalize = ChooseWholeSceneFrameFinalization(inputs);
+    CHECK_EQ(finalize.Action, Action::OverlayOperatorUpscale);
+    CHECK(!finalize.UseHybridOperands);
+
+    inputs.EffectiveConservativeHybrid = true;
+    CHECK(ChooseWholeSceneFrameFinalization(inputs).UseHybridOperands);
+    inputs.UnsafeFrame = true;
+    CHECK_EQ(ChooseWholeSceneFrameFinalization(inputs).Action, Action::IncompleteNativeProduct);
+
+    inputs.NativeProductReady = true;
+    inputs.PreparedPath = WholeSceneRenderPath::FinalNativeUpscale;
+    CHECK_EQ(ChooseWholeSceneFrameFinalization(inputs).Action, Action::FinalNativeUpscale);
+
+    inputs.PreparedPath = WholeSceneRenderPath::OverlayOperatorUpscale;
+    finalize = ChooseWholeSceneFrameFinalization(inputs);
+    CHECK_EQ(finalize.Action, Action::OverlayOperatorUpscale);
+    CHECK(!finalize.UseHybridOperands);
+
+    inputs.PreparedPath = WholeSceneRenderPath::Current;
+    CHECK_EQ(ChooseWholeSceneFrameFinalization(inputs).Action, Action::DeferredStrictAffineOnly);
 }
 
 POLICY_TEST(DeferredNativeProductAdmissionMatchesFinalizerTransitions)
@@ -1419,12 +1827,12 @@ POLICY_TEST(DeferredScanlineStrictAffineRequiresCompleteSourceStableRows)
     for (int y = 0; y < 64; y++)
     {
         inputs.RowSourceGeneration[y] = 39;
-        inputs.HistoricalSourceEpochRowGeneration[0][y] = 39;
+        inputs.HistoricalRowSourceGeneration[y] = 39;
     }
     for (int y = 64; y < 96; y++)
     {
         inputs.RowSourceGeneration[y] = 40;
-        inputs.HistoricalSourceEpochRowGeneration[1][y] = 40;
+        inputs.HistoricalRowSourceGeneration[y] = 40;
     }
     for (int y = 96; y < 192; y++)
         inputs.RowSourceGeneration[y] = 41;
@@ -1510,4 +1918,37 @@ POLICY_TEST(InfiniteSpaceCaptureBackedBrightnessReleasePlansPhysicalTransform)
     inputs.CurrentMasterBrightness = 0;
     inputs.Line = 0;
     CHECK(!ShouldPlanPhysicalBrightnessForCaptureBackedRelease(inputs));
+}
+
+POLICY_TEST(LegacyVulkanMaskPreferencesKeepTheirAlphaMeaning)
+{
+    using Alpha = RendererSettings::AffineAlphaReconstruction;
+    CHECK_EQ(RendererSettings::ResolveAffineAlphaReconstruction(Alpha::Bilinear,
+        RendererSettings::GLScaleAlgorithm::XBRZ), Alpha::Bilinear);
+}
+
+POLICY_TEST(ExplicitStrictSourcesUseTheSameNativeAndSplineCachesForBothBackends)
+{
+    using Decision=StrictAffineSourceEnhancementDecision;
+    using Algorithm=RendererSettings::GLScaleAlgorithm;
+    for(auto algorithm:{Algorithm::Spline36,Algorithm::XBRZ,Algorithm::NNEDI3,Algorithm::CuNNy4x32,Algorithm::ArtCNN,Algorithm::ArtCNNDN}){
+        CHECK_EQ(ChooseStrictAffineSourceEnhancement(false,true,algorithm),Decision::NativeCachedAffineSources);
+        CHECK_EQ(ChooseStrictAffineSourceEnhancement(false,false,algorithm),Decision::Disabled);
+        CHECK_EQ(ChooseStrictAffineSourceEnhancement(true,false,algorithm),Decision::StrictAffinePathNotSelected);
+        CHECK(IsStrictAffineCachedSource(ChooseStrictAffineSourceEnhancement(true,true,algorithm)));
+    }
+    CHECK_EQ(ChooseStrictAffineSourceEnhancement(true,true,Algorithm::Spline36),Decision::Spline36CachedAffineSources);
+    // Ordinary native-stack reconstruction retains its independent inline policy.
+    CHECK_EQ(ChooseStrictAffineSourceEnhancement({true,true,true}),Decision::Spline36Inline);
+}
+
+POLICY_TEST(PremultipliedArtworkRequiresMatchingNNEDI3ColorAndCoverage)
+{
+    using Algorithm=RendererSettings::GLScaleAlgorithm;
+    using Alpha=RendererSettings::AffineAlphaReconstruction;
+    for(auto algorithm:{Algorithm::Spline36,Algorithm::XBRZ,Algorithm::ArtCNN,Algorithm::ArtCNNDN,Algorithm::CuNNy4x32,Algorithm::NNEDI3})
+        for(auto alpha:{Alpha::NativeMask,Alpha::Bilinear,Alpha::Spline36,Alpha::NNEDI3,Alpha::XBRZ}){
+            CHECK_EQ(UsePremultipliedArtworkRGB(true,algorithm,alpha),algorithm==Algorithm::NNEDI3&&alpha==Alpha::NNEDI3);
+            CHECK(!UsePremultipliedArtworkRGB(false,algorithm,alpha));
+        }
 }

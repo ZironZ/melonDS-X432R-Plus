@@ -19,6 +19,8 @@
 #include "GPU_OpenGL.h"
 #include "WideMelon.h"
 #include "GPU3D_Texture2DPolicy.h"
+#include "GPU3D_TextureBoundsPolicy.h"
+#include "GPU3D_TextureMarginPolicy.h"
 
 #include <algorithm>
 #include <assert.h>
@@ -143,64 +145,6 @@ static bool BuildSpriteUVInsetBounds(const Polygon* poly, u32 texWidth, u32 texH
     return true;
 }
 
-static bool BuildSafeTextureSamplingBounds(const Polygon* poly, u32 texWidth, u32 texHeight, TextureSamplingBounds& bounds)
-{
-    bounds = {};
-    if (poly->Type == 1 || poly->NumVertices != 4)
-        return false;
-    if (((poly->TexParam >> 16) & 0xF) != 0)
-        return false;
-
-    const s32 maxTexU = static_cast<s32>(texWidth << 4);
-    const s32 maxTexV = static_cast<s32>(texHeight << 4);
-    s32 minU = 0x7FFFFFFF, minV = 0x7FFFFFFF;
-    s32 maxU = -0x7FFFFFFF, maxV = -0x7FFFFFFF;
-    s16 uniqueU[4] = {};
-    s16 uniqueV[4] = {};
-    int uniqueUCount = 0;
-    int uniqueVCount = 0;
-
-    for (u32 i = 0; i < poly->NumVertices; i++)
-    {
-        const s32 u = poly->Vertices[i]->TexCoords[0];
-        const s32 v = poly->Vertices[i]->TexCoords[1];
-        if (u < 0 || v < 0 || u > maxTexU || v > maxTexV)
-            return false;
-        if (!AddUniqueTexcoord(static_cast<s16>(u), uniqueU, uniqueUCount) ||
-            !AddUniqueTexcoord(static_cast<s16>(v), uniqueV, uniqueVCount))
-            return false;
-
-        minU = std::min(minU, u);
-        minV = std::min(minV, v);
-        maxU = std::max(maxU, u);
-        maxV = std::max(maxV, v);
-    }
-
-    if (uniqueUCount != 2 || uniqueVCount != 2 || minU >= maxU || minV >= maxV)
-        return false;
-
-    u32 x0 = static_cast<u32>(minU >> 4);
-    u32 y0 = static_cast<u32>(minV >> 4);
-    u32 x1 = std::min<u32>(texWidth, static_cast<u32>((maxU + 15) >> 4));
-    u32 y1 = std::min<u32>(texHeight, static_cast<u32>((maxV + 15) >> 4));
-
-    if (x0 > 0) x0--;
-    if (y0 > 0) y0--;
-    if (x1 < texWidth) x1++;
-    if (y1 < texHeight) y1++;
-    if (x0 >= x1 || y0 >= y1)
-        return false;
-    if (x0 == 0 && y0 == 0 && x1 == texWidth && y1 == texHeight)
-        return false;
-
-    bounds.Valid = true;
-    bounds.X0 = static_cast<u16>(x0);
-    bounds.Y0 = static_cast<u16>(y0);
-    bounds.X1 = static_cast<u16>(x1);
-    bounds.Y1 = static_cast<u16>(y1);
-    return true;
-}
-
 static bool IsLargeTranslucentTextureDraw(const Polygon* poly)
 {
     if (poly->Type == 1 || poly->NumVertices < 3)
@@ -228,168 +172,6 @@ static bool IsLargeTranslucentTextureDraw(const Polygon* poly)
            (width >= 160 && height >= 24) ||
            (width >= 40 && height >= 80) ||
            (area >= 4096 && (width >= 64 || height >= 64));
-}
-
-static s32 ClampTextureCoordinate(s32 coord, s32 maxCoord)
-{
-    return std::min<s32>(std::max<s32>(coord, 0), maxCoord);
-}
-
-struct TextureFrameEdgeExtendCandidate
-{
-    u32 TexParam = 0;
-    u32 TexPalette = 0;
-    u32 Width = 0;
-    u32 Height = 0;
-    bool Valid = true;
-    bool Seen = false;
-    u32 X0 = 0;
-    u32 Y0 = 0;
-    u32 X1 = 0;
-    u32 Y1 = 0;
-};
-
-using TextureFrameEdgeExtendCandidateMap = std::unordered_map<u64, size_t>;
-
-static u64 MakeTextureFrameEdgeExtendCandidateKey(u32 texParam, u32 texPalette)
-{
-    return (static_cast<u64>(texParam) << 32) | texPalette;
-}
-
-static bool GetTextureDrawBounds(const Polygon* poly, u32 texWidth, u32 texHeight,
-                                 u32& x0, u32& y0, u32& x1, u32& y1)
-{
-    if (poly->Type == 1 || poly->NumVertices < 3 || poly->NumVertices > 10)
-        return false;
-
-    const s32 maxTexU = static_cast<s32>(texWidth << 4);
-    const s32 maxTexV = static_cast<s32>(texHeight << 4);
-    s32 minU = 0x7FFFFFFF, minV = 0x7FFFFFFF;
-    s32 maxU = -0x7FFFFFFF, maxV = -0x7FFFFFFF;
-
-    for (u32 i = 0; i < poly->NumVertices; i++)
-    {
-        const s32 u = ClampTextureCoordinate(poly->Vertices[i]->TexCoords[0], maxTexU);
-        const s32 v = ClampTextureCoordinate(poly->Vertices[i]->TexCoords[1], maxTexV);
-        minU = std::min(minU, u);
-        minV = std::min(minV, v);
-        maxU = std::max(maxU, u);
-        maxV = std::max(maxV, v);
-    }
-
-    if (minU >= maxU || minV >= maxV)
-        return false;
-
-    x0 = static_cast<u32>(std::max<s32>(0, minU >> 4));
-    y0 = static_cast<u32>(std::max<s32>(0, minV >> 4));
-    x1 = std::min<u32>(texWidth, static_cast<u32>((maxU + 15) >> 4));
-    y1 = std::min<u32>(texHeight, static_cast<u32>((maxV + 15) >> 4));
-    return x0 < x1 && y0 < y1;
-}
-
-static TextureFrameEdgeExtendCandidate& FindOrAddEdgeExtendCandidate(
-    std::vector<TextureFrameEdgeExtendCandidate>& candidates,
-    TextureFrameEdgeExtendCandidateMap& candidateMap,
-    u32 texParam, u32 texPalette, u32 width, u32 height)
-{
-    const u64 key = MakeTextureFrameEdgeExtendCandidateKey(texParam, texPalette);
-    auto it = candidateMap.find(key);
-    if (it != candidateMap.end())
-        return candidates[it->second];
-
-    candidates.push_back({});
-    candidateMap.emplace(key, candidates.size() - 1);
-    TextureFrameEdgeExtendCandidate& candidate = candidates.back();
-    candidate.TexParam = texParam;
-    candidate.TexPalette = texPalette;
-    candidate.Width = width;
-    candidate.Height = height;
-    return candidate;
-}
-
-static void AccumulateTextureFrameEdgeExtendCandidate(
-    const Polygon* poly, bool texEnable,
-    std::vector<TextureFrameEdgeExtendCandidate>& candidates,
-    TextureFrameEdgeExtendCandidateMap& candidateMap)
-{
-    const u32 texParam = poly->TexParam & ~0xC00F0000;
-    const u32 textype = (texParam >> 26) & 0x7;
-    if (!texEnable || !textype)
-        return;
-
-    const u32 texWidth = TextureWidth(texParam);
-    const u32 texHeight = TextureHeight(texParam);
-    TextureFrameEdgeExtendCandidate& candidate =
-        FindOrAddEdgeExtendCandidate(candidates, candidateMap, texParam, poly->TexPalette, texWidth, texHeight);
-
-    u32 x0, y0, x1, y1;
-    const bool eligible = ((poly->TexParam >> 16) & 0xF) == 0 &&
-        GetTextureDrawBounds(poly, texWidth, texHeight, x0, y0, x1, y1);
-    if (!eligible)
-    {
-        candidate.Valid = false;
-        return;
-    }
-
-    if (!candidate.Seen)
-    {
-        candidate.Seen = true;
-        candidate.X0 = x0;
-        candidate.Y0 = y0;
-        candidate.X1 = x1;
-        candidate.Y1 = y1;
-    }
-    else
-    {
-        candidate.X0 = std::min(candidate.X0, x0);
-        candidate.Y0 = std::min(candidate.Y0, y0);
-        candidate.X1 = std::max(candidate.X1, x1);
-        candidate.Y1 = std::max(candidate.Y1, y1);
-    }
-}
-
-static bool FindTextureFrameEdgeExtendBounds(const std::vector<TextureFrameEdgeExtendCandidate>& candidates,
-                                             const TextureFrameEdgeExtendCandidateMap& candidateMap,
-                                             u32 texParam, u32 texPalette, TextureSamplingBounds& bounds)
-{
-    const u64 key = MakeTextureFrameEdgeExtendCandidateKey(texParam, texPalette);
-    auto it = candidateMap.find(key);
-    if (it == candidateMap.end() || it->second >= candidates.size())
-        return false;
-
-    const TextureFrameEdgeExtendCandidate& candidate = candidates[it->second];
-    if (!candidate.Valid || !candidate.Seen)
-        return false;
-    if (candidate.Width == 0 || candidate.Height == 0 ||
-        candidate.X0 >= candidate.X1 || candidate.Y0 >= candidate.Y1)
-        return false;
-    if (candidate.X0 == 0 && candidate.Y0 == 0 &&
-        candidate.X1 == candidate.Width && candidate.Y1 == candidate.Height)
-        return false;
-
-    const u32 horizontalTailThreshold = std::max<u32>(16, candidate.Width / 8);
-    const u32 verticalTailThreshold = std::max<u32>(16, candidate.Height / 8);
-    const bool hasSignificantTail =
-        candidate.X0 >= horizontalTailThreshold ||
-        candidate.Width - candidate.X1 >= horizontalTailThreshold ||
-        candidate.Y0 >= verticalTailThreshold ||
-        candidate.Height - candidate.Y1 >= verticalTailThreshold;
-    if (!hasSignificantTail)
-        return false;
-
-    bounds = {};
-    bounds.Valid = true;
-    bounds.EdgeExtendMargins = true;
-    bounds.X0 = static_cast<u16>(candidate.X0);
-    bounds.Y0 = static_cast<u16>(candidate.Y0);
-    bounds.X1 = static_cast<u16>(candidate.X1);
-    bounds.Y1 = static_cast<u16>(candidate.Y1);
-    return true;
-}
-
-static bool TextureBoundsRemapCoordinates(const TextureSamplingBounds& bounds)
-{
-    return bounds.Valid && !bounds.EdgeExtendMargins;
 }
 
 static u32 PackTextureCoords(s32 u, s32 v, const TextureSamplingBounds& bounds)
@@ -1059,6 +841,11 @@ void GLRenderer3D::BuildPolygons(GLRenderer3D::RendererPolygon* polygons, int np
     u32 curtexpal = 0;
     GLuint curtexid = 0;
     u32 curtexlayer = (u32)-1;
+    const auto atlas = Parent.MovieTexturesEnabled && TexEnable && CanScaleTextureRowBand(TextureScaling.Enabled, TextureScaling.Algorithm,
+        ScaleFactor)
+        ? Parent.MovieAtlas() : MovieTextureAtlas{};
+    u32 previousGuestTexture = 0;
+    GLuint previousMovie = 0;
     u32 curtexwidth = 0;
     u32 curtexheight = 0;
     TextureSamplingBounds curSamplingBounds;
@@ -1085,7 +872,9 @@ void GLRenderer3D::BuildPolygons(GLRenderer3D::RendererPolygon* polygons, int np
         const auto transitionMask = TransitionMasks.find(poly);
         const bool marginMask = transitionMask != TransitionMasks.end() && transitionMask->second.Margin;
         int groupIndex = reconstruction.Membership.empty() ? -1 : reconstruction.Membership[i];
-        if (TransitionMasks.count(poly)) groupIndex = -1;
+        const auto movie = Parent.MovieTexturesEnabled && TexEnable && !marginMask
+            ? Parent.MoviePolygonTexture(*poly) : GLRenderer::MovieTextureView{};
+        if (movie.texture || TransitionMasks.count(poly)) groupIndex = -1;
         if (groupIndex >= 0 && !reconstructedTextures[groupIndex]) groupIndex = -1;
         Polygon reconstructedPolygon;
         std::array<Vertex,4> reconstructedVertices;
@@ -1107,7 +896,7 @@ void GLRenderer3D::BuildPolygons(GLRenderer3D::RendererPolygon* polygons, int np
             TextureFilter.Smart2DFiltering && IsStretchedTexture2DStrip(*poly);
         TextureSamplingBounds samplingBounds;
         const u32 textypeForBounds = (texparam >> 26) & 0x7;
-        if (TexEnable && textypeForBounds && groupIndex < 0 && !nativeTexture && !marginMask)
+        if (TexEnable && textypeForBounds && groupIndex < 0 && !nativeTexture && !marginMask && !movie.texture)
         {
             const u32 texWidth = TextureWidth(texparam);
             const u32 texHeight = TextureHeight(texparam);
@@ -1122,16 +911,28 @@ void GLRenderer3D::BuildPolygons(GLRenderer3D::RendererPolygon* polygons, int np
             }
         }
 
+        if (atlas.key && !movie.texture && groupIndex < 0 && !nativeTexture &&
+            !samplingBounds.Valid && transitionMask == TransitionMasks.end())
+            texparam = atlas.ArtworkParam(*poly, TextureFilter.Anisotropy > 1 ? TextureScaleFactor : 0,
+                RendererSettings::GetTextureFilterMipMinDimension(TextureFilter.MipDepth),
+                MovieTextureAtlas::Gradients::FragmentQuad, !WideMelon::Enabled()) & ~0xC00F0000;
         u32 alpha = (polyattr >> 16) & 0x1F;
 
         u32 vtxattr = polyattr & 0x1F00C8F0;
         if (poly->FacingView) vtxattr |= (1<<8);
         if (poly->WBuffer)    vtxattr |= (1<<9);
 
-        if ((texparam != curtexparam) || (texpal != curtexpal) || (samplingBounds != curSamplingBounds) || groupIndex != currentReconstruction || nativeTexture != currentNativeTexture)
+        if (movie.texture != previousMovie || (poly->TexParam & ~0xC00F0000u) != previousGuestTexture || (texparam != curtexparam) || (texpal != curtexpal) || (samplingBounds != curSamplingBounds) || groupIndex != currentReconstruction || nativeTexture != currentNativeTexture)
         {
+            previousGuestTexture = poly->TexParam & ~0xC00F0000u;
+            previousMovie = movie.texture;
             u32 textype = (texparam >> 26) & 0x7;
-            if (groupIndex >= 0)
+            if (movie.texture) {
+                curtexid = movie.texture; curtexlayer = 0xFFFF0000;
+                curtexwidth = movie.width; curtexheight = movie.height;
+                curBinaryAlphaTexture = true;
+            }
+            else if (groupIndex >= 0)
             {
                 curtexid = reconstructedTextures[groupIndex];
                 curtexlayer = 0xFFFF0000;
@@ -1143,9 +944,9 @@ void GLRenderer3D::BuildPolygons(GLRenderer3D::RendererPolygon* polygons, int np
             {
                 // figure out which texture this polygon is going to use
 
-                u32 texaddr = texparam & 0xFFFF;
-                u32 texwidth = TextureWidth(texparam);
-                u32 texheight = TextureHeight(texparam);
+                u32 texaddr = poly->TexParam & 0xFFFF;
+                u32 texwidth = TextureWidth(poly->TexParam);
+                u32 texheight = TextureHeight(poly->TexParam);
                 int capblock = -1;
                 if ((textype == 7) && ((texwidth == 128) || (texwidth == 256)))
                 {
@@ -1208,8 +1009,8 @@ void GLRenderer3D::BuildPolygons(GLRenderer3D::RendererPolygon* polygons, int np
                     }
                     else
                     {
-                        curtexwidth = texwidth;
-                        curtexheight = texheight;
+                        curtexwidth = TextureWidth(texparam);
+                        curtexheight = TextureHeight(texparam);
                     }
                 }
             }
@@ -2197,7 +1998,7 @@ void GLRenderer3D::RenderFrame()
     bool textureCacheChanged = Texcache.Update(clrBitmapDirty);
     AddRenderFrameTiming(RenderFrameTiming.TextureCacheUpdate, ElapsedUS(phaseStart));
 
-    if (!textureCacheChanged && GPU3D.RenderFrameIdentical)
+    if (!textureCacheChanged && GPU3D.RenderFrameIdentical && Parent.Output3DSerial != 0)
     {
         LastRenderFrameSkipped = true;
         return;
@@ -2206,7 +2007,7 @@ void GLRenderer3D::RenderFrame()
     Texcache.BeginRenderFrame();
     TransitionPlan = BuildWideTransitionPlan(GPU3D.RenderPolygonRAM.data(), GPU3D.RenderNumPolygons,
         WideMelon::Enabled() && WideMelon::ExtendWindows, WideMelon::ExpandNarrowBorders);
-    auto transitionScene = BuildWideTransitionMaskScene(GPU3D.RenderPolygonRAM.data(), GPU3D.RenderNumPolygons,
+    auto transitionScene = BuildWideTransitionMaskScene(GPU3D.PresentationPolygons(), GPU3D.PresentationCount(),
         WideMelon::Enabled() && WideMelon::ExtendWindows && (GPU3D.RenderDispCnt & 1),
         WideMelon::Width(), WideMelon::Height(), [&](const Polygon& p, std::vector<u32>& pixels) {
             pixels.resize(TextureWidth(p.TexParam)*TextureHeight(p.TexParam));

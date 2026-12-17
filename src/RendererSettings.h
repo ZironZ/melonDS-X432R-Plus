@@ -25,7 +25,7 @@ struct RendererSettings
     static constexpr int GLCuNNyModelCount = 1;
     static constexpr int GLCuNNyMaxConvPasses = 4;
 
-    static constexpr GLScaleAlgorithm GetGLScaleAlgorithm(int value)
+    static constexpr GLScaleAlgorithm GetScaleAlgorithm(int value)
     {
         switch (value)
         {
@@ -47,6 +47,25 @@ struct RendererSettings
     static constexpr int GetGLScaleAlgorithmIndex(GLScaleAlgorithm value)
     {
         return static_cast<int>(value);
+    }
+
+    // Zero disables the movie pass. Existing selections 1 and 2 keep their
+    // Spline36 and ArtCNN DN meanings when more algorithms are exposed.
+    static constexpr int CutsceneScalerIndex(GLScaleAlgorithm algorithm)
+    {
+        return 1 + GetGLScaleAlgorithmIndex(algorithm);
+    }
+
+    // Stored after the explicit choices to preserve existing configurations.
+    static constexpr int CutsceneAuto = 1 + 1 + static_cast<int>(GLScaleAlgorithm::CuNNy4x32);
+    static constexpr int ResolveCutsceneScaler(int selection, GLScaleAlgorithm hybrid)
+    {
+        return selection == CutsceneAuto ? CutsceneScalerIndex(hybrid) : selection;
+    }
+
+    static constexpr GLScaleAlgorithm CutsceneAlgorithm(int selection)
+    {
+        return selection > 0 ? GetScaleAlgorithm(selection - 1) : GLScaleAlgorithm::Spline36;
     }
 
     static constexpr bool IsGLArtCNNAlgorithm(GLScaleAlgorithm value)
@@ -94,6 +113,13 @@ struct RendererSettings
         OverlayOperatorUpscale = 3,
         ConservativeHybridUpscale = 4,
     };
+
+    static constexpr bool SupportsNative3DProducer(WholeScene2DScaleMode mode)
+    {
+        return mode == WholeScene2DScaleMode::FinalNativeUpscale ||
+               mode == WholeScene2DScaleMode::OverlayOperatorUpscale ||
+               mode == WholeScene2DScaleMode::ConservativeHybridUpscale;
+    }
 
     enum class FinalUpscale3DDownsampleFilter : u8
     {
@@ -216,7 +242,7 @@ struct RendererSettings
     }
 
     // scale factor, for renderers that support upscaling
-    int ScaleFactor;
+    int ScaleFactor = 1;
 
     // Explicit display alpha choices are independent of RGB. Automatic follows
     // the selected upscaler and is resolved before choosing presentation paths.
@@ -316,6 +342,7 @@ struct RendererSettings
         // bias split 3D coverage toward native-like hard ownership instead
         // of using raw high-res visual coverage as opacity
         bool FinalUpscale3DSharpenSplitCoverage = false;
+        bool LegacyFilteredCapture = false;
 
         // use the legacy raw direct3D*alpha endpoint in presentation overlay mode
         // instead of matching the native compositor color endpoint
@@ -388,6 +415,7 @@ struct RendererSettings
                 FinalUpscale3DRepresentativeSemantics == other.FinalUpscale3DRepresentativeSemantics &&
                 FinalUpscale3DSplitSemantics == other.FinalUpscale3DSplitSemantics &&
                 FinalUpscale3DSharpenSplitCoverage == other.FinalUpscale3DSharpenSplitCoverage &&
+                LegacyFilteredCapture == other.LegacyFilteredCapture &&
                 OverlayLegacyUnderlay == other.OverlayLegacyUnderlay &&
                 HybridWindowEdgeAssist == other.HybridWindowEdgeAssist &&
                 HybridTarget2AlphaBlendAssist == other.HybridTarget2AlphaBlendAssist &&
@@ -494,7 +522,7 @@ struct RendererSettings
         // keep frequently changing 3D textures temporarily unscaled
         bool FrequentChangePolicy = false;
 
-        // upload palette-churned textures unscaled first, then upscale later once reused and stable
+        // Show eligible whole textures at native detail until they are reused and stable.
         bool Deferred = false;
 
         // limit filterable mipmap generation for scaled 3D textures so it does not go below native scale
@@ -542,6 +570,8 @@ struct RendererSettings
     };
 
     WholeScene2DScaleSettings WholeScene2D;
+    int CutsceneScaler = CutsceneAuto;
+    bool CutsceneTextures = false;
 
     // decode classic GL 3D texture cache into readable RGBA8 for debugging
     bool ReadableTextureCache;
@@ -559,11 +589,34 @@ struct RendererSettings
     // compute renderer rasterizes above native resolution
     bool HighPrecisionTextureCoordinates = true;
 
-    // force 3D anti-aliasing in OpenGL renderers
+    // force 3D anti-aliasing in accelerated renderers
     bool MSAA = false;
 
     // "improved polygon splitting" (regular OpenGL renderer)
     bool BetterPolygons;
+
+    static constexpr int MaxVulkanRasterScale = 16;
+    static constexpr int MaxVulkanTextureScale = MaxVulkanRasterScale;
+    static constexpr bool SupportsVulkanHybrid(int scale) { return scale >= 2 && scale <= MaxVulkanRasterScale; }
+    static constexpr WholeScene2DScaleMode GetVulkanSceneMode(int value) {
+        if(value==int(WholeScene2DScaleMode::HighResCompositor))return WholeScene2DScaleMode::HighResCompositor;
+        if(value==int(WholeScene2DScaleMode::LegacyNativeUpscale))return WholeScene2DScaleMode::LegacyNativeUpscale;
+        if(value==int(WholeScene2DScaleMode::OverlayOperatorUpscale))return WholeScene2DScaleMode::OverlayOperatorUpscale;
+        return value == int(WholeScene2DScaleMode::ConservativeHybridUpscale)
+            ? WholeScene2DScaleMode::ConservativeHybridUpscale : WholeScene2DScaleMode::FinalNativeUpscale;
+    }
+    static constexpr bool SupportsVulkanFilteredAffineBG(int scale)
+    {
+        // The production GL interpolator still differs at fractional scales.
+        return scale == 2 || scale == 4;
+    }
+    WholeScene2DScaleMode VulkanSceneMode = WholeScene2DScaleMode::FinalNativeUpscale;
+    bool VulkanFinalNativeUpscale = false;
+    bool VulkanHighResolutionCapture = true;
+    bool VulkanOrdinaryLayerReconstruction = false;
+    GLScaleAlgorithm VulkanOrdinaryLayerAlgorithm = GLScaleAlgorithm::Spline36;
+    bool VulkanFinal3DResolve = false;
+    GLScaleAlgorithm VulkanFinalUpscaleAlgorithm = GLScaleAlgorithm::Spline36;
 
     // Apply before resolving Automatic alpha or choosing reconstruction paths.
     void ApplyComputeShaderSupport(bool compute)

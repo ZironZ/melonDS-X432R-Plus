@@ -21,11 +21,11 @@
 
 #include <vector>
 #include "ARCodeFile.h"
+#include "widescreen/Hooks.h"
 #include <atomic>
 
 namespace melonDS
 {
-namespace WideGamePatches { struct VisibilityProfile; }
 class NDS;
 class AREngine
 {
@@ -37,6 +37,14 @@ public:
     void OnCartChanged();
     void ResetGamePatches();
     void RunGamePatches();
+    bool UsePaddedBoxTest() const;
+    bool UseDistantScenery() const;
+    u32 ConfiguredDSRAMMask() const;
+    const WideGamePatches::ThumbHooks* GetThumbHooks(u32 ramMask) const
+    {
+        return BootHooks.RAMMask == ramMask && BootHooks.OnEntry ? &BootHooks : nullptr;
+    }
+    void OnThumbEntry(u32 address) { BootHooks.OnEntry(NDS, *VisibilityFix, address); }
     float GamePatchAspect(int screen) const;
     WidescreenStatus GetWidescreenStatus() const { return PatchStatus.load(); }
 private:
@@ -47,6 +55,8 @@ private:
     melonDS::NDS& NDS;
     ARCode WidescreenCode {};
     const WideGamePatches::VisibilityProfile* VisibilityFix = nullptr;
+    WideGamePatches::RendererRules RendererRules;
+    WideGamePatches::ThumbHooks BootHooks;
     u32 ReportedCullMask = 0;
     bool ReportedCommunity = false;
     std::atomic<float> PatchAspect {1.f};

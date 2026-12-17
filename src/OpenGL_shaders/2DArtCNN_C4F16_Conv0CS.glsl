@@ -25,6 +25,8 @@
 */
 
 #version 430 core
+#ifndef VULKAN_ARTCNN
+#define ARTCNN_BIAS_LAST false
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 #ifdef GL_EXT_shader_explicit_arithmetic_types_float16
 #   define V4 f16vec4
@@ -82,6 +84,8 @@ vec4 artcnn_texel_fetch(sampler2D tex, ivec2 pos)
     return texelFetch(tex, pos, 0);
 }
 
+#endif // VULKAN_ARTCNN
+
 //!DESC ArtCNN C4F16 (Conv2D)
 //!COMPUTE 24 32 12 16
 //!HOOK LUMA
@@ -109,10 +113,14 @@ void main() {
     barrier();
     if (gl_GlobalInvocationID.x >= uint(LUMA_size.x) || gl_GlobalInvocationID.y >= uint(LUMA_size.y))
         return;
-    V4 result0 = V4(-0.0027198044, -0.013629392, -0.015712878, -0.050803013);
-    V4 result1 = V4(-0.02707489, -0.0062177293, 0.0026368732, -0.0029379292);
-    V4 result2 = V4(0.03127001, -0.0039273943, -0.0040966137, -0.0016518718);
-    V4 result3 = V4(0.0028380281, 0.00058883557, 0.013085538, -0.058857743);
+    const V4 bias0 = V4(-0.0027198044, -0.013629392, -0.015712878, -0.050803013);
+    V4 result0 = ARTCNN_BIAS_LAST ? V4(0.0) : bias0;
+    const V4 bias1 = V4(-0.02707489, -0.0062177293, 0.0026368732, -0.0029379292);
+    V4 result1 = ARTCNN_BIAS_LAST ? V4(0.0) : bias1;
+    const V4 bias2 = V4(0.03127001, -0.0039273943, -0.0040966137, -0.0016518718);
+    V4 result2 = ARTCNN_BIAS_LAST ? V4(0.0) : bias2;
+    const V4 bias3 = V4(0.0028380281, 0.00058883557, 0.013085538, -0.058857743);
+    V4 result3 = ARTCNN_BIAS_LAST ? V4(0.0) : bias3;
     const F inp_0_0_0 = inp[0][local_xy.y + 0][local_xy.x + 0];
     const F inp_0_1_0 = inp[0][local_xy.y + 0][local_xy.x + 1];
     const F inp_0_2_0 = inp[0][local_xy.y + 0][local_xy.x + 2];
@@ -159,6 +167,13 @@ void main() {
     result3 += V4(0.08946176, -0.05226282, -0.15308078, -0.0015630769) * inp_0_1_2;
     result3 += V4(-0.018317576, -0.06487258, -0.012865839, 0.13352033) * inp_0_2_2;
     const ivec2 output_base = ivec2(gl_GlobalInvocationID) * ivec2(2, 2);
+    if (ARTCNN_BIAS_LAST)
+    {
+        result0 += bias0;
+        result1 += bias1;
+        result2 += bias2;
+        result3 += bias3;
+    }
     imageStore(out_image, output_base + ivec2(0, 0), result0);
     imageStore(out_image, output_base + ivec2(1, 0), result1);
     imageStore(out_image, output_base + ivec2(0, 1), result2);

@@ -25,6 +25,7 @@
 */
 
 #version 430 core
+#ifndef VULKAN_ARTCNN
 // Generated from ArtCNN_C4F16_DN.glsl, pass: Depth-To-Space.
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(rgba16f, binding = 0) writeonly uniform image2D out_image;
@@ -39,6 +40,8 @@ vec4 artcnn_texel_fetch(sampler2D tex, ivec2 pos)
         return vec4(0.0);
     return texelFetch(tex, pos, 0);
 }
+
+#endif // VULKAN_ARTCNN
 
 void main()
 {

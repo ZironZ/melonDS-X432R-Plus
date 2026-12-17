@@ -112,7 +112,7 @@ POLICY_TEST(CleanLegacyChecklistBlockers)
              HybridCleanLegacyBlockReason::FinalUpscaleNative3D);
 
     inputs = MakeEligibleInputs();
-    inputs.CaptureTransportActive = true;
+    inputs.CaptureTransportBlocksCandidate = true;
     CHECK_EQ(ChooseHybridCleanLegacyBlockReason(inputs),
              HybridCleanLegacyBlockReason::CaptureTransportActive);
 

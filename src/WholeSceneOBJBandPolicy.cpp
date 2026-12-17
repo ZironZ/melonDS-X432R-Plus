@@ -486,7 +486,6 @@ WholeSceneOBJOperandPlan BuildWholeSceneOBJForegroundOperandPlan(
         operands.push_back(operand);
     }
 
-    int nextPresentationIndex = summary.BandCount;
     for (const auto& input : classification.AffineInputs)
     {
         const int totalPriority = static_cast<int>(input.Priority) * 128 +
@@ -533,8 +532,8 @@ WholeSceneOBJOperandPlan BuildWholeSceneOBJForegroundOperandPlan(
         // 2x partitions. Keep an affine mode-1 role as a semantic operator;
         // do not allocate and rerun a separate full-screen scaler product for
         // it. Ordinary mode-1 roles retain their existing presentation layer.
-        operand.PresentationIndex = member.IsAffine
-            ? -1 : nextPresentationIndex++;
+        // Assign dense presentation slots after grouping.
+        operand.PresentationIndex = member.IsAffine ? -1 : 0;
         operand.MinTotalPriority = member.TotalPriority;
         operand.MaxTotalPriority = member.TotalPriority;
         operand.OBJMode = member.OBJMode;
@@ -557,15 +556,19 @@ WholeSceneOBJOperandPlan BuildWholeSceneOBJForegroundOperandPlan(
         }
     }
 
-    // Adjacent affine groups have no semantic operand between them, so one
-    // selected-sprite render preserves their internal depth/OAM order while
-    // avoiding one full-screen pass per singleton sprite.
+    // Resolve adjacent ordinary mode-1 sprites at the same priority as a
+    // single OAM winner before applying EVA/EVB. Otherwise their overlap
+    // blends a second time. Keep affine mode-1, interleaved operands and
+    // the no-affine extension's proven isolated products separate.
+    int nextPresentationIndex = summary.BandCount;
     for (const auto& operand : operands)
     {
+        const bool ordinarySpecial = operand.Kind == WholeSceneOBJOperandKind::SemiTransparentOBJ &&
+                                     operand.PresentationIndex >= 0;
         if (!plan.BackToFront.empty() &&
-            operand.Kind == WholeSceneOBJOperandKind::AffinePartition &&
-            plan.BackToFront.back().Kind ==
-                WholeSceneOBJOperandKind::AffinePartition &&
+            plan.BackToFront.back().Kind == operand.Kind &&
+            (operand.Kind == WholeSceneOBJOperandKind::AffinePartition ||
+             (hasAffineOBJ && ordinarySpecial && plan.BackToFront.back().PresentationIndex >= 0)) &&
             operand.MinTotalPriority / 128 ==
                 plan.BackToFront.back().MinTotalPriority / 128)
         {
@@ -583,6 +586,8 @@ WholeSceneOBJOperandPlan BuildWholeSceneOBJForegroundOperandPlan(
         auto emitted = operand;
         if (emitted.Kind == WholeSceneOBJOperandKind::AffinePartition)
             emitted.BandIndex = -1;
+        if (ordinarySpecial)
+            emitted.PresentationIndex = nextPresentationIndex++;
         plan.BackToFront.push_back(emitted);
     }
 

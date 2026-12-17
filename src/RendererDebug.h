@@ -120,6 +120,9 @@ enum class WholeScene2DDebugView : u8
     NativeOBJSourceAtlas,
     StrictAffineEnhancedOBJSourceAtlas,
     StrictAffineAssembledOBJSourceAtlas,
+    FinalUpscaleInputTop,
+    FinalUpscaleInputBottom,
+    Expanded3D,
 };
 
 struct WholeScene2DEngineDebugIdentity

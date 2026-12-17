@@ -16,6 +16,16 @@
     with melonDS. If not, see http://www.gnu.org/licenses/.
 */
 
+#include "OBJSourceLayout.h"
+#include "OBJSourceLayoutShader.h"
+#include "OBJSourceSamplingShader.h"
+#include "SourceReconstructionShader.h"
+#include "PixelCenterSamplingShader.h"
+#include "PixelCenterSampling.h"
+#include "AffineScanlinePresentation.h"
+#include "OBJGeometry.h"
+#include "LocalizedOBJPresentation.h"
+#include "TextBGScanline.h"
 #include <algorithm>
 #include <assert.h>
 #include <chrono>
@@ -23,47 +33,36 @@
 #include <cstdlib>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 #include "GPU_OpenGL.h"
+#include "CapturePresentation.h"
 #include "GPU2D_OpenGL.h"
-#include "GLBitmapRowStaging.h"
+#include "AffineLayerStack.h"
+#include "BGSourceShader.h"
+#include "LCDRouteShadow.h"
+#include "GPU2D_OpenGL_Internal.h"
+#include "BitmapRowSampling.h"
 #include "WholeSceneOpaqueAssemblyPolicy.h"
 #include "WideWindowPolicy.h"
+#include "WindowScanlineLatch.h"
 #include "WideMelon.h"
 #include "WideCoverPolicy.h"
+#include "WideCoverOBJ.h"
 #include "GPU.h"
 #include "GPU3D.h"
 #include "OpenGLSupport.h"
+#include "OpenGLProgramBatch.h"
 #include "WholeSceneCompositorInput.h"
-#include "OpenGL_shaders/2DNNEDI3_VerticalCS.h"
-#include "OpenGL_shaders/2DNNEDI3_HorizontalCS.h"
-
-extern const char* k2DCuNNy4x32_InCS;
-extern const char* k2DCuNNy4x32_Conv1CS;
-extern const char* k2DCuNNy4x32_Conv2CS;
-extern const char* k2DCuNNy4x32_Conv3CS;
-extern const char* k2DCuNNy4x32_Conv4CS;
-extern const char* k2DCuNNy4x32_OutShuffleCS;
-
-extern const char* k2DArtCNN_C4F16_Conv0CS;
-extern const char* k2DArtCNN_C4F16_Conv1CS;
-extern const char* k2DArtCNN_C4F16_Conv2CS;
-extern const char* k2DArtCNN_C4F16_Conv3CS;
-extern const char* k2DArtCNN_C4F16_Conv4CS;
-extern const char* k2DArtCNN_C4F16_Conv5CS;
-extern const char* k2DArtCNN_C4F16_Conv6CS;
-extern const char* k2DArtCNN_C4F16_DepthToSpaceCS;
-extern const char* k2DArtCNN_C4F16DN_Conv0CS;
-extern const char* k2DArtCNN_C4F16DN_Conv1CS;
-extern const char* k2DArtCNN_C4F16DN_Conv2CS;
-extern const char* k2DArtCNN_C4F16DN_Conv3CS;
-extern const char* k2DArtCNN_C4F16DN_Conv4CS;
-extern const char* k2DArtCNN_C4F16DN_Conv5CS;
-extern const char* k2DArtCNN_C4F16DN_Conv6CS;
-extern const char* k2DArtCNN_C4F16DN_DepthToSpaceCS;
-
+#include "ResolvedOBJShader.h"
+#include "LayerCompositionShader.h"
+#include "BGSourceFilteringShader.h"
 namespace melonDS
 {
+
+using GL2D::glDefaultTexParams;
+using GL2D::SetUniform1iIfPresent;
+using GL2D::SetUniform2iIfPresent;
 using Platform::Log;
 using Platform::LogLevel;
 
@@ -76,6 +75,7 @@ using Platform::LogLevel;
 #include "OpenGL_shaders/2DCompositorVS.h"
 #include "OpenGL_shaders/2DCompositorFS.h"
 #include "OpenGL_shaders/2DNativePrepassFS.h"
+#include "OpenGL_shaders/2DFilterInputChangeFS.h"
 #include "OpenGL_shaders/2DNativeUpscaleFS.h"
 #include "OpenGL_shaders/2DNativeBoundaryGuardFS.h"
 #include "OpenGL_shaders/2DNativeResolveFS.h"
@@ -106,6 +106,7 @@ using Platform::LogLevel;
 
 namespace
 {
+constexpr u32 kDisplayWindowMask = 0xE000u; // WIN0, WIN1, OBJ window
 constexpr u32 kWholeSceneDirtyDispCntLayer = 1u << 0;
 constexpr u32 kWholeSceneDirtyDispCntCompositor = 1u << 1;
 constexpr u32 kWholeSceneDirtyLayerEnable = 1u << 2;
@@ -124,7 +125,15 @@ constexpr u32 kWholeSceneMiscEVB = 1u << 4;
 constexpr u32 kWholeSceneMiscEVY = 1u << 5;
 constexpr u32 kWholeSceneMiscParentPartial = 1u << 6;
 
+// Decoded tiles (2/3) and VRAM bitmaps (4/5) share affine sampling.
+// Live 3D and retained captures have independent source lifetimes.
+constexpr bool IsAffineBGSource(u32 type)
+{
+    return type >= 2 && type <= 5;
+}
+
 // Keep these values synchronized with AffineOBJCoverage_* in 2DSpriteFS.
+constexpr int kAffineOBJCoverageWindow = 10;
 constexpr int kAffineOBJCoverageScalerAlpha = 1;
 constexpr int kAffineOBJCoverageNativeAlpha = 5;
 constexpr int kAffineOBJCoverageScalerContour = 6;
@@ -149,398 +158,11 @@ int ChooseAffineOBJSubpixelCoverageMode(bool scalerAlpha)
     return scalerAlpha ? 0 : kAffineOBJCoverageSpline36Contour;
 }
 
-enum class CaptureRepresentationEffectOwner : u8
-{
-    None = 0,
-    CurrentEngine = 1,
-    SourceA = 2,
-    FinalDisplay = 3,
-    Unknown = 4,
-};
-
-enum class CaptureRepresentationEffectCompatibility : u8
-{
-    IncompatibleOrNoProduct = 0,
-    Compatible = 1,
-    UnknownNeedsProof = 2,
-};
-
-enum class CaptureRepresentationFallbackClass : u8
-{
-    None = 0,
-    NativeCurrent = 1,
-    PostprocessFinal = 2,
-    Overlay = 3,
-    ExactFullCapture = 4,
-    MissingProduct = 5,
-    NormalHybrid = 6,
-};
-
-bool CaptureRepresentationHasContentProof(const WholeSceneRenderTrace& trace)
-{
-    if (trace.CaptureProductKind == WholeSceneCaptureProductKind::None ||
-        trace.CaptureRenderAction == WholeSceneCaptureRenderAction::None ||
-        trace.CaptureRenderAction == WholeSceneCaptureRenderAction::RenderNormalHybridFallback)
-    {
-        return false;
-    }
-
-    if (trace.CaptureProofKind != WholeSceneCaptureProofKind::None)
-        return true;
-
-    return trace.CaptureProductKind == WholeSceneCaptureProductKind::FullCaptureProduct &&
-           trace.SourceAFullProductEventValid;
-}
-
-bool CaptureRepresentationHasRouteProof(const WholeSceneRenderTrace& trace)
-{
-    switch (trace.CaptureProofKind)
-    {
-    case WholeSceneCaptureProofKind::ExactCaptureEvent:
-    case WholeSceneCaptureProofKind::RouteStateIdentity:
-    case WholeSceneCaptureProofKind::ActiveBackgroundEpoch:
-    case WholeSceneCaptureProofKind::HandoffRouteKey:
-    case WholeSceneCaptureProofKind::DirectFinalPresentationMatch:
-    case WholeSceneCaptureProofKind::CurrentOverlayEligibility:
-    case WholeSceneCaptureProofKind::Source3DSceneIdentity:
-        return true;
-    case WholeSceneCaptureProofKind::None:
-    default:
-        return false;
-    }
-}
-
-CaptureRepresentationEffectOwner CaptureRepresentationEffectOwnerForTrace(
-    const WholeSceneRenderTrace& trace)
-{
-    switch (trace.CaptureRequestKind)
-    {
-    case WholeSceneCaptureRequestKind::CapturedLayerConsumer:
-        return CaptureRepresentationEffectOwner::SourceA;
-    case WholeSceneCaptureRequestKind::DirectFinalConsumer:
-    case WholeSceneCaptureRequestKind::MainVRAMDisplayConsumer:
-        return CaptureRepresentationEffectOwner::FinalDisplay;
-    case WholeSceneCaptureRequestKind::LiveOverlayProducer:
-    case WholeSceneCaptureRequestKind::HandoffConsumer:
-        return CaptureRepresentationEffectOwner::CurrentEngine;
-    case WholeSceneCaptureRequestKind::None:
-    default:
-        break;
-    }
-
-    if (trace.Path == WholeSceneRenderPath::SourceACaptureReplacement)
-        return CaptureRepresentationEffectOwner::SourceA;
-    if (trace.Path == WholeSceneRenderPath::PhysicalFinalPostprocessInput)
-        return CaptureRepresentationEffectOwner::FinalDisplay;
-    if (trace.Path == WholeSceneRenderPath::CaptureBackedHandoff ||
-        trace.Path == WholeSceneRenderPath::CaptureEpochOverlay)
-        return CaptureRepresentationEffectOwner::CurrentEngine;
-
-    return CaptureRepresentationEffectOwner::None;
-}
-
-CaptureRepresentationFallbackClass CaptureRepresentationFallbackForTrace(
-    const WholeSceneRenderTrace& trace)
-{
-    if (trace.Path == WholeSceneRenderPath::Current)
-        return CaptureRepresentationFallbackClass::NativeCurrent;
-    if (trace.Path == WholeSceneRenderPath::PhysicalFinalPostprocessInput)
-        return CaptureRepresentationFallbackClass::PostprocessFinal;
-    if (trace.Path == WholeSceneRenderPath::OverlayOperatorUpscale)
-        return CaptureRepresentationFallbackClass::Overlay;
-    if (trace.CaptureProductKind == WholeSceneCaptureProductKind::FullCaptureProduct)
-        return CaptureRepresentationFallbackClass::ExactFullCapture;
-    if (trace.CaptureRenderAction == WholeSceneCaptureRenderAction::RenderNormalHybridFallback)
-        return CaptureRepresentationFallbackClass::NormalHybrid;
-    if (trace.CaptureProductKind == WholeSceneCaptureProductKind::None &&
-        (trace.Path == WholeSceneRenderPath::SourceACaptureReplacement ||
-         trace.Path == WholeSceneRenderPath::CaptureBackedHandoff ||
-         trace.Path == WholeSceneRenderPath::CaptureEpochOverlay))
-        return CaptureRepresentationFallbackClass::MissingProduct;
-
-    return CaptureRepresentationFallbackClass::None;
-}
-
-WholeSceneCaptureProductPresentationClass CaptureRepresentationProductClassForTrace(
-    const WholeSceneRenderTrace& trace)
-{
-    return static_cast<WholeSceneCaptureProductPresentationClass>(
-        trace.SourceAChosenProductPresentationClass);
-}
-
 u32 HashPresentationValue(u32 hash, u32 value)
 {
     hash ^= value;
     hash *= 16777619u;
     return hash;
-}
-
-u32 PackedMasterBrightnessTraceState(u16 masterBrightness)
-{
-    const u32 mode = (masterBrightness >> 14) & 0x3u;
-    const u32 factor = std::min<u32>(masterBrightness & 0x1Fu, 16u);
-    return (mode << 8) | factor;
-}
-
-bool IsMasterBrightnessActive(u16 masterBrightness)
-{
-    const u32 mode = (masterBrightness >> 14) & 0x3u;
-    const u32 factor = std::min<u32>(masterBrightness & 0x1Fu, 16u);
-    return (mode == 1 || mode == 2) && factor > 0;
-}
-
-const char* kArtCNNModelLabels[RendererSettings::GLArtCNNModelCount] = {
-    "C4F16DN",
-    "C4F16",
-};
-
-const char* kArtCNNConvShaderSources[RendererSettings::GLArtCNNModelCount][7] = {
-    {
-        ::k2DArtCNN_C4F16DN_Conv0CS,
-        ::k2DArtCNN_C4F16DN_Conv1CS,
-        ::k2DArtCNN_C4F16DN_Conv2CS,
-        ::k2DArtCNN_C4F16DN_Conv3CS,
-        ::k2DArtCNN_C4F16DN_Conv4CS,
-        ::k2DArtCNN_C4F16DN_Conv5CS,
-        ::k2DArtCNN_C4F16DN_Conv6CS,
-    },
-    {
-        ::k2DArtCNN_C4F16_Conv0CS,
-        ::k2DArtCNN_C4F16_Conv1CS,
-        ::k2DArtCNN_C4F16_Conv2CS,
-        ::k2DArtCNN_C4F16_Conv3CS,
-        ::k2DArtCNN_C4F16_Conv4CS,
-        ::k2DArtCNN_C4F16_Conv5CS,
-        ::k2DArtCNN_C4F16_Conv6CS,
-    },
-};
-
-const char* kArtCNNDepthToSpaceSources[RendererSettings::GLArtCNNModelCount] = {
-    ::k2DArtCNN_C4F16DN_DepthToSpaceCS,
-    ::k2DArtCNN_C4F16_DepthToSpaceCS,
-};
-
-const char* kCuNNyModelLabels[RendererSettings::GLCuNNyModelCount] = {
-    "4x32",
-};
-
-struct CuNNyModelInfo
-{
-    const char* InShader;
-    const char* ConvShaders[RendererSettings::GLCuNNyMaxConvPasses];
-    const char* OutShader;
-    int ConvPasses;
-    int WorkScaleX;
-    int WorkScaleY;
-    int FinalWorkScaleX;
-    int FinalWorkScaleY;
-    bool RGB;
-};
-
-const CuNNyModelInfo kCuNNyModels[RendererSettings::GLCuNNyModelCount] = {
-    {
-        ::k2DCuNNy4x32_InCS,
-        {
-            ::k2DCuNNy4x32_Conv1CS,
-            ::k2DCuNNy4x32_Conv2CS,
-            ::k2DCuNNy4x32_Conv3CS,
-            ::k2DCuNNy4x32_Conv4CS,
-        },
-        ::k2DCuNNy4x32_OutShuffleCS,
-        4,
-        4, 2,
-        4, 2,
-        true,
-    },
-};
-
-void SetUniform1iIfPresent(GLuint shader, const char* name, GLint value)
-{
-    const GLint loc = glGetUniformLocation(shader, name);
-    if (loc >= 0)
-        glUniform1i(loc, value);
-}
-
-void SetUniform2iIfPresent(GLuint shader, const char* name, GLint x, GLint y)
-{
-    const GLint loc = glGetUniformLocation(shader, name);
-    if (loc >= 0)
-        glUniform2i(loc, x, y);
-}
-
-void SetUniform1fIfPresent(GLuint shader, const char* name, GLfloat value)
-{
-    const GLint loc = glGetUniformLocation(shader, name);
-    if (loc >= 0)
-        glUniform1f(loc, value);
-}
-
-void SetUniform2fIfPresent(GLuint shader, const char* name, GLfloat x, GLfloat y)
-{
-    const GLint loc = glGetUniformLocation(shader, name);
-    if (loc >= 0)
-        glUniform2f(loc, x, y);
-}
-
-void SetUniform4fIfPresent(GLuint shader, const char* name, GLfloat x, GLfloat y, GLfloat z, GLfloat w)
-{
-    const GLint loc = glGetUniformLocation(shader, name);
-    if (loc >= 0)
-        glUniform4f(loc, x, y, z, w);
-}
-
-constexpr const char* kCuNNyWorkSamplerUniforms[] = {
-    "in_raw",
-    "conv1_raw",
-    "conv2_raw",
-    "conv3_raw",
-    "conv4_raw",
-    "conv5_raw",
-    "conv6_raw",
-    "conv7_raw",
-    "conv8_raw",
-};
-
-constexpr const char* kCuNNyMulUniforms[] = {
-    "LUMA_mul",
-    "MAIN_mul",
-    "in_mul",
-    "conv1_mul",
-    "conv2_mul",
-    "conv3_mul",
-    "conv4_mul",
-    "conv5_mul",
-    "conv6_mul",
-    "conv7_mul",
-    "conv8_mul",
-};
-
-constexpr const char* kCuNNyWorkPointUniforms[] = {
-    "in_pt",
-    "conv1_pt",
-    "conv2_pt",
-    "conv3_pt",
-    "conv4_pt",
-    "conv5_pt",
-    "conv6_pt",
-    "conv7_pt",
-    "conv8_pt",
-};
-
-void SetCuNNyProgramDefaults(GLuint shader)
-{
-    glUseProgram(shader);
-    SetUniform1iIfPresent(shader, "LUMA_raw", 1);
-    SetUniform1iIfPresent(shader, "MAIN_raw", 1);
-    for (const char* name : kCuNNyWorkSamplerUniforms)
-        SetUniform1iIfPresent(shader, name, 0);
-    for (const char* name : kCuNNyMulUniforms)
-        SetUniform4fIfPresent(shader, name, 1.0f, 1.0f, 1.0f, 1.0f);
-}
-
-constexpr const char* kArtCNNSamplerUniforms[] = {
-    "LUMA_raw",
-    "conv2d_raw",
-    "conv2d_1_raw",
-    "conv2d_2_raw",
-    "conv2d_3_raw",
-    "conv2d_4_raw",
-    "conv2d_5_raw",
-    "conv2d_6_raw",
-};
-constexpr int kArtCNNSamplerUniformCount = sizeof(kArtCNNSamplerUniforms) / sizeof(kArtCNNSamplerUniforms[0]);
-
-constexpr const char* kArtCNNMulUniforms[] = {
-    "LUMA_mul",
-    "conv2d_mul",
-    "conv2d_1_mul",
-    "conv2d_2_mul",
-    "conv2d_3_mul",
-    "conv2d_4_mul",
-    "conv2d_5_mul",
-    "conv2d_6_mul",
-};
-
-void SetArtCNNComputeProgramDefaults(GLuint shader)
-{
-    glUseProgram(shader);
-    for (int i = 0; i < (int)kArtCNNSamplerUniformCount; i++)
-        SetUniform1iIfPresent(shader, kArtCNNSamplerUniforms[i], i);
-    for (const char* name : kArtCNNMulUniforms)
-        SetUniform1fIfPresent(shader, name, 1.0f);
-}
-
-void SetNNEDI3ComputeProgramDefaults(GLuint shader)
-{
-    glUseProgram(shader);
-    SetUniform1iIfPresent(shader, "Source", 0);
-    SetUniform1iIfPresent(shader, "uPredictAlpha", false);
-    SetUniform1iIfPresent(shader, "uAlphaOnly", false);
-}
-
-void SetArtCNNSizeUniform(GLuint shader, const char* sizeName, const char* pointName, GLfloat width, GLfloat height)
-{
-    SetUniform2fIfPresent(shader, sizeName, width, height);
-    SetUniform2fIfPresent(shader, pointName, 1.0f / width, 1.0f / height);
-}
-
-void SetArtCNNComputeSizeUniforms(GLuint shader, int nativeWidth, int nativeHeight)
-{
-    const GLfloat width = (GLfloat)nativeWidth;
-    const GLfloat height = (GLfloat)nativeHeight;
-    const GLfloat width2x = width * 2.0f;
-    const GLfloat height2x = height * 2.0f;
-
-    SetArtCNNSizeUniform(shader, "LUMA_size", "LUMA_pt", width, height);
-    SetArtCNNSizeUniform(shader, "conv2d_size", "conv2d_pt", width2x, height2x);
-    SetArtCNNSizeUniform(shader, "conv2d_1_size", "conv2d_1_pt", width2x, height2x);
-    SetArtCNNSizeUniform(shader, "conv2d_2_size", "conv2d_2_pt", width2x, height2x);
-    SetArtCNNSizeUniform(shader, "conv2d_3_size", "conv2d_3_pt", width2x, height2x);
-    SetArtCNNSizeUniform(shader, "conv2d_4_size", "conv2d_4_pt", width2x, height2x);
-    SetArtCNNSizeUniform(shader, "conv2d_5_size", "conv2d_5_pt", width2x, height2x);
-    SetArtCNNSizeUniform(shader, "conv2d_6_size", "conv2d_6_pt", width, height);
-}
-
-void BindTextureUnit(int unit, GLuint texture)
-{
-    glActiveTexture(GL_TEXTURE0 + unit);
-    glBindTexture(GL_TEXTURE_2D, texture);
-}
-
-std::string FormatHex(u32 value, int digits)
-{
-    char text[16];
-    snprintf(text, sizeof(text), "0x%0*X", digits, value);
-    return text;
-}
-
-std::string StrictAffineUnderlayProofSummary(bool candidate, u32 reasons)
-{
-    if (!candidate)
-        return "not-candidate";
-    if (reasons == StrictAffineUnderlayRejectNone)
-        return "proven";
-
-    std::string summary;
-    auto add = [&summary](const char* reason)
-    {
-        if (!summary.empty())
-            summary += ",";
-        summary += reason;
-    };
-    if (reasons & StrictAffineUnderlayRejectInvalidRange)
-        add("invalid-range");
-    if (reasons & StrictAffineUnderlayRejectLowerBG)
-        add("lower-bg");
-    if (reasons & StrictAffineUnderlayRejectLowerOBJ)
-        add("lower-obj");
-    if (reasons & StrictAffineUnderlayRejectBackdropVaries)
-        add("varying-backdrop");
-    if (reasons & StrictAffineUnderlayRejectTarget1Mismatch)
-        add("target1-mismatch");
-    if (reasons & StrictAffineUnderlayRejectTarget2Mismatch)
-        add("target2-mismatch");
-    return summary;
 }
 
 u64 ElapsedUS(std::chrono::steady_clock::time_point start)
@@ -557,70 +179,6 @@ constexpr u32 kWholeSceneCurrentFragmentationGuardThreshold = 64;
 constexpr u32 kWholeSceneHybridFragmentationGuardHoldFrames = 12;
 constexpr u32 kWholeSceneCurrentFragmentationGuardHoldFrames = 12;
 
-const char* DisplayModeName(bool subEngine, u32 mode)
-{
-    if (subEngine)
-    {
-        switch (mode & 0x1)
-        {
-        case 0: return "off";
-        case 1: return "BG/OBJ";
-        }
-    }
-
-    switch (mode & 0x3)
-    {
-    case 0: return "off";
-    case 1: return "BG/OBJ";
-    case 2: return "VRAM display";
-    case 3: return "display FIFO";
-    default: return "unknown";
-    }
-}
-
-const char* BlendEffectName(u32 effect)
-{
-    switch (effect & 0x3)
-    {
-    case 0: return "none";
-    case 1: return "alpha";
-    case 2: return "brightness up";
-    case 3: return "brightness down";
-    default: return "unknown";
-    }
-}
-
-std::string LayerEnableSummary(u32 bits)
-{
-    std::string text;
-    const char* names[5] = {"BG0", "BG1", "BG2", "BG3", "OBJ"};
-    for (int i = 0; i < 5; i++)
-    {
-        if (i)
-            text += " ";
-        text += names[i];
-        text += "=";
-        text += (bits & (1u << i)) ? "1" : "0";
-    }
-    return text;
-}
-
-const char* BGLayerTypeName(u32 type)
-{
-    switch (type)
-    {
-    case 0: return "text 16-color";
-    case 1: return "text 256-color";
-    case 2: return "affine";
-    case 3: return "affine 256-color";
-    case 4: return "bitmap";
-    case 5: return "direct-color bitmap";
-    case 6: return "Direct3D";
-    case 7: return "capture-backed 128-wide bitmap";
-    case 8: return "capture-backed 256-wide bitmap";
-    default: return "unknown";
-    }
-}
 }
 
 
@@ -657,11 +215,9 @@ GLRenderer2D::GLRenderer2D(melonDS::GPU2D& gpu2D, GLRenderer& parent)
     WholeSceneScaleHybridStrictAffineTopTextBG = false;
     WholeSceneScaleHybridStrictAffineMaskedOBJMLAA = false;
     ResetStrictAffineGeometryDemand();
-    CuNNyShaderOwner = this;
-    ArtCNNShaderOwner = this;
-    NNEDI3ComputeShaderOwner = this;
     WholeSceneDebugViewsActive.store(false, std::memory_order_relaxed);
     WholeSceneScaleState = WholeSceneScaleEligibility::ScreenUnavailable;
+    PreparedPresentation = {};
     WholeSceneTrace = {};
     WholeScenePlan = {};
     WholeSceneExecutionTrace = {};
@@ -682,27 +238,6 @@ GLRenderer2D::GLRenderer2D(melonDS::GPU2D& gpu2D, GLRenderer& parent)
     WholeSceneHybridFragmentationGuardTripped = false;
     WholeSceneCurrentFragmentationGuardTripped = false;
     WholeSceneFullFrameFinalizerUnsafeFrame = false;
-    WholeSceneNativeChunkAccumulationPasses = 0;
-    WholeSceneFullFrameFinalizerPasses = 0;
-    WholeSceneNativeProductValidRows = 0;
-    WholeSceneNativeProductsFrameComplete = false;
-    memset(WholeSceneNativeProductRowValid, 0, sizeof(WholeSceneNativeProductRowValid));
-    for (auto& identity : WholeSceneNativeProductRowIdentities)
-        identity = {};
-    WholeSceneNativeProductRowIdentityValid = true;
-    WholeSceneNativeProductRowIdentityFailure =
-        WholeSceneNativeProductRowIdentityInvalidReason::None;
-    WholeSceneNativeProductIdentityRows = 0;
-    WholeSceneNativeProductFrameIdentity = 0;
-    WholeSceneNativeProductEpochValid = true;
-    WholeSceneNativeProductEpochInvalidReason = 0;
-    WholeSceneNativeProductEligibilityInitialized = false;
-    WholeSceneNativeProductFrameEligibility = WholeSceneScaleEligibility::ScreenUnavailable;
-    WholeSceneNativeProductLastEligibility = WholeSceneScaleEligibility::ScreenUnavailable;
-    WholeSceneNativeProductPathInitialized = false;
-    WholeSceneNativeProductFramePath = WholeSceneRenderPath::None;
-    WholeSceneNativeProductLastPath = WholeSceneRenderPath::None;
-    WholeSceneNativeProductFinalizerPathSeen = false;
     WholeSceneOverlayEndpointsValid = false;
     WholeSceneOverlayEndpointSourceTex = 0;
     WholeSceneSourceABlitFB = 0;
@@ -724,81 +259,217 @@ GLRenderer2D::GLRenderer2D(melonDS::GPU2D& gpu2D, GLRenderer& parent)
     }
 }
 
-#define glDefaultTexParams(target) \
-    glTexParameteri(target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); \
-    glTexParameteri(target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE); \
-    glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_NEAREST); \
-    glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+static std::string WithCachedOBJArtwork(std::string source)
+{
+#include "OpenGL_shaders/CachedOBJArtwork.h"
+    const std::string marker = "// CACHED_OBJ_ARTWORK";
+    source.replace(source.find(marker), marker.size(), kCachedOBJArtwork);
+    return source;
+}
 
-bool GLRenderer2D::InitShaders()
+static std::string CompositorFragmentSource(bool enhanced)
+{
+#include "OpenGL_shaders/AffineOBJStack.h"
+    std::string source = k2DCompositorFS;
+    if (!enhanced)
+        source.insert(source.find('\n') + 1, "#define STANDARD_COMPOSITOR\n");
+    const std::string marker = "// AFFINE_OBJ_STACK";
+    source.replace(source.find(marker), marker.size(), kAffineOBJStack);
+    return WithCachedOBJArtwork(WithPixelCenterSampling(WithResolvedOrdinaryOBJ(
+        WithBGSourceFiltering(WithLayerCompositionRules(source)))));
+}
+
+static bool AddCompositor(OpenGL::ProgramBatch& programs, GLuint& shader, bool enhanced)
+{
+    return programs.Add(shader,
+                      k2DCompositorVS, CompositorFragmentSource(enhanced).c_str(),
+                      enhanced ? "2DCompositorShader" : "2DStandardCompositorShader",
+                      {{"vPosition", 0}},
+                      {{"oColor", 0},
+                       {"oPresentation", 1},
+                       {"oPresentationUnderlay", 2},
+                       {"oOverlapSemantic", 3},
+                       {"oOverlapUnderlay", 4},
+                       {"oOverlapDecisions", 5}});
+}
+
+void GLRenderer2D::CompositorProgram::BindInputs()
+{
+    GLint uniloc;
+    glUseProgram(Shader);
+
+    uniloc = glGetUniformLocation(Shader, "BGLayerTex[0]");
+    glUniform1i(uniloc, 0);
+    uniloc = glGetUniformLocation(Shader, "BGLayerTex[1]");
+    glUniform1i(uniloc, 1);
+    uniloc = glGetUniformLocation(Shader, "BGLayerTex[2]");
+    glUniform1i(uniloc, 2);
+    uniloc = glGetUniformLocation(Shader, "BGLayerTex[3]");
+    glUniform1i(uniloc, 3);
+    uniloc = glGetUniformLocation(Shader, "OBJLayerTex");
+    glUniform1i(uniloc, 4);
+    uniloc = glGetUniformLocation(Shader, "Capture128Tex");
+    glUniform1i(uniloc, 5);
+    uniloc = glGetUniformLocation(Shader, "Capture256Tex");
+    glUniform1i(uniloc, 6);
+    uniloc = glGetUniformLocation(Shader, "StackArtwork");
+    glUniform1i(uniloc, 7);
+    uniloc = glGetUniformLocation(Shader, "BGLayerMetaTex[0]");
+    glUniform1i(uniloc, 8);
+    uniloc = glGetUniformLocation(Shader, "BGLayerMetaTex[1]");
+    glUniform1i(uniloc, 9);
+    uniloc = glGetUniformLocation(Shader, "BGLayerMetaTex[2]");
+    glUniform1i(uniloc, 10);
+    uniloc = glGetUniformLocation(Shader, "BGLayerMetaTex[3]");
+    glUniform1i(uniloc, 11);
+    uniloc = glGetUniformLocation(Shader, "Direct3DCoverageTex");
+    glUniform1i(uniloc, 12);
+    uniloc = glGetUniformLocation(Shader, "EnhancedBGLayerTex[0]");
+    glUniform1i(uniloc, 13);
+    uniloc = glGetUniformLocation(Shader, "EnhancedBGLayerTex[1]");
+    glUniform1i(uniloc, 14);
+    uniloc = glGetUniformLocation(Shader, "EnhancedBGLayerTex[2]");
+    glUniform1i(uniloc, 15);
+    uniloc = glGetUniformLocation(Shader, "EnhancedBGLayerTex[3]");
+    glUniform1i(uniloc, 16);
+    uniloc = glGetUniformLocation(Shader,
+                                 "XBRZPresentationOBJLayerTex");
+    glUniform1i(uniloc, 17);
+    glUniform1i(glGetUniformLocation(Shader, "OrdinaryPresentationTex"), 18);
+    glUniform1i(glGetUniformLocation(Shader, "NativeOrdinaryOBJLayerTex"), 19);
+    const GLuint spriteBlock = glGetUniformBlockIndex(Shader, "ubSpriteConfig");
+    if (spriteBlock != GL_INVALID_INDEX)
+        glUniformBlockBinding(Shader, spriteBlock, 21);
+    StackSettings = glGetUniformLocation(Shader, "uStackSettings");
+    StackBounds = glGetUniformLocation(Shader, "uStackBounds");
+    StackSources = glGetUniformLocation(Shader, "uStackSources");
+    IsolatedAffineULoc = glGetUniformLocation(Shader, "uIsolatedAffine");
+    OrdinaryUnderlayULoc = glGetUniformLocation(Shader, "uOrdinaryUnderlay");
+
+    uniloc = glGetUniformBlockIndex(Shader, "ubBGConfig");
+    glUniformBlockBinding(Shader, uniloc, 20);
+    uniloc = glGetUniformBlockIndex(Shader, "ubScanlineConfig");
+    glUniformBlockBinding(Shader, uniloc, 22);
+    uniloc = glGetUniformBlockIndex(Shader, "ubCompositorConfig");
+    glUniformBlockBinding(Shader, uniloc, 23);
+
+    ScaleULoc = glGetUniformLocation(Shader, "uScaleFactor");
+    OBJNativeResolutionULoc = glGetUniformLocation(Shader, "uOBJNativeResolution");
+    LayerFilterModeULoc = glGetUniformLocation(Shader, "uLayerFilterMode");
+    LayerFilterNoWrapULoc = glGetUniformLocation(Shader, "uLayerFilterNoWrap");
+    AffineSourceEnhancementOnlyULoc =
+        glGetUniformLocation(Shader, "uAffineSourceEnhancementOnly");
+    EnhancedBGMaskULoc =
+        glGetUniformLocation(Shader, "uEnhancedBGMask");
+    DebugTintULoc = glGetUniformLocation(Shader, "uDebugTintBySource");
+    Split3DSemanticsULoc = glGetUniformLocation(Shader, "uSplit3DSemantics");
+    SharpenSplit3DCoverageULoc = glGetUniformLocation(Shader, "uSharpenSplit3DCoverage");
+    UseEnhancedOBJPresentationCoverageULoc =
+        glGetUniformLocation(Shader,
+                             "uUseEnhancedOBJPresentationCoverage");
+    UseXBRZPresentationContourULoc =
+        glGetUniformLocation(Shader,
+                             "uUseXBRZPresentationContour");
+    PresentationContourPremultipliedULoc =
+        glGetUniformLocation(Shader,
+                             "uPresentationContourPremultiplied");
+    BilinearAffineBGPresentationULoc =
+        glGetUniformLocation(Shader,
+                             "uBilinearAffineBGPresentation");
+    WindowedAffineFilterInputULoc = glGetUniformLocation(Shader, "uWindowedAffineFilterInput");
+    EnhancedBGCoverageMaskULoc =
+        glGetUniformLocation(Shader,
+                             "uEnhancedBGCoverageMask");
+    ReconstructedBGCandidateMaskULoc =
+        glGetUniformLocation(Shader,
+                             "uReconstructedBGCandidateMask");
+    AffineConstantBackdropProofMaskULoc =
+        glGetUniformLocation(Shader,
+                             "uAffineConstantBackdropProofMask");
+    Direct3DEndpointModeULoc =
+        glGetUniformLocation(Shader, "uDirect3DEndpointMode");
+    UseScanlineStateULoc =
+        glGetUniformLocation(Shader,
+                             "uUseScanlineCompositorState");
+    UseScanlineBlendStateULoc = glGetUniformLocation(Shader, "uUseScanlineBlendState");
+    ForceOBJDisabledULoc =
+        glGetUniformLocation(Shader, "uForceOBJDisabled");
+}
+
+bool GLRenderer2D::SelectCompositor(bool enhanced, GLRenderer2D& other)
+{
+    auto& selected = enhanced ? EnhancedCompositor : StandardCompositor;
+    if (!selected.Shader)
+    {
+        OpenGL::ProgramBatch programs;
+        if (!AddCompositor(programs, selected.Shader, enhanced) || !programs.Finish())
+            return false;
+        selected.BindInputs();
+    }
+    Compositor = other.Compositor = &selected;
+    return true;
+}
+
+bool GLRenderer2D::InitShaders(bool enhanced)
 {
     GLint uniloc;
 
-    // compile shaders
+    OpenGL::ProgramBatch programs;
 
-    if (!OpenGL::CompileVertexFragmentProgram(LayerPreShader,
-                                              k2DLayerPreVS, k2DLayerPreFS,
-                                              "2DLayerPreShader",
-                                              {{"vPosition", 0}},
-                                              {{"oColor", 0}, {"oMeta", 1}}))
+    if (!programs.Add(LayerPreShader,
+                      k2DLayerPreVS, WithBGSourceTexel(k2DLayerPreFS),
+                      "2DLayerPreShader",
+                      {{"vPosition", 0}},
+                      {{"oColor", 0}, {"oMeta", 1}}))
         return false;
 
-    if (!OpenGL::CompileVertexFragmentProgram(SpritePreShader,
-                                              k2DSpritePreVS, k2DSpritePreFS,
-                                              "2DSpritePreShader",
-                                              {{"vPosition", 0}, {"vSpriteIndex", 1}},
-                                              {{"oColor", 0}}))
+    if (!programs.Add(SpritePreShader,
+                      k2DSpritePreVS, WithOBJSourceLayout(k2DSpritePreFS).c_str(),
+                      "2DSpritePreShader",
+                      {{"vPosition", 0}, {"vSpriteIndex", 1}},
+                      {{"oColor", 0}}))
         return false;
 
-    if (!OpenGL::CompileVertexFragmentProgram(SpriteShader,
-                                              k2DSpriteVS, k2DSpriteFS,
-                                              "2DSpriteShader",
-                                              {{"vPosition", 0}, {"vTexcoord", 1}, {"vSpriteIndex", 2}},
-                                              {{"oColor", 0}, {"oFlags", 1}, {"oCoverage", 2}}))
+    if (!programs.Add(SpriteShader,
+                      k2DSpriteVS, WithCachedOBJArtwork(WithOBJSourceSampling(WithPixelCenterSampling(k2DSpriteFS))).c_str(),
+                      "2DSpriteShader",
+                      {{"vPosition", 0}, {"vTexcoord", 1}, {"vSpriteIndex", 2}},
+                      {{"oColor", 0}, {"oFlags", 1}, {"oCoverage", 2}}))
         return false;
 
-    if (!OpenGL::CompileVertexFragmentProgram(CompositorShader,
-                                              k2DCompositorVS, k2DCompositorFS,
-                                              "2DCompositorShader",
-                                              {{"vPosition", 0}},
-                                              {{"oColor", 0},
-                                               {"oPresentation", 1},
-                                               {"oPresentationUnderlay", 2},
-                                               {"oOverlapSemantic", 3},
-                                               {"oOverlapUnderlay", 4},
-                                               {"oOverlapDecisions", 5}}))
+    Compositor = enhanced ? &EnhancedCompositor : &StandardCompositor;
+    if (!AddCompositor(programs, Compositor->Shader, enhanced)) return false;
+
+    if (!programs.Add(NativePrepassShader,
+                      k2DCompositorVS, k2DNativePrepassFS,
+                      "2DNativePrepassShader",
+                      {{"vPosition", 0}},
+                      {{"oFinalColor", 0}, {"oTopColor", 1},
+                       {"oSecondColor", 2}, {"oMeta", 3}}))
         return false;
 
-    if (!OpenGL::CompileVertexFragmentProgram(NativePrepassShader,
-                                              k2DCompositorVS, k2DNativePrepassFS,
-                                              "2DNativePrepassShader",
-                                              {{"vPosition", 0}},
-                                              {{"oFinalColor", 0}, {"oTopColor", 1},
-                                               {"oSecondColor", 2}, {"oMeta", 3}}))
+    if (!programs.Add(NativeUpscaleShader,
+                      k2DCompositorVS, k2DNativeUpscaleFS,
+                      "2DNativeUpscaleShader",
+                      {{"vPosition", 0}},
+                      {{"oTopColor", 0}, {"oSecondColor", 1}, {"oMeta", 2}, {"oCoverage", 3}}))
         return false;
 
-    if (!OpenGL::CompileVertexFragmentProgram(NativeUpscaleShader,
-                                              k2DCompositorVS, k2DNativeUpscaleFS,
-                                              "2DNativeUpscaleShader",
-                                              {{"vPosition", 0}},
-                                              {{"oTopColor", 0}, {"oSecondColor", 1}, {"oMeta", 2}, {"oCoverage", 3}}))
+    if (!programs.Add(NativeBoundaryGuardShader,
+                      k2DCompositorVS, k2DNativeBoundaryGuardFS,
+                      "2DNativeBoundaryGuardShader",
+                      {{"vPosition", 0}},
+                      {{"oColor", 0}}))
         return false;
 
-    if (!OpenGL::CompileVertexFragmentProgram(NativeBoundaryGuardShader,
-                                              k2DCompositorVS, k2DNativeBoundaryGuardFS,
-                                              "2DNativeBoundaryGuardShader",
-                                              {{"vPosition", 0}},
-                                              {{"oColor", 0}}))
+    if (!programs.Add(NativeResolveShader,
+                      k2DCompositorVS, WithLayerCompositionRules(k2DNativeResolveFS).c_str(),
+                      "2DNativeResolveShader",
+                      {{"vPosition", 0}},
+                      {{"oColor", 0}}))
         return false;
 
-    if (!OpenGL::CompileVertexFragmentProgram(NativeResolveShader,
-                                              k2DCompositorVS, k2DNativeResolveFS,
-                                              "2DNativeResolveShader",
-                                              {{"vPosition", 0}},
-                                              {{"oColor", 0}}))
-        return false;
-
-    if (!OpenGL::CompileVertexFragmentProgram(
+    if (!programs.Add(
             OrdinaryOBJBandPresentationShader,
             k2DFullscreenPassVS,
             k2DOrdinaryOBJBandPresentationFS,
@@ -807,7 +478,7 @@ bool GLRenderer2D::InitShaders()
             {{"oColor", 0}}))
         return false;
 
-    if (!OpenGL::CompileVertexFragmentProgram(
+    if (!programs.Add(
             OrdinaryOBJSpecialCompositeShader,
             k2DFullscreenPassVS,
             k2DOrdinaryOBJSpecialCompositeFS,
@@ -816,7 +487,7 @@ bool GLRenderer2D::InitShaders()
             {{"oColor", 0}}))
         return false;
 
-    if (!OpenGL::CompileVertexFragmentProgram(
+    if (!programs.Add(
             ResolvedOBJMergeShader,
             k2DFullscreenPassVS,
             k2DResolvedOBJMergeFS,
@@ -825,7 +496,7 @@ bool GLRenderer2D::InitShaders()
             {{"oColor", 0}, {"oFlags", 1}, {"oCoverage", 2}}))
         return false;
 
-    if (!OpenGL::CompileVertexFragmentProgram(
+    if (!programs.Add(
             StrictAffineOrdinaryOBJCompositeShader,
             k2DFullscreenPassVS,
             k2DStrictAffineOrdinaryOBJCompositeFS,
@@ -834,7 +505,7 @@ bool GLRenderer2D::InitShaders()
             {{"oColor", 0}}))
         return false;
 
-    if (!OpenGL::CompileVertexFragmentProgram(
+    if (!programs.Add(
             AffineOBJPresentationCompositeShader,
             k2DFullscreenPassVS,
             k2DAffineOBJPresentationCompositeFS,
@@ -843,7 +514,7 @@ bool GLRenderer2D::InitShaders()
             {{"oColor", 0}}))
         return false;
 
-    if (!OpenGL::CompileVertexFragmentProgram(
+    if (!programs.Add(
             StrictAffineMaskedOBJMaskShader,
             k2DFullscreenPassVS,
             k2DStrictAffineMaskedOBJMaskFS,
@@ -852,7 +523,7 @@ bool GLRenderer2D::InitShaders()
             {{"oColor", 0}}))
         return false;
 
-    if (!OpenGL::CompileVertexFragmentProgram(
+    if (!programs.Add(
             StrictAffineMaskedOBJMLAAShader,
             k2DFullscreenPassVS,
             k2DStrictAffineMaskedOBJMLAAFS,
@@ -861,111 +532,124 @@ bool GLRenderer2D::InitShaders()
             {{"oColor", 0}}))
         return false;
 
-    if (!OpenGL::CompileVertexFragmentProgram(Native3DResolveShader,
-                                              k2DCompositorVS, k2DNative3DResolveFS,
-                                              "2DNative3DResolveShader",
-                                              {{"vPosition", 0}},
-                                              {{"oVisualResolve", 0}, {"oSemantics", 1}, {"oCompositorInput", 2}}))
+    if (!programs.Add(Native3DResolveShader,
+                      k2DCompositorVS, k2DNative3DResolveFS,
+                      "2DNative3DResolveShader",
+                      {{"vPosition", 0}},
+                      {{"oVisualResolve", 0}, {"oSemantics", 1}, {"oCompositorInput", 2}}))
         return false;
 
-    if (!OpenGL::CompileVertexFragmentProgram(OverlayEndpointShader,
-                                              k2DFullscreenPassVS, k2DOverlayEndpointFS,
-                                              "2DOverlayEndpointShader",
-                                              {{"vPosition", 0}},
-                                              {{"oColor", 0}}))
+    if (!programs.Add(OverlayEndpointShader,
+                      k2DFullscreenPassVS, k2DOverlayEndpointFS,
+                      "2DOverlayEndpointShader",
+                      {{"vPosition", 0}},
+                      {{"oColor", 0}}))
         return false;
 
-    if (!OpenGL::CompileVertexFragmentProgram(OverlayCompositeShader,
-                                              k2DFullscreenPassVS, k2DOverlayBaselineCompositeFS,
-                                              "2DOverlayCompositeShader",
-                                              {{"vPosition", 0}},
-                                              {{"oColor", 0}}))
+    if (!programs.Add(OverlayCompositeShader,
+                      k2DFullscreenPassVS, k2DOverlayBaselineCompositeFS,
+                      "2DOverlayCompositeShader",
+                      {{"vPosition", 0}},
+                      {{"oColor", 0}}))
         return false;
 
-    if (!OpenGL::CompileVertexFragmentProgram(OverlayHybridCompositeShader,
-                                              k2DFullscreenPassVS, k2DOverlayCompositeFS,
-                                              "2DOverlayHybridCompositeShader",
-                                              {{"vPosition", 0}},
-                                              {{"oColor", 0}}))
+    if (!programs.Add(OverlayHybridCompositeShader,
+                      k2DFullscreenPassVS, k2DOverlayCompositeFS,
+                      "2DOverlayHybridCompositeShader",
+                      {{"vPosition", 0}},
+                      {{"oColor", 0}}))
         return false;
 
-    if (!OpenGL::CompileVertexFragmentProgram(OverlayDebugShader,
-                                              k2DFullscreenPassVS, k2DOverlayDebugFS,
-                                              "2DOverlayDebugShader",
-                                              {{"vPosition", 0}},
-                                              {{"oColor", 0}}))
+    if (!programs.Add(OverlayDebugShader,
+                      k2DFullscreenPassVS, k2DOverlayDebugFS,
+                      "2DOverlayDebugShader",
+                      {{"vPosition", 0}},
+                      {{"oColor", 0}}))
         return false;
 
-    if (!OpenGL::CompileVertexFragmentProgram(MasterBrightnessShader,
-                                              k2DFullscreenPassVS, k2DMasterBrightnessFS,
-                                              "2DMasterBrightnessShader",
-                                              {{"vPosition", 0}},
-                                              {{"oColor", 0}}))
+    if (!programs.Add(MasterBrightnessShader,
+                      k2DFullscreenPassVS, k2DMasterBrightnessFS,
+                      "2DMasterBrightnessShader",
+                      {{"vPosition", 0}},
+                      {{"oColor", 0}}))
         return false;
 
-    if (!OpenGL::CompileVertexFragmentProgram(RGBAToYUVAShader,
-                                              k2DFullscreenPassVS, k2DRGBAToYUVAFS,
-                                              "2DRGBAToYUVAShader",
-                                              {{"vPosition", 0}},
-                                              {{"oColor", 0}}))
+    if (!programs.Add(RGBAToYUVAShader,
+                      k2DFullscreenPassVS, k2DRGBAToYUVAFS,
+                      "2DRGBAToYUVAShader",
+                      {{"vPosition", 0}},
+                      {{"oColor", 0}}))
         return false;
 
-    if (!OpenGL::CompileVertexFragmentProgram(Spline36Shader,
-                                              k2DFullscreenPassVS, k2DSpline36FS,
-                                              "2DSpline36Shader",
-                                              {{"vPosition", 0}},
-                                              {{"oColor", 0}}))
+    if (!programs.Add(FilterInputChangeShader,
+                      k2DFullscreenPassVS, k2DFilterInputChangeFS,
+                      "2DFilterInputChangeShader", {{"vPosition", 0}}, {}))
+        return false;
+    if (!programs.Add(Spline36Shader,
+                      k2DFullscreenPassVS, k2DSpline36FS,
+                      "2DSpline36Shader",
+                      {{"vPosition", 0}},
+                      {{"oColor", 0}}))
         return false;
 
-    if (!OpenGL::CompileVertexFragmentProgram(ArtCNNYUVAToRGBA2xShader,
-                                              k2DFullscreenPassVS, k2DArtCNN_YUVAToRGBA2xFS,
-                                              "2DArtCNNYUVAToRGBA2xShader",
-                                              {{"vPosition", 0}},
-                                              {{"oColor", 0}}))
+    if (!programs.Add(ArtCNNYUVAToRGBA2xShader,
+                      k2DFullscreenPassVS, k2DArtCNN_YUVAToRGBA2xFS,
+                      "2DArtCNNYUVAToRGBA2xShader",
+                      {{"vPosition", 0}},
+                      {{"oColor", 0}}))
         return false;
 
-    if (!OpenGL::CompileVertexFragmentProgram(AlphaReplaceShader,
-                                              k2DFullscreenPassVS, k2DAlphaReplaceFS,
-                                              "2DAlphaReplaceShader",
-                                              {{"vPosition", 0}},
-                                              {{"oColor", 0}}))
+    if (!programs.Add(AlphaReplaceShader,
+                      k2DFullscreenPassVS, k2DAlphaReplaceFS,
+                      "2DAlphaReplaceShader",
+                      {{"vPosition", 0}},
+                      {{"oColor", 0}}))
         return false;
 
-    if (!OpenGL::CompileVertexFragmentProgram(ReconstructionAlphaShader,
+    if (!programs.Add(ReconstructionAlphaShader,
             k2DFullscreenPassVS, k2DReconstructionAlphaFS, "2DReconstructionAlphaShader",
             {{"vPosition", 0}}, {{"oColor", 0}})) return false;
 
-    if (!OpenGL::CompileVertexFragmentProgram(MidpointAlphaShader,
-                                              k2DFullscreenPassVS, k2DMidpointAlphaFS,
-                                              "2DMidpointAlphaShader",
-                                              {{"vPosition", 0}},
-                                              {{"oColor", 0}}))
+    if (!programs.Add(MidpointAlphaShader,
+                      k2DFullscreenPassVS, k2DMidpointAlphaFS,
+                      "2DMidpointAlphaShader",
+                      {{"vPosition", 0}},
+                      {{"oColor", 0}}))
         return false;
 
-    if (!OpenGL::CompileVertexFragmentProgram(OpaqueOBJAssemblyShader,
+    if (!programs.Add(OpaqueOBJAssemblyShader,
             k2DFullscreenPassVS, k2DOpaqueOBJAssemblyFS, "2DOpaqueOBJAssemblyShader",
             {{"vPosition", 0}}, {{"oColor", 0}})) return false;
 
-    if (!OpenGL::CompileVertexFragmentProgram(TransparentRGBPadShader,
-                                              k2DFullscreenPassVS, k2DTransparentRGBPadFS,
-                                              "2DTransparentRGBPadShader",
-                                              {{"vPosition", 0}},
-                                              {{"oColor", 0}}))
+    if (!programs.Add(TransparentRGBPadShader,
+                      k2DFullscreenPassVS, WithTransparentRGBPadding(k2DTransparentRGBPadFS).c_str(),
+                      "2DTransparentRGBPadShader",
+                      {{"vPosition", 0}},
+                      {{"oColor", 0}}))
         return false;
 
-    if (!OpenGL::CompileVertexFragmentProgram(XBRZPreprocessShader,
-                                              k2DFullscreenPassVS, k2DXBRZ_PreprocessFS,
-                                              "2DXBRZPreprocessShader",
-                                              {{"vPosition", 0}},
-                                              {{"oColor", 0}}))
+    if (!programs.Add(XBRZPreprocessShader,
+                      k2DFullscreenPassVS, k2DXBRZ_PreprocessFS,
+                      "2DXBRZPreprocessShader",
+                      {{"vPosition", 0}},
+                      {{"oColor", 0}}))
         return false;
 
-    if (!OpenGL::CompileVertexFragmentProgram(XBRZFreescaleShader,
-                                              k2DFullscreenPassVS, k2DXBRZ_FreescaleFS,
-                                              "2DXBRZFreescaleShader",
-                                              {{"vPosition", 0}},
-                                              {{"oColor", 0}}))
+    if (!programs.Add(XBRZFreescaleShader,
+                      k2DFullscreenPassVS, k2DXBRZ_FreescaleFS,
+                      "2DXBRZFreescaleShader",
+                      {{"vPosition", 0}},
+                      {{"oColor", 0}}))
         return false;
+
+    if (!programs.Finish()) return false;
+
+    glUseProgram(FilterInputChangeShader);
+    const GLint inputUnits[] = {0, 1, 2};
+    glUniform1iv(glGetUniformLocation(FilterInputChangeShader, "Current[0]"), 3, inputUnits);
+    const GLint historyUnits[] = {3, 4, 5};
+    glUniform1iv(glGetUniformLocation(FilterInputChangeShader, "Previous[0]"), 3, historyUnits);
+    FilterPlaneCountLoc = glGetUniformLocation(FilterInputChangeShader, "PlaneCount");
 
     // set up uniforms
 
@@ -1014,6 +698,7 @@ bool GLRenderer2D::InitShaders()
 
     SpriteRenderTransULoc = glGetUniformLocation(SpriteShader, "uRenderTransparent");
     SpriteFilterModeULoc = glGetUniformLocation(SpriteShader, "uSpriteFilterMode");
+    SpriteOutputScaleULoc = glGetUniformLocation(SpriteShader, "uSpriteOutputScale");
     SpriteAffineSourceEnhancementOnlyULoc =
         glGetUniformLocation(SpriteShader, "uAffineSourceEnhancementOnly");
     SpriteUseEnhancedSourceULoc =
@@ -1031,92 +716,7 @@ bool GLRenderer2D::InitShaders()
         glGetUniformLocation(SpriteShader, "uOrderedPresentationBand");
 
 
-    glUseProgram(CompositorShader);
-
-    uniloc = glGetUniformLocation(CompositorShader, "BGLayerTex[0]");
-    glUniform1i(uniloc, 0);
-    uniloc = glGetUniformLocation(CompositorShader, "BGLayerTex[1]");
-    glUniform1i(uniloc, 1);
-    uniloc = glGetUniformLocation(CompositorShader, "BGLayerTex[2]");
-    glUniform1i(uniloc, 2);
-    uniloc = glGetUniformLocation(CompositorShader, "BGLayerTex[3]");
-    glUniform1i(uniloc, 3);
-    uniloc = glGetUniformLocation(CompositorShader, "OBJLayerTex");
-    glUniform1i(uniloc, 4);
-    uniloc = glGetUniformLocation(CompositorShader, "Capture128Tex");
-    glUniform1i(uniloc, 5);
-    uniloc = glGetUniformLocation(CompositorShader, "Capture256Tex");
-    glUniform1i(uniloc, 6);
-    uniloc = glGetUniformLocation(CompositorShader, "MosaicTex");
-    glUniform1i(uniloc, 7);
-    uniloc = glGetUniformLocation(CompositorShader, "BGLayerMetaTex[0]");
-    glUniform1i(uniloc, 8);
-    uniloc = glGetUniformLocation(CompositorShader, "BGLayerMetaTex[1]");
-    glUniform1i(uniloc, 9);
-    uniloc = glGetUniformLocation(CompositorShader, "BGLayerMetaTex[2]");
-    glUniform1i(uniloc, 10);
-    uniloc = glGetUniformLocation(CompositorShader, "BGLayerMetaTex[3]");
-    glUniform1i(uniloc, 11);
-    uniloc = glGetUniformLocation(CompositorShader, "Direct3DCoverageTex");
-    glUniform1i(uniloc, 12);
-    uniloc = glGetUniformLocation(CompositorShader, "EnhancedBGLayerTex[0]");
-    glUniform1i(uniloc, 13);
-    uniloc = glGetUniformLocation(CompositorShader, "EnhancedBGLayerTex[1]");
-    glUniform1i(uniloc, 14);
-    uniloc = glGetUniformLocation(CompositorShader, "EnhancedBGLayerTex[2]");
-    glUniform1i(uniloc, 15);
-    uniloc = glGetUniformLocation(CompositorShader, "EnhancedBGLayerTex[3]");
-    glUniform1i(uniloc, 16);
-    uniloc = glGetUniformLocation(CompositorShader,
-                                 "XBRZPresentationOBJLayerTex");
-    glUniform1i(uniloc, 17);
-
-    uniloc = glGetUniformBlockIndex(CompositorShader, "ubBGConfig");
-    glUniformBlockBinding(CompositorShader, uniloc, 20);
-    uniloc = glGetUniformBlockIndex(CompositorShader, "ubScanlineConfig");
-    glUniformBlockBinding(CompositorShader, uniloc, 22);
-    uniloc = glGetUniformBlockIndex(CompositorShader, "ubCompositorConfig");
-    glUniformBlockBinding(CompositorShader, uniloc, 23);
-
-    CompositorScaleULoc = glGetUniformLocation(CompositorShader, "uScaleFactor");
-    CompositorOBJNativeResolutionULoc = glGetUniformLocation(CompositorShader, "uOBJNativeResolution");
-    CompositorLayerFilterModeULoc = glGetUniformLocation(CompositorShader, "uLayerFilterMode");
-    CompositorLayerFilterNoWrapULoc = glGetUniformLocation(CompositorShader, "uLayerFilterNoWrap");
-    CompositorAffineSourceEnhancementOnlyULoc =
-        glGetUniformLocation(CompositorShader, "uAffineSourceEnhancementOnly");
-    CompositorEnhancedBGMaskULoc =
-        glGetUniformLocation(CompositorShader, "uEnhancedBGMask");
-    CompositorDebugTintULoc = glGetUniformLocation(CompositorShader, "uDebugTintBySource");
-    CompositorSplit3DSemanticsULoc = glGetUniformLocation(CompositorShader, "uSplit3DSemantics");
-    CompositorSharpenSplit3DCoverageULoc = glGetUniformLocation(CompositorShader, "uSharpenSplit3DCoverage");
-    CompositorUseEnhancedOBJPresentationCoverageULoc =
-        glGetUniformLocation(CompositorShader,
-                             "uUseEnhancedOBJPresentationCoverage");
-    CompositorUseXBRZPresentationContourULoc =
-        glGetUniformLocation(CompositorShader,
-                             "uUseXBRZPresentationContour");
-    CompositorPresentationContourPremultipliedULoc =
-        glGetUniformLocation(CompositorShader,
-                             "uPresentationContourPremultiplied");
-    CompositorBilinearAffineBGPresentationULoc =
-        glGetUniformLocation(CompositorShader,
-                             "uBilinearAffineBGPresentation");
-    CompositorEnhancedBGCoverageMaskULoc =
-        glGetUniformLocation(CompositorShader,
-                             "uEnhancedBGCoverageMask");
-    CompositorReconstructedBGCandidateMaskULoc =
-        glGetUniformLocation(CompositorShader,
-                             "uReconstructedBGCandidateMask");
-    CompositorAffineConstantBackdropProofMaskULoc =
-        glGetUniformLocation(CompositorShader,
-                             "uAffineConstantBackdropProofMask");
-    CompositorDirect3DEndpointModeULoc =
-        glGetUniformLocation(CompositorShader, "uDirect3DEndpointMode");
-    CompositorUseScanlineStateULoc =
-        glGetUniformLocation(CompositorShader,
-                             "uUseScanlineCompositorState");
-    CompositorForceOBJDisabledULoc =
-        glGetUniformLocation(CompositorShader, "uForceOBJDisabled");
+    Compositor->BindInputs();
 
     glUseProgram(NativePrepassShader);
 
@@ -1146,6 +746,7 @@ bool GLRenderer2D::InitShaders()
 
     NativePrepassScaleULoc = glGetUniformLocation(NativePrepassShader, "uScaleFactor");
     NativePrepassDebugLayerULoc = glGetUniformLocation(NativePrepassShader, "uDebugLayer");
+    NativePrepassUseScanlineBlendStateULoc = glGetUniformLocation(NativePrepassShader, "uUseScanlineBlendState");
     glUniform1i(NativePrepassDebugLayerULoc, -1);
 
     glUseProgram(NativeUpscaleShader);
@@ -1183,6 +784,8 @@ bool GLRenderer2D::InitShaders()
     glUniform1i(uniloc, 4);
     uniloc = glGetUniformLocation(NativeResolveShader, "Direct3DTexture");
     glUniform1i(uniloc, 5);
+    uniloc = glGetUniformLocation(NativeResolveShader, "NativeDirect3DCoverageTex");
+    glUniform1i(uniloc, 6);
 
     uniloc = glGetUniformBlockIndex(NativeResolveShader, "ubCompositorConfig");
     glUniformBlockBinding(NativeResolveShader, uniloc, 23);
@@ -1195,6 +798,8 @@ bool GLRenderer2D::InitShaders()
     NativeResolveUseForegroundOverlayULoc = glGetUniformLocation(NativeResolveShader, "uUseForegroundOverlay");
     NativeResolveDebugTintULoc = glGetUniformLocation(NativeResolveShader, "uDebugTintBySource");
     NativeResolveNativeExactOutputULoc = glGetUniformLocation(NativeResolveShader, "uNativeExactOutput");
+    NativeResolveSplit3DCoverageULoc = glGetUniformLocation(NativeResolveShader, "uNativeSplit3DCoverage");
+    NativeResolveSharpenSplit3DCoverageULoc = glGetUniformLocation(NativeResolveShader, "uNativeSharpenSplit3DCoverage");
 
     glUseProgram(StrictAffineOrdinaryOBJCompositeShader);
 
@@ -1384,9 +989,9 @@ bool GLRenderer2D::InitShaders()
     OverlayCompositeLegacyUnderlayULoc = glGetUniformLocation(OverlayCompositeShader, "uLegacyUnderlayEndpoint");
     OverlayCompositeDirect3DPresentationSpaceULoc = glGetUniformLocation(OverlayCompositeShader, "uDirect3DPresentationSpace");
     OverlayCompositeStraightDirect3DColorULoc = glGetUniformLocation(OverlayCompositeShader, "uStraightDirect3DColor");
-    OverlayCompositeExplicit3DOperatorULoc =
+    OverlayCompositeOperatorULoc =
         glGetUniformLocation(OverlayCompositeShader,
-                             "uExplicit3DOperator");
+                             "uOverlayOperator");
 
     glUseProgram(OverlayHybridCompositeShader);
 
@@ -1501,16 +1106,8 @@ bool GLRenderer2D::InitShaders()
     u8* mosaic_tex = new u8[256 * 16];
     for (int m = 0; m < 16; m++)
     {
-        int mosx = 0;
         for (int x = 0; x < 256; x++)
-        {
-            mosaic_tex[(m * 256) + x] = mosx;
-
-            if (mosx == m)
-                mosx = 0;
-            else
-                mosx++;
-        }
+            mosaic_tex[(m * 256) + x] = HorizontalMosaicPhase(x, m);
     }
 
     glGenTextures(1, &MosaicTex);
@@ -1527,7 +1124,9 @@ bool GLRenderer2D::InitShaders(GLRenderer2D& other)
     LayerPreShader = other.LayerPreShader;
     SpritePreShader = other.SpritePreShader;
     SpriteShader = other.SpriteShader;
-    CompositorShader = other.CompositorShader;
+    Compositor = other.Compositor;
+    FilterInputChangeShader = other.FilterInputChangeShader;
+    FilterPlaneCountLoc = other.FilterPlaneCountLoc;
     NativePrepassShader = other.NativePrepassShader;
     NativeUpscaleShader = other.NativeUpscaleShader;
     NativeBoundaryGuardShader = other.NativeBoundaryGuardShader;
@@ -1551,8 +1150,6 @@ bool GLRenderer2D::InitShaders(GLRenderer2D& other)
     OverlayDebugShader = other.OverlayDebugShader;
     MasterBrightnessShader = other.MasterBrightnessShader;
     RGBAToYUVAShader = other.RGBAToYUVAShader;
-    ArtCNNShaderOwner = &other;
-    CopyArtCNNProgramsFrom(other);
     Spline36Shader = other.Spline36Shader;
     ArtCNNYUVAToRGBA2xShader = other.ArtCNNYUVAToRGBA2xShader;
     AlphaReplaceShader = other.AlphaReplaceShader;
@@ -1560,16 +1157,13 @@ bool GLRenderer2D::InitShaders(GLRenderer2D& other)
     MidpointAlphaShader = other.MidpointAlphaShader;
     TransparentRGBPadShader = other.TransparentRGBPadShader;
     OpaqueOBJAssemblyShader = other.OpaqueOBJAssemblyShader;
-    NNEDI3ComputeShaderOwner = &other;
-    CopyNNEDI3ComputeProgramsFrom(other);
     XBRZPreprocessShader = other.XBRZPreprocessShader;
     XBRZFreescaleShader = other.XBRZFreescaleShader;
-    CuNNyShaderOwner = &other;
-    CopyCuNNyProgramsFrom(other);
 
     LayerPreCurBGULoc = other.LayerPreCurBGULoc;
     SpriteRenderTransULoc = other.SpriteRenderTransULoc;
     SpriteFilterModeULoc = other.SpriteFilterModeULoc;
+    SpriteOutputScaleULoc = other.SpriteOutputScaleULoc;
     SpriteAffineSourceEnhancementOnlyULoc = other.SpriteAffineSourceEnhancementOnlyULoc;
     SpriteUseEnhancedSourceULoc = other.SpriteUseEnhancedSourceULoc;
     SpriteEnhancedSourceScaleULoc = other.SpriteEnhancedSourceScaleULoc;
@@ -1606,37 +1200,9 @@ bool GLRenderer2D::InitShaders(GLRenderer2D& other)
         other.AffineOBJPresentationCompositeSubpixelCoverageULoc;
     AffineOBJPresentationCompositePremultipliedSubpixelULoc =
         other.AffineOBJPresentationCompositePremultipliedSubpixelULoc;
-    CompositorScaleULoc = other.CompositorScaleULoc;
-    CompositorOBJNativeResolutionULoc = other.CompositorOBJNativeResolutionULoc;
-    CompositorLayerFilterModeULoc = other.CompositorLayerFilterModeULoc;
-    CompositorLayerFilterNoWrapULoc = other.CompositorLayerFilterNoWrapULoc;
-    CompositorAffineSourceEnhancementOnlyULoc = other.CompositorAffineSourceEnhancementOnlyULoc;
-    CompositorEnhancedBGMaskULoc = other.CompositorEnhancedBGMaskULoc;
-    CompositorDebugTintULoc = other.CompositorDebugTintULoc;
-    CompositorSplit3DSemanticsULoc = other.CompositorSplit3DSemanticsULoc;
-    CompositorSharpenSplit3DCoverageULoc = other.CompositorSharpenSplit3DCoverageULoc;
-    CompositorUseEnhancedOBJPresentationCoverageULoc =
-        other.CompositorUseEnhancedOBJPresentationCoverageULoc;
-    CompositorUseXBRZPresentationContourULoc =
-        other.CompositorUseXBRZPresentationContourULoc;
-    CompositorPresentationContourPremultipliedULoc =
-        other.CompositorPresentationContourPremultipliedULoc;
-    CompositorBilinearAffineBGPresentationULoc =
-        other.CompositorBilinearAffineBGPresentationULoc;
-    CompositorEnhancedBGCoverageMaskULoc =
-        other.CompositorEnhancedBGCoverageMaskULoc;
-    CompositorReconstructedBGCandidateMaskULoc =
-        other.CompositorReconstructedBGCandidateMaskULoc;
-    CompositorAffineConstantBackdropProofMaskULoc =
-        other.CompositorAffineConstantBackdropProofMaskULoc;
-    CompositorDirect3DEndpointModeULoc =
-        other.CompositorDirect3DEndpointModeULoc;
-    CompositorUseScanlineStateULoc =
-        other.CompositorUseScanlineStateULoc;
-    CompositorForceOBJDisabledULoc =
-        other.CompositorForceOBJDisabledULoc;
     NativePrepassScaleULoc = other.NativePrepassScaleULoc;
     NativePrepassDebugLayerULoc = other.NativePrepassDebugLayerULoc;
+    NativePrepassUseScanlineBlendStateULoc = other.NativePrepassUseScanlineBlendStateULoc;
     NativeUpscaleScaleULoc = other.NativeUpscaleScaleULoc;
     NativeUpscaleLegacyFilterULoc = other.NativeUpscaleLegacyFilterULoc;
     NativeResolveScaleULoc = other.NativeResolveScaleULoc;
@@ -1644,6 +1210,8 @@ bool GLRenderer2D::InitShaders(GLRenderer2D& other)
     NativeResolveUseForegroundOverlayULoc = other.NativeResolveUseForegroundOverlayULoc;
     NativeResolveDebugTintULoc = other.NativeResolveDebugTintULoc;
     NativeResolveNativeExactOutputULoc = other.NativeResolveNativeExactOutputULoc;
+    NativeResolveSplit3DCoverageULoc = other.NativeResolveSplit3DCoverageULoc;
+    NativeResolveSharpenSplit3DCoverageULoc = other.NativeResolveSharpenSplit3DCoverageULoc;
     Native3DResolveFilterModeULoc = other.Native3DResolveFilterModeULoc;
     Native3DResolveCoverageAwareULoc = other.Native3DResolveCoverageAwareULoc;
     Native3DResolveRepresentativeSemanticsULoc = other.Native3DResolveRepresentativeSemanticsULoc;
@@ -1654,8 +1222,8 @@ bool GLRenderer2D::InitShaders(GLRenderer2D& other)
     OverlayCompositeLegacyUnderlayULoc = other.OverlayCompositeLegacyUnderlayULoc;
     OverlayCompositeDirect3DPresentationSpaceULoc = other.OverlayCompositeDirect3DPresentationSpaceULoc;
     OverlayCompositeStraightDirect3DColorULoc = other.OverlayCompositeStraightDirect3DColorULoc;
-    OverlayCompositeExplicit3DOperatorULoc =
-        other.OverlayCompositeExplicit3DOperatorULoc;
+    OverlayCompositeOperatorULoc =
+        other.OverlayCompositeOperatorULoc;
     OverlayHybridCompositeScaleULoc = other.OverlayHybridCompositeScaleULoc;
     OverlayHybridCompositeDebugTintULoc = other.OverlayHybridCompositeDebugTintULoc;
     OverlayHybridCompositeLegacyUnderlayULoc = other.OverlayHybridCompositeLegacyUnderlayULoc;
@@ -1680,6 +1248,7 @@ bool GLRenderer2D::InitShaders(GLRenderer2D& other)
 
 bool GLRenderer2D::Init()
 {
+    glGenQueries(1, &FilterInputQuery);
     const GLenum fbassign2[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
     const GLenum fbassign3[] = {
         GL_COLOR_ATTACHMENT0,
@@ -1789,11 +1358,11 @@ bool GLRenderer2D::Init()
         {
             glBindTexture(GL_TEXTURE_2D, AllBGLayerTex[l]);
             glDefaultTexParams(GL_TEXTURE_2D);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, sz[0], sz[1], 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, sz[0], sz[1], 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
 
             glBindTexture(GL_TEXTURE_2D, AllBGLayerMetaTex[l]);
             glDefaultTexParams(GL_TEXTURE_2D);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, sz[0], sz[1], 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, sz[0], sz[1], 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
 
             glBindFramebuffer(GL_FRAMEBUFFER, AllBGLayerFB[l]);
             glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, AllBGLayerTex[l], 0);
@@ -1814,14 +1383,12 @@ bool GLRenderer2D::Init()
     glGenTextures(
         historicalTextureCount,
         &DeferredStrictAffineHistoricalBGLayerMetaTex[0][0]);
-    glGenFramebuffers(
-        historicalTextureCount,
-        &DeferredStrictAffineHistoricalBGLayerFB[0][0]);
+    glGenFramebuffers(1, &HistoricalBGReadFB);
     glGenTextures(
-        historicalTextureCount,
+        HistoricalEnhancedSlots * 4,
         &DeferredStrictAffineHistoricalEnhancedBGLayerTex[0][0]);
     glGenFramebuffers(
-        historicalTextureCount,
+        HistoricalEnhancedSlots * 4,
         &DeferredStrictAffineHistoricalEnhancedBGLayerFB[0][0]);
     for (int i = 0; i < 4; i++)
     {
@@ -1842,46 +1409,21 @@ bool GLRenderer2D::Init()
                          MaxHistoricalSourceEpochs;
              epoch++)
         {
-            glBindTexture(
-                GL_TEXTURE_2D,
-                DeferredStrictAffineHistoricalBGLayerTex[epoch][i]);
+            // Define storage at its actual size on first use. Redefining a
+            // placeholder already attached to a framebuffer stalls some drivers.
+            glBindTexture(GL_TEXTURE_2D, DeferredStrictAffineHistoricalBGLayerTex[epoch][i]);
             glDefaultTexParams(GL_TEXTURE_2D);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA,
-                         GL_UNSIGNED_BYTE, nullptr);
-            glBindTexture(
-                GL_TEXTURE_2D,
-                DeferredStrictAffineHistoricalBGLayerMetaTex[epoch][i]);
+            glBindTexture(GL_TEXTURE_2D, DeferredStrictAffineHistoricalBGLayerMetaTex[epoch][i]);
             glDefaultTexParams(GL_TEXTURE_2D);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA,
-                         GL_UNSIGNED_BYTE, nullptr);
-            DeferredStrictAffineHistoricalBGLayerWidth[epoch][i] = 1;
-            DeferredStrictAffineHistoricalBGLayerHeight[epoch][i] = 1;
-            glBindFramebuffer(
-                GL_FRAMEBUFFER,
-                DeferredStrictAffineHistoricalBGLayerFB[epoch][i]);
-            glFramebufferTexture(
-                GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-                DeferredStrictAffineHistoricalBGLayerTex[epoch][i], 0);
-            glFramebufferTexture(
-                GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1,
-                DeferredStrictAffineHistoricalBGLayerMetaTex[epoch][i], 0);
-            glDrawBuffers(2, fbassign2);
+            DeferredStrictAffineHistoricalBGLayerWidth[epoch][i] = 0;
+            DeferredStrictAffineHistoricalBGLayerHeight[epoch][i] = 0;
 
-            glBindTexture(
-                GL_TEXTURE_2D,
-                DeferredStrictAffineHistoricalEnhancedBGLayerTex[epoch][i]);
+            if (epoch >= HistoricalEnhancedSlots)
+                continue;
+            glBindTexture(GL_TEXTURE_2D, DeferredStrictAffineHistoricalEnhancedBGLayerTex[epoch][i]);
             glDefaultTexParams(GL_TEXTURE_2D);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, 1, 1, 0, GL_RGBA,
-                         GL_HALF_FLOAT, nullptr);
-            DeferredStrictAffineHistoricalEnhancedBGLayerWidth[epoch][i] = 1;
-            DeferredStrictAffineHistoricalEnhancedBGLayerHeight[epoch][i] = 1;
-            glBindFramebuffer(
-                GL_FRAMEBUFFER,
-                DeferredStrictAffineHistoricalEnhancedBGLayerFB[epoch][i]);
-            glFramebufferTexture(
-                GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-                DeferredStrictAffineHistoricalEnhancedBGLayerTex[epoch][i], 0);
-            glDrawBuffer(GL_COLOR_ATTACHMENT0);
+            DeferredStrictAffineHistoricalEnhancedBGLayerWidth[epoch][i] = 0;
+            DeferredStrictAffineHistoricalEnhancedBGLayerHeight[epoch][i] = 0;
         }
     }
 
@@ -2264,7 +1806,8 @@ bool GLRenderer2D::Init()
     glGenTextures(1, &UpscaledOrdinaryOBJRGBATex);
     glBindTexture(GL_TEXTURE_2D, UpscaledOrdinaryOBJRGBATex);
     glDefaultTexParams(GL_TEXTURE_2D);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, ScreenW, ScreenH, 0,
+    const int artworkScale = CachedArtworkSourceScale(ScaleFactor);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, 256 * artworkScale, 192 * artworkScale, 0,
                  GL_RGBA, GL_HALF_FLOAT, nullptr);
 
     glGenTextures(1, &UpscaledExactFinalTex);
@@ -2378,52 +1921,6 @@ bool GLRenderer2D::Init()
     glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT4, UpscaledExactFinalTex, 0);
     glDrawBuffers(5, fbassign5);
 
-    glGenTextures(1, &ArtCNNYUVTex);
-    glBindTexture(GL_TEXTURE_2D, ArtCNNYUVTex);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, 256, 192, 0, GL_RGBA, GL_HALF_FLOAT, nullptr);
-
-    glGenFramebuffers(1, &ArtCNNYUVFB);
-    glBindFramebuffer(GL_FRAMEBUFFER, ArtCNNYUVFB);
-    glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, ArtCNNYUVTex, 0);
-    glDrawBuffer(GL_COLOR_ATTACHMENT0);
-
-    glGenTextures(1, &ArtCNNConv0Tex);
-    glBindTexture(GL_TEXTURE_2D, ArtCNNConv0Tex);
-    glDefaultTexParams(GL_TEXTURE_2D);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, 512, 384, 0, GL_RGBA, GL_HALF_FLOAT, nullptr);
-
-    glGenFramebuffers(1, &ArtCNNConv0FB);
-    glBindFramebuffer(GL_FRAMEBUFFER, ArtCNNConv0FB);
-    glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, ArtCNNConv0Tex, 0);
-    glDrawBuffer(GL_COLOR_ATTACHMENT0);
-
-    glGenTextures(2, ArtCNNConvWorkTex);
-    glGenFramebuffers(2, ArtCNNConvWorkFB);
-    for (int i = 0; i < 2; i++)
-    {
-        glBindTexture(GL_TEXTURE_2D, ArtCNNConvWorkTex[i]);
-        glDefaultTexParams(GL_TEXTURE_2D);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, 512, 384, 0, GL_RGBA, GL_HALF_FLOAT, nullptr);
-
-        glBindFramebuffer(GL_FRAMEBUFFER, ArtCNNConvWorkFB[i]);
-        glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, ArtCNNConvWorkTex[i], 0);
-        glDrawBuffer(GL_COLOR_ATTACHMENT0);
-    }
-
-    glGenTextures(1, &ArtCNNPackedTex);
-    glBindTexture(GL_TEXTURE_2D, ArtCNNPackedTex);
-    glDefaultTexParams(GL_TEXTURE_2D);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, 256, 192, 0, GL_RGBA, GL_HALF_FLOAT, nullptr);
-
-    glGenFramebuffers(1, &ArtCNNPackedFB);
-    glBindFramebuffer(GL_FRAMEBUFFER, ArtCNNPackedFB);
-    glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, ArtCNNPackedTex, 0);
-    glDrawBuffer(GL_COLOR_ATTACHMENT0);
-
     glGenTextures(1, &NNEDI3VerticalTex);
     glBindTexture(GL_TEXTURE_2D, NNEDI3VerticalTex);
     glDefaultTexParams(GL_TEXTURE_2D);
@@ -2434,25 +1931,10 @@ bool GLRenderer2D::Init()
     glDefaultTexParams(GL_TEXTURE_2D);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, 512, 768, 0, GL_RGBA, GL_HALF_FLOAT, nullptr);
 
-    glGenTextures(1, &ArtCNNLuma2xTex);
-    glBindTexture(GL_TEXTURE_2D, ArtCNNLuma2xTex);
-    glDefaultTexParams(GL_TEXTURE_2D);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, 512, 384, 0, GL_RGBA, GL_HALF_FLOAT, nullptr);
-
     glGenTextures(1, &NNEDI3Luma4xTex);
     glBindTexture(GL_TEXTURE_2D, NNEDI3Luma4xTex);
     glDefaultTexParams(GL_TEXTURE_2D);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, 1024, 768, 0, GL_RGBA, GL_HALF_FLOAT, nullptr);
-
-    glGenTextures(1, &ArtCNNYUVA2xTex);
-    glBindTexture(GL_TEXTURE_2D, ArtCNNYUVA2xTex);
-    glDefaultTexParams(GL_TEXTURE_2D);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, 512, 384, 0, GL_RGBA, GL_HALF_FLOAT, nullptr);
-
-    glGenTextures(1, &ArtCNNRGBA2xTex);
-    glBindTexture(GL_TEXTURE_2D, ArtCNNRGBA2xTex);
-    glDefaultTexParams(GL_TEXTURE_2D);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, 512, 384, 0, GL_RGBA, GL_HALF_FLOAT, nullptr);
 
     glGenFramebuffers(1, &ArtCNNOutputFB);
 
@@ -2503,7 +1985,8 @@ void GLRenderer2D::DeleteShaders()
     glDeleteProgram(LayerPreShader);
     glDeleteProgram(SpritePreShader);
     glDeleteProgram(SpriteShader);
-    glDeleteProgram(CompositorShader);
+    glDeleteProgram(StandardCompositor.Shader);
+    glDeleteProgram(EnhancedCompositor.Shader);
     glDeleteProgram(NativePrepassShader);
     glDeleteProgram(NativeUpscaleShader);
     glDeleteProgram(NativeBoundaryGuardShader);
@@ -2522,12 +2005,7 @@ void GLRenderer2D::DeleteShaders()
     glDeleteProgram(OverlayDebugShader);
     glDeleteProgram(MasterBrightnessShader);
     glDeleteProgram(RGBAToYUVAShader);
-    for (int model = 0; model < RendererSettings::GLArtCNNModelCount; model++)
-    {
-        for (int i = 0; i < 7; i++)
-            glDeleteProgram(ArtCNNConvShaders[model][i]);
-        glDeleteProgram(ArtCNNDepthToSpaceShaders[model]);
-    }
+    glDeleteProgram(FilterInputChangeShader);
     glDeleteProgram(Spline36Shader);
     glDeleteProgram(ArtCNNYUVAToRGBA2xShader);
     glDeleteProgram(AlphaReplaceShader);
@@ -2535,29 +2013,28 @@ void GLRenderer2D::DeleteShaders()
     glDeleteProgram(MidpointAlphaShader);
     glDeleteProgram(TransparentRGBPadShader);
     glDeleteProgram(OpaqueOBJAssemblyShader);
-    glDeleteProgram(NNEDI3VerticalComputeShader);
-    glDeleteProgram(NNEDI3HorizontalComputeShader);
     glDeleteProgram(XBRZPreprocessShader);
     glDeleteProgram(XBRZFreescaleShader);
-    for (int model = 0; model < RendererSettings::GLCuNNyModelCount; model++)
-    {
-        glDeleteProgram(CuNNyInShaders[model]);
-        for (int pass = 0; pass < RendererSettings::GLCuNNyMaxConvPasses; pass++)
-            glDeleteProgram(CuNNyConvShaders[model][pass]);
-        glDeleteProgram(CuNNyOutShaders[model]);
-    }
-    CuNNyProgramsReady = false;
-    CuNNyProgramsFailed = false;
-    ArtCNNComputeProgramsReady = false;
-    ArtCNNComputeProgramsFailed = false;
-    NNEDI3ComputeProgramsReady = false;
-    NNEDI3ComputeProgramsFailed = false;
 
     glDeleteTextures(1, &MosaicTex);
 }
 
 GLRenderer2D::~GLRenderer2D()
 {
+    if (NativeSpline4xProgram) glDeleteProgram(NativeSpline4xProgram);
+    glDeleteTextures(2, NativeSpline4xRows);
+    glDeleteFramebuffers(1, &NativeSpline4xFB);
+    if (LayerReuseCount || BandReuseCount || ForegroundReuseCount)
+        Log(LogLevel::Debug, "OpenGL engine %d reused %llu layer filters, %llu sprite bands, %llu foregrounds from producer inputs\n",
+            GPU2D.Num, static_cast<unsigned long long>(LayerReuseCount), static_cast<unsigned long long>(BandReuseCount),
+            static_cast<unsigned long long>(ForegroundReuseCount));
+    glDeleteQueries(1, &FilterInputQuery);
+    glDeleteTextures(1, &AlternateCoverageTex);
+    glDeleteFramebuffers(1, &AlternateNativeFB);
+    glDeleteTextures(3, LayerFilterHistory.Inputs.data());
+    for (const auto& band : BandFilterHistory)
+        glDeleteTextures(1, band.Inputs.data());
+    glDeleteTextures(1, &Spline36RowTexture);
     glDeleteTextures(1, &BitmapRowVRAMTex);
     glDeleteTextures(1, &BitmapRowColorTex);
     glDeleteFramebuffers(1, &BitmapRowFB);
@@ -2592,14 +2069,13 @@ GLRenderer2D::~GLRenderer2D()
     glDeleteTextures(
         historicalTextureCount,
         &DeferredStrictAffineHistoricalBGLayerMetaTex[0][0]);
-    glDeleteFramebuffers(
-        historicalTextureCount,
-        &DeferredStrictAffineHistoricalBGLayerFB[0][0]);
+    glDeleteTextures(2, HistoricalTextStripTex);
+    glDeleteFramebuffers(1, &HistoricalBGReadFB);
     glDeleteTextures(
-        historicalTextureCount,
+        HistoricalEnhancedSlots * 4,
         &DeferredStrictAffineHistoricalEnhancedBGLayerTex[0][0]);
     glDeleteFramebuffers(
-        historicalTextureCount,
+        HistoricalEnhancedSlots * 4,
         &DeferredStrictAffineHistoricalEnhancedBGLayerFB[0][0]);
     glDeleteTextures(1, &EnhancedBGInputTex);
     glDeleteFramebuffers(1, &EnhancedBGInputFB);
@@ -2665,6 +2141,8 @@ GLRenderer2D::~GLRenderer2D()
     glDeleteTextures(1, &NativeOutputTex);
     glDeleteTextures(1, &NativeTopColorTex);
     glDeleteTextures(1, &NativeSecondColorTex);
+    glDeleteTextures(1, &MovieMetaTex);
+    glDeleteFramebuffers(1, &MovieMetaFB);
     glDeleteTextures(1, &NativeMetaTex);
     glDeleteTextures(1, &NativeOrdinaryOBJRGBATex);
     glDeleteTextures(1, &NativeOrdinaryOBJPreparedTex);
@@ -2721,32 +2199,12 @@ GLRenderer2D::~GLRenderer2D()
     }
     glDeleteFramebuffers(1, &UpscaledStateFB);
 
-    glDeleteTextures(1, &ArtCNNYUVTex);
-    glDeleteFramebuffers(1, &ArtCNNYUVFB);
-    glDeleteTextures(1, &ArtCNNConv0Tex);
-    glDeleteFramebuffers(1, &ArtCNNConv0FB);
-    glDeleteTextures(2, ArtCNNConvWorkTex);
-    glDeleteFramebuffers(2, ArtCNNConvWorkFB);
-    glDeleteTextures(1, &ArtCNNPackedTex);
-    glDeleteFramebuffers(1, &ArtCNNPackedFB);
+    ScreenWork.Release();
+    ArtworkWork.Release();
     glDeleteTextures(1, &NNEDI3VerticalTex);
     glDeleteTextures(1, &NNEDI3Vertical4xTex);
-    glDeleteTextures(1, &ArtCNNLuma2xTex);
     glDeleteTextures(1, &NNEDI3Luma4xTex);
-    glDeleteTextures(1, &ArtCNNYUVA2xTex);
-    glDeleteTextures(1, &ArtCNNRGBA2xTex);
     glDeleteFramebuffers(1, &ArtCNNOutputFB);
-    for (auto& index : CuNNyScratch)
-        for (auto& entry : index)
-            glDeleteTextures(1, &entry.Texture);
-    for (auto& entry : CuNNyLargeScratch)
-        glDeleteTextures(1, &entry.Texture);
-    const auto releaseScratchSet = [](ReconstructionScratchSet& set) {
-        for (auto& entry : set.Entries) glDeleteTextures(1, &entry.Texture);
-        glDeleteTextures(1, &set.Large.Texture);
-    };
-    releaseScratchSet(CuNNyResultScratch);
-    for (auto& set : AlphaScratch) releaseScratchSet(set);
     glDeleteTextures(1, &XBRZInfoTex);
     glDeleteFramebuffers(1, &XBRZInfoFB);
 
@@ -2757,6 +2215,12 @@ GLRenderer2D::~GLRenderer2D()
 
 void GLRenderer2D::Reset()
 {
+    WholeSceneBatchedBlend = false;
+    CurrentNativeInput = FilteredNativeInput = RetainedForegroundInput = 0;
+    SpriteInputRows = {};
+    BGTextureRevisions = {};
+    LayerFilterHistory.Valid = false;
+    for (auto& band : BandFilterHistory) band.Valid = false;
     CopiedBitmapProof = {};
     CopiedBitmapLayer = -1;
     CopiedBitmapAppliedGeneration = CopiedBitmapAppliedEvent = 0;
@@ -2773,6 +2237,7 @@ void GLRenderer2D::Reset()
     memset(&LayerConfig, 0, sizeof(LayerConfig));
     memset(&SpriteConfig, 0, sizeof(SpriteConfig));
     memset(&ScanlineConfig, 0, sizeof(ScanlineConfig));
+    PreviousAffineScanline = {};
     memset(&SpriteScanlineConfig, 0, sizeof(SpriteScanlineConfig));
     memset(&CompositorConfig, 0, sizeof(CompositorConfig));
 
@@ -2804,6 +2269,8 @@ void GLRenderer2D::Reset()
 
     memset(BGVRAMRange, 0xFF, sizeof(BGVRAMRange));
     BGVRAMUploadCache.Reset();
+    PendingTextBGWrites.Clear();
+    JoinedTextBGRows = false;
 
     LayerConfigDirty = true;
     DeferredLayerPrerenderDirty = 0;
@@ -2822,6 +2289,9 @@ void GLRenderer2D::Reset()
     SpriteDispCnt = 0;
     SpriteConfigDirty = true;
     SpriteDirty = true;
+    SpriteVRAMPending = false;
+    SpriteBandCount = 0;
+    SpriteBandsInvalid = false;
     SpriteSourceGeneration++;
     InvalidateEnhancedOBJSources();
     for (int layer = 0; layer < 4; layer++)
@@ -2838,6 +2308,7 @@ void GLRenderer2D::Reset()
     UploadedBGPaletteValid = false;
 
     WholeSceneScaleState = WholeSceneScaleEligibility::ScreenUnavailable;
+    PreparedPresentation = {};
     WholeSceneTrace = {};
     WholeScenePlan = {};
     WholeSceneExecutionTrace = {};
@@ -2851,18 +2322,19 @@ void GLRenderer2D::Reset()
     ResetStrictAffineGeometryDemand();
 }
 
-void GLRenderer2D::PostSavestate()
-{
-    Reset();
-}
-
-
 void GLRenderer2D::SetScaleFactor(int scale)
 {
     if (scale == ScaleFactor)
         return;
 
     WholeSceneDebugProducts = {};
+    CurrentNativeInput = FilteredNativeInput = RetainedForegroundInput = 0;
+    SpriteInputRows = {};
+    LayerFilterHistory.Valid = false;
+    for (auto& band : BandFilterHistory) band.Valid = false;
+    glDeleteTextures(1, &AlternateCoverageTex);
+    AlternateCoverageTex = 0;
+    FilteredCoverageDisplaced = false;
     ScaleFactor = scale;
     ScreenW = 256 * scale;
     ScreenH = 192 * scale;
@@ -2877,8 +2349,8 @@ void GLRenderer2D::SetScaleFactor(int scale)
         GL_COLOR_ATTACHMENT4,
     };
 
-    glUseProgram(CompositorShader);
-    glUniform1i(CompositorScaleULoc, ScaleFactor);
+    glUseProgram(Compositor->Shader);
+    glUniform1i(Compositor->ScaleULoc, ScaleFactor);
     glUseProgram(NativeUpscaleShader);
     glUniform1i(NativeUpscaleScaleULoc, ScaleFactor);
     glUseProgram(NativeResolveShader);
@@ -2977,7 +2449,8 @@ void GLRenderer2D::SetScaleFactor(int scale)
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, ScreenW, ScreenH, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
 
     glBindTexture(GL_TEXTURE_2D, UpscaledOrdinaryOBJRGBATex);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, ScreenW, ScreenH, 0,
+    const int artworkScale = CachedArtworkSourceScale(ScaleFactor);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, 256 * artworkScale, 192 * artworkScale, 0,
                  GL_RGBA, GL_HALF_FLOAT, nullptr);
 
     glBindTexture(GL_TEXTURE_2D, UpscaledExactFinalTex);
@@ -3114,7 +2587,9 @@ bool GLRenderer2D::EnsureStrictAffineSupersampleTargets(int width, int height)
 
 void GLRenderer2D::SetRenderSettings(int scale, const RendererSettings::WholeScene2DScaleSettings& settings)
 {
+    RetainedForegroundInput = 0;
     WholeSceneDebugProducts = {};
+    const bool trackedArtwork = TracksSpriteArtwork();
     SetScaleFactor(scale);
     SetWholeSceneScaleRequested(settings.Enabled);
     SetWholeSceneScaleSourceBoundaryGuard(settings.SourceBoundaryGuard);
@@ -3131,6 +2606,7 @@ void GLRenderer2D::SetRenderSettings(int scale, const RendererSettings::WholeSce
     SetWholeSceneScaleFinalUpscale3DCoverageAware(settings.FinalUpscale3DCoverageAware);
     SetWholeSceneScaleFinalUpscale3DRepresentativeSemantics(settings.FinalUpscale3DRepresentativeSemantics);
     SetWholeSceneScaleFinalUpscale3DSplitSemantics(settings.FinalUpscale3DSplitSemantics);
+    LegacyFilteredCapture = settings.LegacyFilteredCapture;
     SetWholeSceneScaleFinalUpscale3DSharpenSplitCoverage(settings.FinalUpscale3DSharpenSplitCoverage);
     SetWholeSceneScaleOverlayLegacyUnderlay(settings.OverlayLegacyUnderlay);
     SetWholeSceneScaleHybridWindowEdgeAssist(settings.HybridWindowEdgeAssist);
@@ -3162,6 +2638,11 @@ void GLRenderer2D::SetRenderSettings(int scale, const RendererSettings::WholeSce
         settings.HybridStrictAffineTopTextBG);
     SetWholeSceneScaleHybridStrictAffineMaskedOBJMLAA(
         settings.HybridStrictAffineMaskedOBJMLAA);
+
+    // Native artwork may have changed while no enhanced consumer needed it.
+    // Refresh the keys even if the guest never redraws after this switch.
+    if (!trackedArtwork && TracksSpriteArtwork())
+        UpdateSpriteArtworkGenerations();
 }
 
 void GLRenderer2D::SetWholeSceneScaleRequested(bool enable)
@@ -3375,453 +2856,28 @@ void GLRenderer2D::SetWholeSceneScaleHybridStrictAffineMaskedOBJMLAA(bool enable
     WholeSceneScaleHybridStrictAffineMaskedOBJMLAA = enable;
 }
 
-void GLRenderer2D::SetWholeSceneDebugPoison(bool source3D, bool native3DResolve, bool native3DResolveAlpha)
+void GLRenderer2D::BeginWholeScenePresentation()
 {
-    if (WholeSceneDebugPoison.Source3D != source3D ||
-        WholeSceneDebugPoison.Native3DResolve != native3DResolve ||
-        WholeSceneDebugPoison.Native3DResolveAlpha != native3DResolveAlpha)
-        WholeSceneDebugProducts = {};
-    WholeSceneDebugPoison.Source3D = source3D;
-    WholeSceneDebugPoison.Native3DResolve = native3DResolve;
-    WholeSceneDebugPoison.Native3DResolveAlpha = native3DResolveAlpha;
-}
-
-void GLRenderer2D::SetWholeSceneDebugViewsActive(bool active)
-{
-    if (WholeSceneDebugViewsActive.exchange(active, std::memory_order_relaxed) != active)
-        WholeSceneDebugProducts = {};
-}
-
-namespace
-{
-struct DebugRGB
-{
-    u8 r, g, b;
-};
-
-// Slow diagnostic readback used only by the whole-scene debug/status UI.
-std::string FormatTextureContentStats(const char* label, GLuint texture);
-
-DebugRGB DebugTintColorCPU(int sourceMask, int specialType)
-{
-    if (specialType == 1) return {255, 0, 255};
-    if (sourceMask == (1 << 0)) return {255, 89, 51};
-    if (sourceMask == (1 << 1)) return {51, 255, 51};
-    if (sourceMask == (1 << 2)) return {51, 179, 255};
-    if (sourceMask == (1 << 3)) return {255, 191, 51};
-    if (sourceMask == (1 << 4)) return {255, 255, 51};
-    if (sourceMask == 0x20) return {153, 153, 153};
-    return {255, 255, 255};
-}
-
-int SourceRankCPU(int mask)
-{
-    if (mask == (1 << 3)) return 0;
-    if (mask == (1 << 2)) return 1;
-    if (mask == (1 << 1)) return 2;
-    if (mask == (1 << 0)) return 3;
-    if (mask == (1 << 4)) return 4;
-    if (mask == 0x20) return -1;
-    if (mask == 0) return -2;
-    return -2;
-}
-
-bool IsInFrontCPU(int prioA, int maskA, int prioB, int maskB)
-{
-    if (maskA == 0)
-        return false;
-    if (maskB == 0)
-        return true;
-
-    if (prioA != prioB)
-        return prioA < prioB;
-
-    return SourceRankCPU(maskA) > SourceRankCPU(maskB);
-}
-
-enum class DebugStackEffectClass
-{
-    None,
-    Native2D,
-    Direct3D,
-};
-
-struct DebugQuantizedColor
-{
-    int r;
-    int g;
-    int b;
-    int a;
-};
-
-struct DebugStackEffectInfo
-{
-    int effect = 0;
-    int eva = 0;
-    int evb = 0;
-    int evy = 0;
-};
-
-DebugQuantizedColor QuantizeDebugColorCPU(u32 color)
-{
-    const u8* chan = reinterpret_cast<const u8*>(&color);
-    return {
-        chan[0] >> 2,
-        chan[1] >> 2,
-        chan[2] >> 2,
-        chan[3] >> 3,
-    };
-}
-
-DebugStackEffectInfo ResolveStackEffectInfoCPU(int blendCnt,
-                                               int blendEffect,
-                                               bool blendAllowed,
-                                               int specialType,
-                                               int sourceMask1,
-                                               int sourceMask2,
-                                               const DebugQuantizedColor& topColor,
-                                               int eva,
-                                               int evb,
-                                               int evy)
-{
-    DebugStackEffectInfo info;
-    info.evy = evy;
-
-    if ((specialType != 0) && ((blendCnt & (sourceMask2 << 8)) != 0))
-    {
-        if (specialType == 1)
-        {
-            info.effect = 4;
-            info.eva = (topColor.a & 0x1F) + 1;
-            info.evb = 32 - info.eva;
-        }
-        else if (specialType == 2)
-        {
-            info.effect = 1;
-            info.eva = eva;
-            info.evb = evb;
-        }
-        else
-        {
-            info.effect = 1;
-            info.eva = topColor.a;
-            info.evb = 16 - info.eva;
-        }
-    }
-    else if (((blendCnt & sourceMask1) != 0) && blendAllowed)
-    {
-        info.effect = blendEffect;
-        if (info.effect == 1)
-        {
-            if ((blendCnt & (sourceMask2 << 8)) != 0)
-            {
-                info.eva = eva;
-                info.evb = evb;
-            }
-            else
-            {
-                info.effect = 0;
-            }
-        }
-        else if (info.effect != 2 && info.effect != 3)
-        {
-            info.effect = 0;
-        }
-    }
-
-    if ((info.effect == 2 || info.effect == 3) && info.evy == 0)
-        info.effect = 0;
-
-    return info;
-}
-
-DebugQuantizedColor ApplyStackEffectCPU(const DebugQuantizedColor& topColor,
-                                        const DebugQuantizedColor& secondColor,
-                                        const DebugStackEffectInfo& effect)
-{
-    DebugQuantizedColor out = topColor;
-
-    auto clamp6 = [](int value) -> int { return std::min<int>(0x3F, std::max<int>(0, value)); };
-    auto alphaBlend16 = [&](int top, int second) -> int {
-        return clamp6(((top * effect.eva) + (second * effect.evb) + 0x8) >> 4);
-    };
-    auto alphaBlend32 = [&](int top, int second) -> int {
-        return clamp6(((top * effect.eva) + (second * effect.evb) + 0x10) >> 5);
-    };
-    auto brightnessUp = [&](int top) -> int {
-        return clamp6(top + ((((0x3F - top) * effect.evy) + 0x8) >> 4));
-    };
-    auto brightnessDown = [&](int top) -> int {
-        return clamp6(top - (((top * effect.evy) + 0x7) >> 4));
-    };
-
-    if (effect.effect == 1)
-    {
-        out.r = alphaBlend16(topColor.r, secondColor.r);
-        out.g = alphaBlend16(topColor.g, secondColor.g);
-        out.b = alphaBlend16(topColor.b, secondColor.b);
-    }
-    else if (effect.effect == 2)
-    {
-        out.r = brightnessUp(topColor.r);
-        out.g = brightnessUp(topColor.g);
-        out.b = brightnessUp(topColor.b);
-    }
-    else if (effect.effect == 3)
-    {
-        out.r = brightnessDown(topColor.r);
-        out.g = brightnessDown(topColor.g);
-        out.b = brightnessDown(topColor.b);
-    }
-    else if (effect.effect == 4)
-    {
-        out.r = alphaBlend32(topColor.r, secondColor.r);
-        out.g = alphaBlend32(topColor.g, secondColor.g);
-        out.b = alphaBlend32(topColor.b, secondColor.b);
-    }
-
-    return out;
-}
-
-int MaxDebugRGBDeltaCPU(const DebugQuantizedColor& a, const DebugQuantizedColor& b)
-{
-    return std::max({
-        std::abs(a.r - b.r),
-        std::abs(a.g - b.g),
-        std::abs(a.b - b.b),
-    });
-}
-
-DebugStackEffectClass ClassifyStackEffectCPU(int blendCnt,
-                                             int blendEffect,
-                                             bool blendAllowed,
-                                             int specialType,
-                                             int sourceMask1,
-                                             int sourceMask2,
-                                             int evy)
-{
-    constexpr int direct3DMask = 1 << 0;
-    int effect = 0;
-    bool usesDirect3D = false;
-
-    if ((specialType != 0) && ((blendCnt & (sourceMask2 << 8)) != 0))
-    {
-        effect = (specialType == 1) ? 4 : 1;
-        usesDirect3D = sourceMask1 == direct3DMask || sourceMask2 == direct3DMask;
-    }
-    else if (((blendCnt & sourceMask1) != 0) && blendAllowed)
-    {
-        effect = blendEffect;
-        if (effect == 1)
-        {
-            if ((blendCnt & (sourceMask2 << 8)) != 0)
-                usesDirect3D = sourceMask1 == direct3DMask || sourceMask2 == direct3DMask;
-            else
-                effect = 0;
-        }
-        else if (effect == 2 || effect == 3)
-        {
-            if (evy != 0)
-                usesDirect3D = sourceMask1 == direct3DMask;
-            else
-                effect = 0;
-        }
-        else
-        {
-            effect = 0;
-        }
-    }
-
-    if (effect == 0)
-        return DebugStackEffectClass::None;
-    return usesDirect3D ? DebugStackEffectClass::Direct3D : DebugStackEffectClass::Native2D;
-}
-
-u32 HashDebugColor(u32 value)
-{
-    value ^= value >> 16;
-    value *= 0x7feb352dU;
-    value ^= value >> 15;
-    value *= 0x846ca68bU;
-    value ^= value >> 16;
-    return value;
-}
-
-DebugRGB BGMetaDebugColorCPU(int sourceType, int sourceID)
-{
-    if (sourceType == 0)
-        return {32, 32, 32};
-
-    const u32 hash = HashDebugColor((static_cast<u32>(sourceType) << 24) ^ static_cast<u32>(sourceID));
-    return {
-        static_cast<u8>(64 + (hash & 0xBF)),
-        static_cast<u8>(64 + ((hash >> 8) & 0xBF)),
-        static_cast<u8>(64 + ((hash >> 16) & 0xBF)),
-    };
-}
-
-const char* FinalUpscale3DFilterName(RendererSettings::FinalUpscale3DDownsampleFilter filter)
-{
-    switch (filter)
-    {
-    case RendererSettings::FinalUpscale3DDownsampleFilter::Linear:
-        return "linear";
-    case RendererSettings::FinalUpscale3DDownsampleFilter::Tent:
-        return "tent";
-    case RendererSettings::FinalUpscale3DDownsampleFilter::Area:
-    default:
-        return "area/box";
-    }
-}
-
-bool IsHighResDebugView(WholeScene2DDebugView view)
-{
-    using DebugView = WholeScene2DDebugView;
-    return view == DebugView::HighResBG0Color ||
-           view == DebugView::HighResBG1Color ||
-           view == DebugView::HighResBG2Color ||
-           view == DebugView::HighResBG3Color ||
-           view == DebugView::HighResBG0Meta ||
-           view == DebugView::HighResBG1Meta ||
-           view == DebugView::HighResBG2Meta ||
-           view == DebugView::HighResBG3Meta ||
-           view == DebugView::HighResOBJColor ||
-           view == DebugView::HighResOBJFlags ||
-           view == DebugView::HighResOBJCoverage;
-}
-
-bool IsOverlayDebugView(WholeScene2DDebugView view)
-{
-    using DebugView = WholeScene2DDebugView;
-    return view == DebugView::OverlayOperatorColor ||
-           view == DebugView::OverlayUnderlayWeight ||
-           view == DebugView::OverlayReconstructedNative ||
-           view == DebugView::OverlayReconstructionError ||
-           view == DebugView::OverlayValidityConfidence ||
-           view == DebugView::OverlayOwnershipReason ||
-           view == DebugView::OverlayEnhancedUnderlay ||
-           view == DebugView::OverlayTrueNativeFinal ||
-           view == DebugView::OverlayFinalResult;
-}
-
-bool IsAuxiliaryWholeSceneDebugView(WholeScene2DDebugView view)
-{
-    using DebugView = WholeScene2DDebugView;
-    return (view >= DebugView::StrictAffineOverlapSemantic &&
-            view <= DebugView::StrictAffineOverlapSubpixelCoverage) ||
-           view == DebugView::StrictAffineCandidate ||
-           view == DebugView::StrictAffineNativeReference ||
-           view == DebugView::StrictAffineDownsampleDifference ||
-           view == DebugView::StrictAffineEnhancedBG2Source ||
-           view == DebugView::StrictAffineEnhancedBG3Source ||
-           view == DebugView::StrictAffineEnhancedOBJSource ||
-           view == DebugView::StrictAffineTransformedOBJColor ||
-           view == DebugView::StrictAffineTransformedOBJCoverage ||
-           view == DebugView::StrictAffineOrdinaryOBJBand0Color ||
-           view == DebugView::StrictAffineOrdinaryOBJBand0Coverage ||
-           view == DebugView::StrictAffineOrdinaryOBJBand0Scaled ||
-           view == DebugView::StrictAffineResolvedOrdinaryOBJ ||
-           view == DebugView::OverlayUnderlayWeight ||
-           view == DebugView::OverlayReconstructedNative ||
-           view == DebugView::OverlayReconstructionError ||
-           view == DebugView::OverlayValidityConfidence ||
-           view == DebugView::OverlayOwnershipReason ||
-           view == DebugView::HybridSelector ||
-           view == DebugView::HybridCoverageMiss ||
-           view == DebugView::HybridForegroundAlpha ||
-           view == DebugView::HybridFinalSource ||
-           view == DebugView::SandwichLower2D ||
-           view == DebugView::SandwichUpper2D ||
-           view == DebugView::SandwichEligibility;
-}
-
-int HighResDebugBGIndex(WholeScene2DDebugView view)
-{
-    using DebugView = WholeScene2DDebugView;
-    switch (view)
-    {
-    case DebugView::HighResBG0Color:
-    case DebugView::HighResBG0Meta:
-        return 0;
-    case DebugView::HighResBG1Color:
-    case DebugView::HighResBG1Meta:
-        return 1;
-    case DebugView::HighResBG2Color:
-    case DebugView::HighResBG2Meta:
-        return 2;
-    case DebugView::HighResBG3Color:
-    case DebugView::HighResBG3Meta:
-        return 3;
-    default:
-        return -1;
-    }
-}
-
-int NativeLayerDebugIndex(WholeScene2DDebugView view)
-{
-    using DebugView = WholeScene2DDebugView;
-    switch (view)
-    {
-    case DebugView::NativeBG0Color:
-        return 0;
-    case DebugView::NativeBG1Color:
-        return 1;
-    case DebugView::NativeBG2Color:
-        return 2;
-    case DebugView::NativeBG3Color:
-        return 3;
-    case DebugView::NativeOBJColor:
-        return 4;
-    case DebugView::NativeOBJFlags:
-        return 5;
-    case DebugView::NativeOBJCoverage:
-        return 6;
-    default:
-        return -1;
-    }
-}
-
-bool IsNativeLayerDebugView(WholeScene2DDebugView view)
-{
-    return NativeLayerDebugIndex(view) >= 0;
-}
+    PreparedPresentation = {};
+    OrdinaryOBJBandProducts = {};
+    OrdinaryOBJOperandPlanHash = 0;
+    OrdinaryOBJBandProductsValid = false;
+    OrdinaryOBJBandScaledProductsValid = false;
+    OrdinaryOBJBandPresentationConsumed = false;
+    ResetWholeSceneRenderTrace();
 }
 
 void GLRenderer2D::ResetWholeSceneRenderTrace()
 {
     WholeSceneDebugProducts = {};
     WholeSceneTrace = {};
-    OrdinaryOBJBandProducts = {};
-    OrdinaryOBJOperandPlanHash = 0;
-    OrdinaryOBJBandProductsValid = false;
-    OrdinaryOBJBandScaledProductsValid = false;
-    OrdinaryOBJBandPresentationConsumed = false;
     UpdateWholeSceneTraceFrameSplitState();
 }
 
 void GLRenderer2D::ResetWholeSceneNativeProductTracking()
 {
-    WholeSceneNativeChunkAccumulationPasses = 0;
-    WholeSceneFullFrameFinalizerPasses = 0;
-    WholeSceneNativeProductValidRows = 0;
-    WholeSceneNativeProductsFrameComplete = false;
-    memset(WholeSceneNativeProductRowValid, 0, sizeof(WholeSceneNativeProductRowValid));
-    for (auto& identity : WholeSceneNativeProductRowIdentities)
-        identity = {};
-    WholeSceneNativeProductRowIdentityValid = true;
-    WholeSceneNativeProductRowIdentityFailure =
-        WholeSceneNativeProductRowIdentityInvalidReason::None;
-    WholeSceneNativeProductIdentityRows = 0;
-    WholeSceneNativeProductFrameIdentity = 0;
-    WholeSceneNativeProductEpochValid = true;
-    WholeSceneNativeProductEpochInvalidReason = 0;
-    WholeSceneNativeProductEligibilityInitialized = false;
-    WholeSceneNativeProductFrameEligibility = WholeSceneScaleEligibility::ScreenUnavailable;
-    WholeSceneNativeProductLastEligibility = WholeSceneScaleEligibility::ScreenUnavailable;
-    WholeSceneNativeProductPathInitialized = false;
-    WholeSceneNativeProductFramePath = WholeSceneRenderPath::None;
-    WholeSceneNativeProductLastPath = WholeSceneRenderPath::None;
-    WholeSceneNativeProductFinalizerPathSeen = false;
+    NativeProducts.Reset();
+    NativeBGCaptureEnd = 0;
     WholeSceneOverlayEndpointsValid = false;
     WholeSceneOverlayEndpointSourceTex = 0;
     for (auto& epoch : DeferredStrictAffineHistoricalSourceEpochs)
@@ -3833,36 +2889,33 @@ void GLRenderer2D::ResetWholeSceneNativeProductTracking()
 
 void GLRenderer2D::UpdateWholeSceneTraceFrameSplitState()
 {
-    WholeSceneTrace.NativeChunkAccumulationPasses = WholeSceneNativeChunkAccumulationPasses;
-    WholeSceneTrace.FullFrameFinalizerPasses = WholeSceneFullFrameFinalizerPasses;
-    WholeSceneTrace.NativeProductValidRows = WholeSceneNativeProductValidRows;
-    WholeSceneTrace.NativeProductsFrameComplete = WholeSceneNativeProductsFrameComplete;
-    WholeSceneTrace.NativeProductRowIdentityValid =
-        WholeSceneNativeProductRowIdentityValid;
-    WholeSceneTrace.NativeProductRowIdentityInvalidReason =
-        WholeSceneNativeProductRowIdentityFailure;
-    WholeSceneTrace.NativeProductIdentityRows =
-        WholeSceneNativeProductIdentityRows;
-    WholeSceneTrace.NativeProductFrameIdentity =
-        WholeSceneNativeProductFrameIdentity;
-    WholeSceneTrace.NativeProductEpochValid = WholeSceneNativeProductEpochValid;
-    WholeSceneTrace.NativeProductEpochInvalidReason = WholeSceneNativeProductEpochInvalidReason;
-    WholeSceneTrace.NativeProductFrameEligibility = WholeSceneNativeProductFrameEligibility;
-    WholeSceneTrace.NativeProductLastEligibility = WholeSceneNativeProductLastEligibility;
-    WholeSceneTrace.NativeProductFramePath = WholeSceneNativeProductFramePath;
-    WholeSceneTrace.NativeProductLastPath = WholeSceneNativeProductLastPath;
-    WholeSceneTrace.NativeProductFinalizerPathSeen = WholeSceneNativeProductFinalizerPathSeen;
+    const auto& state = NativeProducts.State();
+    WholeSceneTrace.NativeChunkAccumulationPasses = state.ChunkPasses;
+    WholeSceneTrace.FullFrameFinalizerPasses = state.FinalizerPasses;
+    WholeSceneTrace.NativeProductValidRows = state.ValidRows;
+    WholeSceneTrace.NativeProductsFrameComplete = state.PixelsComplete();
+    WholeSceneTrace.NativeProductRowIdentityValid = state.RowIdentityValid;
+    WholeSceneTrace.NativeProductRowIdentityInvalidReason = state.RowIdentityFailure;
+    WholeSceneTrace.NativeProductIdentityRows = state.IdentityRows;
+    WholeSceneTrace.NativeProductFrameIdentity = state.FrameIdentity;
+    WholeSceneTrace.NativeProductEpochValid = state.EpochValid;
+    WholeSceneTrace.NativeProductEpochInvalidReason = state.EpochInvalidReason;
+    WholeSceneTrace.NativeProductFrameEligibility = state.FrameEligibility;
+    WholeSceneTrace.NativeProductLastEligibility = state.LastEligibility;
+    WholeSceneTrace.NativeProductFramePath = state.FramePath;
+    WholeSceneTrace.NativeProductLastPath = state.LastPath;
+    WholeSceneTrace.NativeProductFinalizerPathSeen = state.FinalizerPathSeen;
 }
 
 bool GLRenderer2D::IsBenignMainVRAMDisplayNativeProductEligibilityTransition(
     WholeSceneScaleEligibility eligibility) const
 {
     if (GPU2D.Num ||
-        WholeSceneScaleMode != RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale ||
+        CompositionMode() != RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale ||
         !WholeSceneScaleCaptureBacked ||
         WholeSceneFullFrameFinalizerUnsafeFrame ||
         WholeSceneCurrentFramePartialComposites != 0 ||
-        WholeSceneNativeProductFrameEligibility != WholeSceneScaleEligibility::MainEngineVRAMDisplay ||
+        NativeProducts.State().FrameEligibility != WholeSceneScaleEligibility::MainEngineVRAMDisplay ||
         eligibility != WholeSceneScaleEligibility::Eligible)
     {
         return false;
@@ -3878,20 +2931,9 @@ bool GLRenderer2D::IsBenignMainVRAMDisplayNativeProductEligibilityTransition(
 
 void GLRenderer2D::RecordWholeSceneNativeProductEligibility(WholeSceneScaleEligibility eligibility)
 {
-    if (!WholeSceneNativeProductEligibilityInitialized)
-    {
-        WholeSceneNativeProductEligibilityInitialized = true;
-        WholeSceneNativeProductFrameEligibility = eligibility;
-    }
-    else if (WholeSceneNativeProductFrameEligibility != eligibility &&
-             !IsBenignMainVRAMDisplayNativeProductEligibilityTransition(eligibility))
-    {
-        WholeSceneNativeProductEpochValid = false;
-        WholeSceneNativeProductEpochInvalidReason |=
-            WholeSceneNativeProductEpochInvalidEligibility;
-    }
-    WholeSceneNativeProductLastEligibility = eligibility;
-
+    const bool benignTransition = NativeProducts.EligibilityChanged(eligibility) &&
+        IsBenignMainVRAMDisplayNativeProductEligibilityTransition(eligibility);
+    NativeProducts.RecordEligibility(eligibility, benignTransition);
     UpdateWholeSceneTraceFrameSplitState();
 }
 
@@ -3900,50 +2942,8 @@ void GLRenderer2D::RecordWholeSceneNativeProductRenderPath(WholeSceneRenderPath 
     if (ystart >= yend)
         return;
 
-    if (!WholeSceneNativeProductPathInitialized)
-    {
-        WholeSceneNativeProductPathInitialized = true;
-        WholeSceneNativeProductFramePath = path;
-    }
-    else if (WholeSceneNativeProductFramePath != path)
-    {
-        WholeSceneNativeProductEpochValid = false;
-        WholeSceneNativeProductEpochInvalidReason |=
-            WholeSceneNativeProductEpochInvalidPath;
-    }
-    WholeSceneNativeProductLastPath = path;
-
-    if (WholeSceneRenderPathUsesFullFrameFinalizer(path))
-        WholeSceneNativeProductFinalizerPathSeen = true;
-
+    NativeProducts.RecordPath(path);
     UpdateWholeSceneTraceFrameSplitState();
-}
-
-bool GLRenderer2D::CanFinalizeWholeSceneNativeProducts() const
-{
-    return CanFinalizeWholeSceneRowOwnedNativeProduct({
-        WholeSceneNativeProductFinalizerPathSeen,
-        WholeSceneNativeProductEpochValid,
-        WholeSceneNativeProductEpochInvalidReason,
-        WholeSceneNativeProductRowIdentityValid,
-        WholeSceneNativeProductIdentityRows,
-        WholeSceneNativeProductFrameIdentity,
-        WholeSceneNativeProductsFrameComplete,
-    });
-}
-
-bool GLRenderer2D::AreWholeSceneNativeProductsComplete() const
-{
-    if (WholeSceneNativeProductValidRows != 192)
-        return false;
-
-    for (bool valid : WholeSceneNativeProductRowValid)
-    {
-        if (!valid)
-            return false;
-    }
-
-    return true;
 }
 
 bool GLRenderer2D::HasSupportedDeferredStrictAffineRecordedState() const
@@ -3954,12 +2954,18 @@ bool GLRenderer2D::HasSupportedDeferredStrictAffineRecordedState() const
     // avoid expensive reconstruction without predicting future row state or
     // delaying work on frames whose historical sources may still be needed.
     const auto& trace = WholeSceneCurrentUpdateDebugTrace;
-    constexpr u32 allowedDirtyReasons =
-        kWholeSceneDirtyLayerEnable | kWholeSceneDirtyBlend;
+    // A window disabled before row zero belongs to the preceding frame.
+    // Keep its dirty bits for invalidation, but allow the window-free rows
+    // to use the same affine path as the next frame.
+    const u32 allowedDispCnt = 0x1F00u |
+        (trace.WindowsDisabledAtFrameStart ? kDisplayWindowMask : 0u);
+    const u32 allowedDirtyReasons =
+        kWholeSceneDirtyLayerEnable | kWholeSceneDirtyBlend |
+        (trace.WindowsDisabledAtFrameStart ? kWholeSceneDirtyDispCntCompositor : 0u);
     constexpr u32 allowedMiscDiffs =
         kWholeSceneMiscBlendCnt | kWholeSceneMiscEVA |
         kWholeSceneMiscEVB | kWholeSceneMiscEVY;
-    return (trace.StateDirtyDispCntDiff & ~0x00001F00u) == 0 &&
+    return (trace.StateDirtyDispCntDiff & ~allowedDispCnt) == 0 &&
         trace.StateDirtyBGCntDiff[0] == 0 &&
         trace.StateDirtyBGCntDiff[1] == 0 &&
         trace.StateDirtyBGCntDiff[2] == 0 &&
@@ -3976,17 +2982,15 @@ GLRenderer2D::BuildDeferredScanlineStrictAffinePlan() const
     assessmentInputs.FeatureEnabled =
         WholeSceneScaleHybridStrictAffineHighRes;
     assessmentInputs.ConservativeHybridMode =
-        WholeSceneScaleMode ==
+        CompositionMode() ==
         RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale;
     assessmentInputs.OutputScale = ScaleFactor;
     assessmentInputs.CandidateTargetAvailable =
         StrictAffineCandidateTex != 0 && StrictAffineCandidateFB != 0;
     assessmentInputs.NativeFrameComplete =
-        WholeSceneNativeProductsFrameComplete;
+        NativeProducts.State().PixelsComplete();
     assessmentInputs.NativeRowIdentityValid =
-        WholeSceneNativeProductRowIdentityValid &&
-        WholeSceneNativeProductIdentityRows == 192 &&
-        WholeSceneNativeProductFrameIdentity != 0;
+        NativeProducts.State().IdentityComplete();
 
     bool screenSwap = GPU.ScreenSwap;
     const bool routeUniform =
@@ -4044,10 +3048,9 @@ GLRenderer2D::BuildDeferredScanlineStrictAffinePlan() const
     u64 previousRowSourceGeneration = 0;
     for (int y = 0; y < 192; y++)
     {
-        assessmentInputs.RowValid[y] = WholeSceneNativeProductRowValid[y] &&
-            WholeSceneNativeProductRowIdentities[y].Valid;
+        assessmentInputs.RowValid[y] = NativeProducts.RowIdentified(y);
         assessmentInputs.RowSourceGeneration[y] =
-            WholeSceneNativeProductRowIdentities[y].SourceGeneration;
+            NativeProducts.RowSourceGeneration(y);
         assessmentInputs.LiveRowSourceGeneration[y] =
             BuildWholeSceneRowSourceGeneration(y);
         const u64 rowSourceGeneration =
@@ -4248,11 +3251,7 @@ GLRenderer2D::BuildDeferredScanlineStrictAffinePlan() const
     const u16 masterBrightness = GPU2D.Num
         ? Parent.MasterBrightnessB
         : Parent.MasterBrightnessA;
-    const u32 brightnessMode = (masterBrightness >> 14) & 0x3u;
-    const u32 brightnessFactor =
-        std::min<u32>(masterBrightness & 0x1Fu, 16u);
-    if ((brightnessMode == 1 || brightnessMode == 2) &&
-        brightnessFactor > 0)
+    if (CapturePresentation::MasterActive(masterBrightness))
     {
         plan.RequiredChannels |= static_cast<u64>(
             WholeSceneOutputChannel::MasterBrightness);
@@ -4306,38 +3305,21 @@ GLRenderer2D::BuildDeferredScanlineStrictAffinePlan() const
         assessmentInputs.HistoricalSourceEpochYEnd[epochIndex] = epoch.YEnd;
         assessmentInputs.HistoricalSourceEpochGeneration[epochIndex] =
             epoch.SourceGeneration;
-        for (int y = 0; y < 192; y++)
-        {
-            assessmentInputs.
-                HistoricalSourceEpochRowGeneration[epochIndex][y] =
-                BuildWholeSceneRowSourceGeneration(
-                    y,
-                    epoch.BGLayerGeneration,
-                    epoch.SpriteGeneration);
-        }
+        if (!assessmentInputs.HistoricalSourceEpochAvailable[epochIndex])
+            continue;
+        // Unchanged layers are bound from the live textures during the draw.
+        // Validate the generations of the operands that this band will sample.
+        u64 bgGenerations[4];
+        for (int layer = 0; layer < 4; ++layer)
+            bgGenerations[layer] = epoch.NativeBGMask & (1u << layer)
+                ? epoch.BGLayerGeneration[layer] : BGLayerSourceGeneration[layer];
+        for (int y = epoch.YStart; y < epoch.YEnd; ++y)
+            assessmentInputs.HistoricalRowSourceGeneration[y] =
+                BuildWholeSceneRowSourceGeneration(y, bgGenerations, epoch.SpriteGeneration);
     }
     plan.Assessment =
         AssessDeferredScanlineStrictAffine(assessmentInputs);
     return plan;
-}
-
-bool GLRenderer2D::ShouldUseCompositorExactOverlayEndpoints() const
-{
-    if (WholeSceneNativeChunkAccumulationPasses != 1)
-        return false;
-    if (WholeSceneCurrentFramePartialComposites != 0)
-        return false;
-
-    const u32 blendEffect = (BlendCnt >> 6) & 0x3u;
-    if (blendEffect != 1)
-        return false;
-
-    const u32 direct3DMask = 1u << 0;
-    const u32 twoDLayerMask = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4);
-    const u32 blendTarget1 = BlendCnt & 0x3Fu;
-    const u32 blendTarget2 = (BlendCnt >> 8) & 0x3Fu;
-
-    return (blendTarget2 & direct3DMask) && (blendTarget1 & twoDLayerMask);
 }
 
 void GLRenderer2D::RecordWholeSceneNativeProductChunk(
@@ -4345,117 +3327,14 @@ void GLRenderer2D::RecordWholeSceneNativeProductChunk(
     int yend,
     const WholeSceneOutputRepresentationProduct& product)
 {
-    ystart = std::clamp(ystart, 0, 192);
-    yend = std::clamp(yend, 0, 192);
-    if (ystart >= yend)
-        return;
-
-    WholeSceneNativeChunkAccumulationPasses++;
-    const bool descriptorValid =
-        product.Valid &&
-        product.ValidYStart == ystart &&
-        product.ValidYEnd == yend &&
-        product.Kind != WholeSceneOutputRepresentationKind::None &&
-        product.SourceGeneration != 0 &&
-        product.RowEpochIdentity != 0 &&
-        product.ProductIdentity != 0;
-    if (!descriptorValid)
+    if (NativeProducts.RecordChunk(ystart, yend, product, WholeScenePlan.SelectedPath,
+                                  [this](int y) { return BuildWholeSceneRowSourceGeneration(y); }))
     {
-        WholeSceneNativeProductRowIdentityValid = false;
-        if (WholeSceneNativeProductRowIdentityFailure ==
-            WholeSceneNativeProductRowIdentityInvalidReason::None)
-        {
-            WholeSceneNativeProductRowIdentityFailure =
-                WholeSceneNativeProductRowIdentityInvalidReason::
-                    DescriptorScopeMismatch;
-        }
+        UpdateWholeSceneTraceFrameSplitState();
     }
-
-    for (int y = ystart; y < yend; y++)
-    {
-        WholeSceneNativeProductRowIdentity identity = {};
-        if (descriptorValid)
-        {
-            identity.Valid = true;
-            identity.ProductYStart = ystart;
-            identity.ProductYEnd = yend;
-            identity.Representation = product.Kind;
-            identity.Path = WholeScenePlan.SelectedPath;
-            identity.SourceGeneration =
-                BuildWholeSceneRowSourceGeneration(y);
-            identity.RowEpochIdentity = product.RowEpochIdentity;
-            identity.ProductIdentity = product.ProductIdentity;
-        }
-
-        if (WholeSceneNativeProductRowValid[y])
-        {
-            const auto& previous = WholeSceneNativeProductRowIdentities[y];
-            const bool sameIdentity =
-                previous.Valid == identity.Valid &&
-                previous.ProductYStart == identity.ProductYStart &&
-                previous.ProductYEnd == identity.ProductYEnd &&
-                previous.Representation == identity.Representation &&
-                previous.Path == identity.Path &&
-                previous.SourceGeneration == identity.SourceGeneration &&
-                previous.RowEpochIdentity == identity.RowEpochIdentity &&
-                previous.ProductIdentity == identity.ProductIdentity;
-            if (!sameIdentity)
-            {
-                WholeSceneNativeProductRowIdentityValid = false;
-                if (WholeSceneNativeProductRowIdentityFailure ==
-                    WholeSceneNativeProductRowIdentityInvalidReason::None)
-                {
-                    WholeSceneNativeProductRowIdentityFailure =
-                        WholeSceneNativeProductRowIdentityInvalidReason::
-                            OverlapIdentityMismatch;
-                }
-            }
-            continue;
-        }
-
-        WholeSceneNativeProductRowValid[y] = true;
-        WholeSceneNativeProductValidRows++;
-        WholeSceneNativeProductRowIdentities[y] = identity;
-        if (identity.Valid)
-            WholeSceneNativeProductIdentityRows++;
-    }
-
-    WholeSceneNativeProductsFrameComplete = AreWholeSceneNativeProductsComplete();
-    WholeSceneNativeProductFrameIdentity = 0;
-    if (WholeSceneNativeProductsFrameComplete &&
-        WholeSceneNativeProductRowIdentityValid &&
-        WholeSceneNativeProductIdentityRows == 192)
-    {
-        constexpr u64 offset = 1469598103934665603ull;
-        constexpr u64 prime = 1099511628211ull;
-        u64 hash = offset;
-        auto mix = [&](u64 value)
-        {
-            for (int byte = 0; byte < 8; byte++)
-            {
-                hash ^= value & 0xFFu;
-                hash *= prime;
-                value >>= 8;
-            }
-        };
-        for (int y = 0; y < 192; y++)
-        {
-            const auto& identity = WholeSceneNativeProductRowIdentities[y];
-            mix(static_cast<u64>(y));
-            mix(static_cast<u64>(identity.ProductYStart));
-            mix(static_cast<u64>(identity.ProductYEnd));
-            mix(static_cast<u64>(identity.Representation));
-            mix(static_cast<u64>(identity.Path));
-            mix(identity.SourceGeneration);
-            mix(identity.RowEpochIdentity);
-            mix(identity.ProductIdentity);
-        }
-        WholeSceneNativeProductFrameIdentity = hash ? hash : 1;
-    }
-    UpdateWholeSceneTraceFrameSplitState();
 }
 
-void GLRenderer2D::RecordWholeSceneRenderTrace(WholeSceneRenderPath path,
+void GLRenderer2D::RecordWholeScenePresentation(WholeSceneRenderPath path,
                                                int ystart,
                                                int yend,
                                                bool highRes3D,
@@ -4465,11 +3344,33 @@ void GLRenderer2D::RecordWholeSceneRenderTrace(WholeSceneRenderPath path,
                                                bool hybridFragmentationFallback,
                                                bool currentFragmentationFallback)
 {
-    WholeSceneTrace.Path = path;
-    WholeSceneTrace.YStart = ystart;
-    WholeSceneTrace.YEnd = yend;
+    if (auto* shadow = LCDRouteShadow::Hybrid())
+    {
+        shadow->logical = true;
+        for (int y = ystart; y < yend; ++y)
+        {
+            auto& row = shadow->rows[GPU2D.Num][y];
+            using R = HybridDemandShadow::Route;
+            switch (path)
+            {
+            case WholeSceneRenderPath::HighResCompositor: row.route = R::DirectComposition; break;
+            case WholeSceneRenderPath::LegacyNativeUpscale:
+            case WholeSceneRenderPath::FinalNativeUpscale: row.route = R::NativeUpscale; break;
+            case WholeSceneRenderPath::PhysicalFinalPostprocessInput: row.route = R::PhysicalNative; break;
+            case WholeSceneRenderPath::StrictAffineHighRes: row.route = R::StrictAffine; break;
+            case WholeSceneRenderPath::CaptureBackedHandoff:
+            case WholeSceneRenderPath::SourceACaptureReplacement:
+            case WholeSceneRenderPath::CaptureEpochOverlay: row.route = R::CapturePresentation; break;
+            default: row.route = R::Other; break;
+            }
+            row.baseEnabled = row.legacyWinsBase = false;
+        }
+    }
+    PreparedPresentation.Path = path;
+    PreparedPresentation.YStart = ystart;
+    PreparedPresentation.YEnd = yend;
     WholeSceneTrace.OutputTex3D = static_cast<int>(Parent.OutputTex3D);
-    WholeSceneTrace.NativeStage3D = static_cast<int>(nativeStage3DTex);
+    PreparedPresentation.NativeStage3D = nativeStage3DTex;
     WholeSceneTrace.HighRes3D = highRes3D;
     WholeSceneTrace.Linear3D = linear3D;
     WholeSceneTrace.Resolve3D = resolve3D;
@@ -4492,7 +3393,7 @@ void GLRenderer2D::RecordWholeSceneRenderTrace(WholeSceneRenderPath path,
         (((activeCapCnt >> 24) & 0x1u) == 0);
     WholeSceneTrace.ActiveFullDisplayCaptureSourceA =
         WholeSceneTrace.ActiveDisplayCaptureSourceA2D &&
-        Parent.IsFullDisplayCaptureFromSourceAOnly(activeCapCnt);
+        DisplayCaptureLayout::IsFullSourceAOnly(activeCapCnt);
     RecordWholeSceneNativeProductRenderPath(path, ystart, yend);
     UpdateWholeSceneTraceFrameSplitState();
 }
@@ -4500,21 +3401,21 @@ void GLRenderer2D::RecordWholeSceneRenderTrace(WholeSceneRenderPath path,
 void GLRenderer2D::RecordOutputPresentationMasterBrightness(WholeSceneCaptureEffectOwner owner,
                                                             u16 masterBrightness)
 {
-    if (!IsMasterBrightnessActive(masterBrightness))
+    if (!CapturePresentation::MasterActive(masterBrightness))
         return;
 
     WholeSceneTrace.OutputPresentationMasterBrightnessApplied = true;
     WholeSceneTrace.OutputPresentationEffectOwner = static_cast<u32>(owner);
     WholeSceneTrace.OutputPresentationEffectState =
-        PackedMasterBrightnessTraceState(masterBrightness);
+        CapturePresentation::PackedMaster(masterBrightness);
     WholeSceneTrace.OutputPresentationTex = static_cast<int>(OutputTex);
 }
 
-HybridSourceDecision GLRenderer2D::ChooseHybridSourceDecision() const
+HybridSourceDecisionInputs GLRenderer2D::GatherWholeSceneHybridSourceFacts() const
 {
     HybridSourceDecisionInputs inputs = {};
     inputs.ConservativeHybridRequested =
-        WholeSceneScaleMode == RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale;
+        CompositionMode() == RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale;
     inputs.OverlaySuppressedDirect3D =
         inputs.ConservativeHybridRequested &&
         ShouldUseWholeSceneHybridOverlayForSuppressedDirect3DAlphaBlend();
@@ -4522,7 +3423,7 @@ HybridSourceDecision GLRenderer2D::ChooseHybridSourceDecision() const
         !GPU2D.Num && (DispCnt & (1 << 3)) && (LayerEnable & (1 << 0));
     inputs.Foreground2DBaseEnabled = WholeSceneScaleHybridForeground2DBase;
 
-    return ::melonDS::ChooseHybridSourceDecision(inputs);
+    return inputs;
 }
 
 void GLRenderer2D::RecordWholeSceneCaptureSemantics(WholeSceneCaptureBackedPlanRole role,
@@ -4536,2136 +3437,6 @@ void GLRenderer2D::RecordWholeSceneCaptureSemantics(WholeSceneCaptureBackedPlanR
     WholeSceneTrace.CaptureProductKind = product;
     WholeSceneTrace.CaptureProofKind = proof;
     WholeSceneTrace.CaptureRenderAction = action;
-}
-
-void GLRenderer2D::AppendWholeSceneModeStatus(std::string& status) const
-{
-    if (WholeSceneScaleMode == RendererSettings::WholeScene2DScaleMode::HighResCompositor)
-        status += "\nMode: high-resolution compositor.";
-    else if (WholeSceneScaleMode == RendererSettings::WholeScene2DScaleMode::FinalNativeUpscale ||
-             WholeSceneScaleMode == RendererSettings::WholeScene2DScaleMode::OverlayOperatorUpscale ||
-             WholeSceneScaleMode == RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale)
-    {
-        if (WholeSceneScaleMode == RendererSettings::WholeScene2DScaleMode::OverlayOperatorUpscale ||
-            WholeSceneScaleMode == RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale)
-        {
-            status += WholeSceneScaleMode == RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale
-                ? "\nMode: conservative hybrid overlay upscale."
-                : "\nMode: presentation overlay upscale.";
-            if (WholeSceneScaleMode == RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale)
-            {
-                status += "\nConservative hybrid selects high-resolution foreground Direct3D, uses overlay assist for clean 2D-over-3D, and falls back to true native presentation elsewhere.";
-                if (WholeSceneScaleHybridWindowEdgeAssist)
-                    status += "\nHybrid window-edge assist is enabled for safe window-excluded 2D regions and their visible operator boundaries.";
-                if (WholeSceneScaleHybridTarget2AlphaBlendAssist)
-                    status += "\nHybrid target2 alpha-blend assist is enabled for Direct3D under native alpha-blended 2D.";
-                if (WholeSceneScaleHybridNativeEffectGuard)
-                    status += "\nHybrid native-effect guard is enabled near native 2D special-effect regions.";
-                if (WholeSceneScaleHybridForeground2DBase)
-                    status += "\nHybrid foreground boundary 2D base is enabled for safe Direct3D-absent fallback halos.";
-                if (WholeSceneScaleHybridCleanLegacyCandidate)
-                    status += "\nHybrid clean native-stack candidate is enabled for simple Direct3D plus 2D frames.";
-                if (WholeSceneScaleHybridStrictAffineHighRes)
-                    status += "\nStrict high-resolution affine geometry is enabled for its bounded admitted BG/OBJ topologies.";
-                if (WholeSceneScaleHybridStrictAffineSourceEnhancement)
-                {
-                    status += "\nAffine source enhancement is requested separately from high-resolution affine geometry.";
-                    switch (CurrentStrictAffineSourceEnhancementDecision())
-                    {
-                    case StrictAffineSourceEnhancementDecision::Spline36CachedAffineSources:
-                        status += " Spline36 RGB is reconstructed into a source cache before affine placement.";
-                        break;
-                    case StrictAffineSourceEnhancementDecision::NativeCachedAffineSources:
-                        status += " Native RGB is retained while alpha is reconstructed independently.";
-                        break;
-                    case StrictAffineSourceEnhancementDecision::Spline36Inline:
-                        status += " Spline36 reconstruction is applied only to affine BG and affine OBJ source color.";
-                        break;
-                    case StrictAffineSourceEnhancementDecision::ArtCNNCachedAffineSources:
-                        status += " ArtCNN source reconstruction is applied from the affine BG and fixed-slot affine OBJ caches.";
-                        break;
-                    case StrictAffineSourceEnhancementDecision::CuNNyCachedAffineSources:
-                        status += " CuNNy source reconstruction is applied from the affine BG and fixed-slot affine OBJ caches.";
-                        break;
-                    case StrictAffineSourceEnhancementDecision::NNEDI3CachedAffineSources:
-                        status += " NNEDI3 source reconstruction is applied from the affine BG and fixed-slot affine OBJ caches.";
-                        break;
-                    case StrictAffineSourceEnhancementDecision::XBRZCachedAffineSources:
-                        status += " xBRZ RGBA source reconstruction is applied from the affine BG and fixed-slot affine OBJ caches; affine OBJ stays on this path across identity and uses xBRZ alpha only as presentation coverage.";
-                        break;
-                    case StrictAffineSourceEnhancementDecision::AlgorithmUnsupported:
-                        status += " The selected scaler has no affine-source implementation, so path 12 keeps nearest source sampling.";
-                        break;
-                    case StrictAffineSourceEnhancementDecision::StrictAffinePathNotSelected:
-                        status += " The last OutputPlan did not select path 12, so no enhancement was applied.";
-                        break;
-                    case StrictAffineSourceEnhancementDecision::Disabled:
-                        break;
-                    }
-                }
-                {
-                    const char* alphaNames[] = {"native mask", "bilinear", "Spline36", "NNEDI3", "xBRZ"};
-                    status += "\nIndependent alpha reconstruction: ";
-                    status += alphaNames[static_cast<int>(AffineAlpha)];
-                    status += WholeSceneScaleHybridStrictAffineOBJSubpixel2x
-                        ? "; sprite sampling: 2x supersampling." : "; sprite sampling: output grid.";
-                    status += " RGB, display alpha and source assembly are independent. Native ownership and DS effects retain their semantic inputs.";
-                }
-
-
-                if (WholeSceneScaleHybridStrictAffineTopTextBG)
-                    status += "\nCompanion text-BG enhancement is requested; enabled ordinary text BGs participating in an admitted strict-affine scene are reconstructed with the selected scaler. Native binary ownership remains the default; coherent reconstructed coverage and directional masked output AA are selected independently.";
-                    status += "\nSupported affine and companion BG presentation uses the selected alpha reconstruction at output resolution. Existing native ownership, effect and underlay admission rules still apply.";
-                if (WholeSceneScaleHybridStrictAffineMaskedOBJMLAA)
-                    status += "\nDirectional masked output AA is requested; native-coverage ordinary OBJ and companion text-BG ownership drive MLAA-style endpoint searches and nearest opposing-color blends after strict affine rendering. Reconstructed or supersampled contours retain their own coverage.";
-
-                if (ShouldUseWholeSceneHybridOverlayForSuppressedDirect3DAlphaBlend())
-                    status += "\nHybrid is using presentation overlay because Direct3D is a zero-weight native alpha-blend target.";
-                if (IsWholeSceneHybridFragmentationGuardActive())
-                    status += "\nHybrid scanline fragmentation guard is active; fragmented chunks use postprocessing upscale.";
-                if (IsWholeSceneCurrentFragmentationGuardActive())
-                    status += "\nSevere scanline fragmentation guard is active; fragmented chunks use the current renderer.";
-                if (IsWholeSceneCaptureBackedHandoffGuardActive())
-                    status += "\nCapture-backed 3D/UI handoff guard is active; captured 3D background copies are ignored while live high-resolution 3D and OBJ/UI are composited separately.";
-            }
-            if (WholeSceneScaleOverlayLegacyUnderlay)
-                status += "\nRaw overlay underlay endpoint is enabled.";
-        }
-        else
-            status += "\nMode: postprocessing upscale.";
-
-        if (WholeSceneScaleFinalUpscaleRender3DNative)
-            status += "\n3D renders at native resolution.";
-        else
-        {
-            status += "\nHigh-resolution 3D downsample filter: ";
-            status += FinalUpscale3DFilterName(WholeSceneScaleFinalUpscale3DFilter);
-            status += ".";
-            if (WholeSceneScaleFinalUpscale3DCoverageAware)
-                status += "\nCoverage-aware 3D resolve is enabled.";
-            status += "\nNative-stage 3D semantics: ";
-            status += WholeSceneScaleFinalUpscale3DRepresentativeSemantics ? "representative sample." : "visual resolve alpha.";
-            status += "\nNative-stage 3D split: ";
-            status += WholeSceneScaleFinalUpscale3DSplitSemantics
-                ? "visual RGB/coverage separated from material alpha/presence."
-                : "single compositor alpha.";
-            if (WholeSceneScaleFinalUpscale3DSplitSemantics && WholeSceneScaleFinalUpscale3DSharpenSplitCoverage)
-                status += "\nSplit 3D coverage sharpening is enabled.";
-        }
-
-        status += "\nNative-stage 3D input: ";
-        status += WholeSceneNative3DSourceDescription(
-            WholeSceneTrace.Native3DSource,
-            WholeSceneScaleFinalUpscale3DSplitSemantics);
-    }
-    else
-        status += "\nMode: native stack upscale.";
-
-    if (CanUseWholeSceneForegroundOverlayPath())
-        status += "\nResolved 2D foreground overlay is active.";
-    else if (WholeSceneScaleForegroundOverlay)
-        status += "\nResolved 2D foreground overlay is bypassed for this screen.";
-
-    bool hasCaptureFlag = false;
-    auto addCaptureFlag = [&](const std::string& flag)
-    {
-        status += hasCaptureFlag ? ", " : "\nCapture flags: ";
-        status += flag;
-        hasCaptureFlag = true;
-    };
-
-    if (!GPU2D.Num && GPU.CaptureEnable)
-        addCaptureFlag("active display capture");
-
-    const u32 dispmode = (DispCnt >> 16) & (GPU2D.Num ? 0x1u : 0x3u);
-    if (CanScaleMainEngineVRAMDisplayCaptureSourceA(dispmode))
-        addCaptureFlag("main VRAM-display source-A capture");
-
-    for (int layer = 0; layer < 4; layer++)
-    {
-        if (LayerConfig.uBGConfig[layer].Type >= 7)
-            addCaptureFlag("capture-backed BG" + std::to_string(layer));
-    }
-
-    int captureBackedOBJCount = 0;
-    for (int i = 0; i < NumSprites; i++)
-    {
-        if (SpriteConfig.uOAM[i].Type >= 3)
-            captureBackedOBJCount++;
-    }
-    if (captureBackedOBJCount > 0)
-        addCaptureFlag("capture-backed OBJ x" + std::to_string(captureBackedOBJCount));
-
-    if (!hasCaptureFlag)
-        status += "\nCapture flags: none.";
-}
-
-void GLRenderer2D::AppendWholeSceneRenderTrace(std::string& status) const
-{
-    auto yesNo = [](bool value) { return value ? "yes" : "no"; };
-
-    status += "\n\nLast render trace:";
-    status += "\n  engine: ";
-    status += GPU2D.Num ? "B/sub" : "A/main";
-    status += "\n  scanline chunk: ";
-    status += std::to_string(WholeSceneTrace.YStart);
-    status += "-";
-    status += std::to_string(WholeSceneTrace.YEnd);
-    status += "\n  actual path: ";
-    status += WholeSceneRenderPathName(WholeSceneTrace.Path);
-    status += "\n  output plan: ";
-    status += WholeSceneRenderPathName(WholeScenePlan.SelectedPath);
-    status += "\n  selected representation product valid/kind/terminal/compositor-input/caps: ";
-    status += yesNo(WholeScenePlan.SelectedRepresentationProduct.Valid);
-    status += "/";
-    status += std::to_string(static_cast<int>(
-        WholeScenePlan.SelectedRepresentationProduct.Kind));
-    status += "/";
-    status += yesNo(
-        WholeScenePlan.SelectedRepresentationProduct.TerminalCompleted);
-    status += "/";
-    status += yesNo(
-        WholeScenePlan.SelectedRepresentationProduct.CompositorInputEligible);
-    status += "/";
-    status += std::to_string(
-        WholeScenePlan.SelectedRepresentationProduct.CapabilityMask);
-    status += "; source/row/product identity ";
-    status += std::to_string(
-        WholeScenePlan.SelectedRepresentationProduct.SourceGeneration);
-    status += "/";
-    status += std::to_string(
-        WholeScenePlan.SelectedRepresentationProduct.RowEpochIdentity);
-    status += "/";
-    status += std::to_string(
-        WholeScenePlan.SelectedRepresentationProduct.ProductIdentity);
-    status += "; decision parity ";
-    status += WholeSceneExecutionTrace.DecisionParity ? "yes" : "no";
-    status += "; source ";
-    status += std::to_string(static_cast<int>(WholeScenePlan.DecisionSource));
-    status += "; execution kind planned/executed ";
-    status += std::to_string(static_cast<int>(WholeScenePlan.ExecutionKind));
-    status += "/";
-    status += std::to_string(static_cast<int>(
-        WholeSceneExecutionTrace.ExecutedExecutionKind));
-    status += "\n  output plan compositor recipe bound/reason/executed/parity/hash: ";
-    status += yesNo(WholeSceneRecipePreparation.Compositor.Bound);
-    status += "/";
-    status += std::to_string(static_cast<int>(
-        WholeSceneRecipePreparation.Compositor.Reason));
-    status += "/";
-    status += yesNo(
-        WholeSceneExecutionTrace.CompositorRecipeExecutionObserved);
-    status += "/";
-    status += yesNo(WholeSceneExecutionTrace.CompositorRecipeParity);
-    status += "/";
-    status += std::to_string(
-        WholeSceneRecipePreparation.Compositor.Recipe.RecipeHash);
-    status += "; row epoch ";
-    status += std::to_string(
-        WholeSceneRecipePreparation.Compositor.Recipe.RowEpochIdentity);
-    status += "; fallback policy/disposition/reason/prepared hash ";
-    status += std::to_string(static_cast<int>(
-        WholeScenePlan.CompositorFallbackPolicy));
-    status += "/";
-    status += std::to_string(static_cast<int>(
-        WholeSceneExecutionTrace.CompositorExecutionDisposition));
-    status += "/";
-    status += std::to_string(static_cast<int>(
-        WholeSceneExecutionTrace.CompositorExecutionReason));
-    status += "/";
-    status += std::to_string(
-        WholeSceneExecutionTrace.PreparedCompositorRecipeHash);
-    status += "; effect owner/state/scope ";
-    status += std::to_string(static_cast<int>(
-        WholeSceneRecipePreparation.Compositor.Recipe.EffectOwner));
-    status += "/";
-    status += std::to_string(
-        WholeSceneRecipePreparation.Compositor.Recipe.EffectState.StateHash);
-    status += "/";
-    status += yesNo(WholeSceneCompositorRecipeProductsCoverScope(
-        WholeSceneRecipePreparation.Compositor.Recipe));
-    status += "\n  output plan compositor planned/actual ready/rejection/inputs: ";
-    status += yesNo(WholeSceneRecipePreparation.Compositor.Recipe.Ready);
-    status += "/";
-    status += FormatHex(
-        WholeSceneRecipePreparation.Compositor.Recipe.RejectionMask, 4);
-    status += "/";
-    status += std::to_string(
-        WholeSceneRecipePreparation.Compositor.Recipe.Inputs.size());
-    status += " -> ";
-    status += yesNo(WholeSceneExecutionTrace.ExecutedCompositorRecipe.Ready);
-    status += "/";
-    status += FormatHex(
-        WholeSceneExecutionTrace.ExecutedCompositorRecipe.RejectionMask, 4);
-    status += "/";
-    status += std::to_string(
-        WholeSceneExecutionTrace.ExecutedCompositorRecipe.Inputs.size());
-    status += "; resolved OBJ/enhanced BG/coverage BG ";
-    status += yesNo(WholeSceneCompositorRecipeHasInput(
-        WholeSceneExecutionTrace.ExecutedCompositorRecipe,
-        WholeSceneCompositorInputKind::ResolvedOBJSurface));
-    status += "/";
-    status += FormatHex(WholeSceneCompositorRecipeEnhancedBGMask(
-        WholeSceneExecutionTrace.ExecutedCompositorRecipe), 1);
-    status += "/";
-    status += FormatHex(
-        WholeSceneCompositorRecipeReconstructedBGCoverageMask(
-            WholeSceneExecutionTrace.ExecutedCompositorRecipe), 1);
-    status += "\n  ordered presentation recipe bound/executed/parity/dependency/hash: ";
-    status += yesNo(WholeSceneRecipePreparation.OrderedPresentation.Bound);
-    status += "/";
-    status += yesNo(
-        WholeSceneExecutionTrace.OrderedPresentationRecipeExecutionObserved);
-    status += "/";
-    status += yesNo(
-        WholeSceneExecutionTrace.OrderedPresentationRecipeParity);
-    status += "/";
-    status += std::to_string(
-        WholeSceneRecipePreparation.OrderedPresentation.Recipe.
-            DependencyRecipeHash);
-    status += "/";
-    status += std::to_string(
-        WholeSceneRecipePreparation.OrderedPresentation.Recipe.RecipeHash);
-    status += "; row epoch ";
-    status += std::to_string(
-        WholeSceneRecipePreparation.OrderedPresentation.Recipe.
-            RowEpochIdentity);
-    status += "; fallback policy/disposition/reason/prepared base/recipe ";
-    status += std::to_string(static_cast<int>(
-        WholeScenePlan.OrderedPresentationFallbackPolicy));
-    status += "/";
-    status += std::to_string(static_cast<int>(
-        WholeSceneExecutionTrace.OrderedPresentationExecutionDisposition));
-    status += "/";
-    status += std::to_string(static_cast<int>(
-        WholeSceneExecutionTrace.OrderedPresentationExecutionReason));
-    status += "/";
-    status += std::to_string(
-        WholeSceneExecutionTrace.PreparedOrderedPresentationBaseRecipeHash);
-    status += "/";
-    status += std::to_string(
-        WholeSceneExecutionTrace.PreparedOrderedPresentationRecipeHash);
-    status += "; ready/rejection/inputs ";
-    status += yesNo(
-        WholeSceneRecipePreparation.OrderedPresentation.Recipe.Ready);
-    status += "/";
-    status += FormatHex(
-        WholeSceneRecipePreparation.OrderedPresentation.Recipe.RejectionMask,
-        4);
-    status += "/";
-    status += std::to_string(
-        WholeSceneRecipePreparation.OrderedPresentation.Recipe.Inputs.size());
-    status += "\n  operand-excluded overlay recipe bound/executed/parity/first/hash: ";
-    status += yesNo(
-        WholeSceneRecipePreparation.OperandExcludedOverlay.Bound);
-    status += "/";
-    status += yesNo(
-        WholeSceneExecutionTrace.
-            OperandExcludedOverlayRecipeExecutionObserved);
-    status += "/";
-    status += yesNo(
-        WholeSceneExecutionTrace.OperandExcludedOverlayRecipeParity);
-    status += "/";
-    status += std::to_string(
-        WholeSceneRecipePreparation.OperandExcludedOverlay.Recipe.
-            FirstExcludedOperand);
-    status += "/";
-    status += std::to_string(
-        WholeSceneRecipePreparation.OperandExcludedOverlay.Recipe.RecipeHash);
-    status += "; row epoch ";
-    status += std::to_string(
-        WholeSceneRecipePreparation.OperandExcludedOverlay.Recipe.
-            RowEpochIdentity);
-    status += "; fallback policy/disposition/reason/prepared hash ";
-    status += std::to_string(static_cast<int>(
-        WholeScenePlan.OperandExcludedOverlayFallbackPolicy));
-    status += "/";
-    status += std::to_string(static_cast<int>(
-        WholeSceneExecutionTrace.
-            OperandExcludedOverlayExecutionDisposition));
-    status += "/";
-    status += std::to_string(static_cast<int>(
-        WholeSceneExecutionTrace.OperandExcludedOverlayExecutionReason));
-    status += "/";
-    status += std::to_string(
-        WholeSceneExecutionTrace.PreparedOperandExcludedOverlayRecipeHash);
-    status += "\n  strict affine presentation kind/reason/affine insertion: ";
-    status += std::to_string(static_cast<int>(
-        WholeSceneExecutionTrace.StrictAffinePresentationExecutionKind));
-    status += "/";
-    status += std::to_string(static_cast<int>(
-        WholeSceneExecutionTrace.StrictAffinePresentationExecutionReason));
-    status += "/";
-    status += yesNo(
-        WholeSceneExecutionTrace.StrictAffinePresentationAffineOBJInsertion);
-    status += "\n  strict affine products semantic/resolved/ordered/overlay/atomic/native/insertion/subpixel: ";
-    status += yesNo(WholeSceneExecutionTrace.
-        StrictAffineProductAssessment.SemanticRecipeReady);
-    status += "/";
-    status += yesNo(WholeSceneExecutionTrace.
-        StrictAffineProductAssessment.ResolvedOBJSurfaceReady);
-    status += "/";
-    status += yesNo(WholeSceneExecutionTrace.
-        StrictAffineProductAssessment.OrderedOperandsReady);
-    status += "/";
-    status += yesNo(WholeSceneExecutionTrace.
-        StrictAffineProductAssessment.OperandExcludedOverlayReady);
-    status += "/";
-    status += yesNo(WholeSceneExecutionTrace.
-        StrictAffineProductAssessment.AtomicOrdinaryBandReady);
-    status += "/";
-    status += yesNo(WholeSceneExecutionTrace.
-        StrictAffineProductAssessment.NativeStackReady);
-    status += "/";
-    status += yesNo(WholeSceneExecutionTrace.
-        StrictAffineProductAssessment.AffineOBJInsertionReady);
-    status += "/";
-    status += yesNo(WholeSceneExecutionTrace.
-        StrictAffineProductAssessment.AffineOBJSubpixel2xReady);
-    status += "; ordered affine output-grid/subpixel-2x operands ";
-    status += std::to_string(
-        WholeSceneExecutionTrace.OrderedAffineOutputGridOperandCount);
-    status += "/";
-    status += std::to_string(
-        WholeSceneExecutionTrace.OrderedAffineSubpixel2xOperandCount);
-    status += "\n  deferred scanline strict affine evaluated/eligible/reason: ";
-    status += yesNo(WholeSceneTrace.DeferredScanlineStrictAffineEvaluated);
-    status += "/";
-    status += yesNo(WholeSceneTrace.DeferredScanlineStrictAffineEligible);
-    status += "/";
-    status += std::to_string(static_cast<int>(
-        WholeSceneTrace.DeferredScanlineStrictAffineReason));
-    status += "; historical attempted/valid/used/y-end/native/enhanced ";
-    status += yesNo(WholeSceneTrace.
-        DeferredStrictAffineHistoricalSourceAttempted);
-    status += "/";
-    status += yesNo(WholeSceneTrace.
-        DeferredStrictAffineHistoricalSourceValid);
-    status += "/";
-    status += yesNo(WholeSceneTrace.
-        DeferredStrictAffineHistoricalSourceUsed);
-    status += "/";
-    status += std::to_string(WholeSceneTrace.
-        DeferredStrictAffineHistoricalSourceYEnd);
-    status += "/";
-    status += FormatHex(WholeSceneTrace.
-        DeferredStrictAffineHistoricalNativeBGMask, 1);
-    status += "/";
-    status += FormatHex(WholeSceneTrace.
-        DeferredStrictAffineHistoricalEnhancedBGMask, 1);
-    status += "; row epochs/first transition/first/live ";
-    status += std::to_string(WholeSceneTrace.
-        DeferredStrictAffineRowSourceEpochCount);
-    status += "/";
-    status += std::to_string(WholeSceneTrace.
-        DeferredStrictAffineFirstSourceTransitionY);
-    status += "/";
-    status += std::to_string(WholeSceneTrace.
-        DeferredStrictAffineFirstRowSourceGeneration);
-    status += "/";
-    status += std::to_string(WholeSceneTrace.
-        DeferredStrictAffineLiveSourceGeneration);
-    status += "\n  strict affine block/geometry-required/affine-obj: ";
-    status += std::to_string(
-        static_cast<int>(WholeScenePlan.StrictAffineBlockReason));
-    status += "/";
-    status += yesNo(StrictAffineHighResolutionGeometryRequired);
-    status += "/";
-    status += yesNo(StrictAffineHasAffineOBJ);
-    status += "; visible/identity/transformed BG masks ";
-    status += FormatHex(StrictAffineVisibleBGMask, 1);
-    status += "/";
-    status += FormatHex(StrictAffineIdentityEquivalentBGMask, 1);
-    status += "/";
-    status += FormatHex(StrictAffineTransformedBGMask, 1);
-    status += "; identity-stable frames BG2/BG3 ";
-    status += std::to_string(StrictAffineIdentityStableFrames[2]);
-    status += "/";
-    status += std::to_string(StrictAffineIdentityStableFrames[3]);
-    status += "; range/fragmentation/conservative ";
-    status += std::to_string(WholeScenePlan.ExecutionYStart);
-    status += "-";
-    status += std::to_string(WholeScenePlan.ExecutionYEnd);
-    status += "/";
-    status += yesNo(WholeScenePlan.ExecutionCurrentFragmentationFallback);
-    status += "; considered representations ";
-    status += FormatHex(WholeScenePlan.ConsideredRepresentationMask, 3);
-    status += "\n  capability admission changed/reason/initial/rejected unsupported/evidence: ";
-    status += yesNo(WholeScenePlan.AdmissionChangedSelection);
-    status += "/";
-    status += std::to_string(static_cast<int>(WholeScenePlan.AdmissionReason));
-    status += "/";
-    status += std::to_string(static_cast<int>(WholeScenePlan.InitialSelectedPath));
-    status += "/";
-    status += FormatHex(WholeScenePlan.AdmissionRejectedUnsupportedChannels, 5);
-    status += "/";
-    status += FormatHex(WholeScenePlan.AdmissionRejectedEvidenceUnavailableChannels, 5);
-    status += "\n  output plan stage/class: ";
-    status += std::to_string(static_cast<int>(WholeScenePlan.InsertionStage));
-    status += "/";
-    status += std::to_string(static_cast<int>(WholeScenePlan.CorrectnessClass));
-    status += "; required/reproduced/inactive/unsupported/evidence ";
-    status += FormatHex(WholeScenePlan.RequiredChannels, 5);
-    status += "/";
-    status += FormatHex(WholeScenePlan.ReproducedChannels, 5);
-    status += "/";
-    status += FormatHex(WholeScenePlan.InactiveChannels, 5);
-    status += "/";
-    status += FormatHex(WholeScenePlan.UnsupportedChannels, 5);
-    status += "/";
-    status += FormatHex(WholeScenePlan.EvidenceUnavailableChannels, 5);
-    status += "\n  output plan transforms planned/observed/unobserved/disagreed/unexpected: ";
-    status += FormatHex(WholeScenePlan.PlannedTransformMask, 2);
-    status += "/";
-    status += FormatHex(WholeSceneExecutionTrace.ObservedTransformMask, 2);
-    status += "/";
-    status += FormatHex(
-        WholeSceneOutputUnobservedTransformMask(WholeScenePlan,
-                                                WholeSceneExecutionTrace),
-        2);
-    status += "/";
-    status += FormatHex(WholeSceneExecutionTrace.TransformDisagreementMask, 2);
-    status += "/";
-    status += FormatHex(
-        WholeSceneExecutionTrace.UnexpectedObservedTransformMask,
-        2);
-    if (WholeSceneTrace.Path == WholeSceneRenderPath::SourceACaptureReplacement ||
-        WholeSceneTrace.Path == WholeSceneRenderPath::CaptureEpochOverlay)
-    {
-        status += "; background epoch ";
-        status += std::to_string(WholeSceneTrace.SourceABackgroundEpochSerial);
-    }
-    status += "\n  hybrid fragmentation fallback: ";
-    status += yesNo(WholeSceneTrace.HybridFragmentationFallback);
-    status += "\n  current fragmentation fallback: ";
-    status += yesNo(WholeSceneTrace.CurrentFragmentationFallback);
-    status += "\n  current-frame partial composites: ";
-    status += std::to_string(WholeSceneCurrentFramePartialComposites);
-    status += "\n  previous-frame partial composites: ";
-    status += std::to_string(WholeScenePreviousFramePartialComposites);
-    status += "\n  native chunk accumulation passes: ";
-    status += std::to_string(WholeSceneTrace.NativeChunkAccumulationPasses);
-    status += "\n  full-frame finalizer passes: ";
-    status += std::to_string(WholeSceneTrace.FullFrameFinalizerPasses);
-    status += "\n  native product valid rows: ";
-    status += std::to_string(WholeSceneTrace.NativeProductValidRows);
-    status += "/192";
-    status += "\n  native products complete: ";
-    status += yesNo(WholeSceneTrace.NativeProductsFrameComplete);
-    status += "\n  native product row identity valid/rows/frame: ";
-    status += yesNo(WholeSceneTrace.NativeProductRowIdentityValid);
-    status += "/";
-    status += std::to_string(WholeSceneTrace.NativeProductIdentityRows);
-    status += "/";
-    status += FormatHex(WholeSceneTrace.NativeProductFrameIdentity, 16);
-    status += "\n  native product epoch valid: ";
-    status += yesNo(WholeSceneTrace.NativeProductEpochValid);
-    status += "\n  finalizer-capable path seen: ";
-    status += yesNo(WholeSceneTrace.NativeProductFinalizerPathSeen);
-    status += "\n  hybrid fragmentation guard frames: ";
-    status += std::to_string(WholeSceneHybridFragmentationGuardFrames);
-    status += "\n  current fragmentation guard frames: ";
-    status += std::to_string(WholeSceneCurrentFragmentationGuardFrames);
-    status += "\n  capture-backed handoff guard frames: ";
-    status += std::to_string(WholeSceneCaptureBackedHandoffGuardFrames);
-    const int handoffSlot = std::min<int>(CaptureBackedHandoff.CurrentSlot, kCaptureBackedHandoffRouteSlots - 1);
-    const auto& handoffLatch = CaptureBackedRoute[handoffSlot].HandoffLatchedKey;
-    status += "\n  capture-backed handoff snapshot valid: ";
-    status += yesNo(CaptureBackedRoute[handoffSlot].Handoff3DValid);
-    status += "; route slot ";
-    status += std::to_string(handoffSlot);
-    status += "; route has captured phase ";
-    status += yesNo(CaptureBackedRoute[handoffSlot].HasCapturedPhase);
-    status += "; updated this frame ";
-    status += yesNo(CaptureBackedHandoff.BackgroundUpdated);
-    status += "; reuse reason ";
-    status += std::to_string(static_cast<int>(CaptureBackedHandoff.ReuseDecision));
-    status += "\n  capture-backed handoff current phase/key: phase ";
-    status += std::to_string(static_cast<int>(CaptureBackedHandoff.CurrentKey.Phase));
-    status += " bgmode ";
-    status += std::to_string(CaptureBackedHandoff.CurrentKey.BGMode);
-    status += " layers ";
-    status += LayerEnableSummary(CaptureBackedHandoff.CurrentKey.LayerEnable);
-    status += " bitmap mask ";
-    status += FormatHex(CaptureBackedHandoff.CurrentKey.VisibleBitmapMask, 1);
-    status += " final bottom ";
-    status += yesNo(CaptureBackedHandoff.CurrentKey.EngineFinalBottom);
-    status += "\n  capture-backed handoff latched phase/key: phase ";
-    status += std::to_string(static_cast<int>(handoffLatch.Phase));
-    status += " bgmode ";
-    status += std::to_string(handoffLatch.BGMode);
-    status += " layers ";
-    status += LayerEnableSummary(handoffLatch.LayerEnable);
-    status += " bitmap mask ";
-    status += FormatHex(handoffLatch.VisibleBitmapMask, 1);
-    status += " final bottom ";
-    status += yesNo(handoffLatch.EngineFinalBottom);
-    status += "\n  output size: ";
-    status += std::to_string(ScreenW);
-    status += "x";
-    status += std::to_string(ScreenH);
-    status += " (scale ";
-    status += std::to_string(ScaleFactor);
-    status += "x)";
-    status += "\n  render submit time: ";
-    status += std::to_string(WholeSceneTrace.RenderTimeUS);
-    status += " us";
-    status += "\n  render-3D-native setting: ";
-    status += yesNo(WholeSceneScaleFinalUpscaleRender3DNative);
-    status += "\n  high-res 3D path expected: ";
-    status += yesNo(WholeSceneTrace.HighRes3D);
-    status += "\n  linear native-stage 3D sample: ";
-    status += yesNo(WholeSceneTrace.Linear3D);
-    status += "\n  ResolveDirect3DToNative called: ";
-    status += yesNo(WholeSceneTrace.Resolve3D);
-    status += "\n  strict affine debug product class: ";
-    status += std::to_string(
-        static_cast<u32>(WholeSceneTrace.StrictAffineDebugClass));
-    status += "\n  strict affine source enhancement decision: ";
-    status += std::to_string(static_cast<u32>(
-        WholeSceneTrace.StrictAffineSourceEnhancement));
-    status += "\n  experimental premultiplied NNEDI3 RGB requested: ";
-    status += yesNo(NNEDI3PremultipliedRGB);
-    status += " (requires NNEDI3 source reconstruction and explicit NNEDI3 alpha)";
-    status += "\n  strict affine enhanced OBJ active slots: ";
-    status += std::to_string(WholeSceneTrace.StrictAffineEnhancedOBJActiveSlots);
-    status += "\n  strict affine enhanced OBJ cache hits/misses: ";
-    status += std::to_string(WholeSceneTrace.StrictAffineEnhancedOBJCacheHits);
-    status += "/";
-    status += std::to_string(WholeSceneTrace.StrictAffineEnhancedOBJCacheMisses);
-    status += "\n  strict affine enhanced OBJ scaler dispatches/fallbacks: ";
-    status += std::to_string(WholeSceneTrace.StrictAffineEnhancedOBJNeuralDispatches);
-    status += "/";
-    status += std::to_string(WholeSceneTrace.StrictAffineEnhancedOBJFallbacks);
-    status += "\n  strict affine ordinary OBJ native stack: ";
-    status += yesNo(WholeSceneTrace.StrictAffineOrdinaryOBJNativeStack);
-    status += "\n  strict affine resolved OBJ requested/ordinary-ready/reused/merged: ";
-    status += yesNo(WholeSceneTrace.StrictAffineResolvedOBJRequested);
-    status += "/";
-    status += yesNo(
-        WholeSceneTrace.StrictAffineResolvedOBJOrdinaryProductReady);
-    status += "/";
-    status += yesNo(
-        WholeSceneTrace.StrictAffineResolvedOBJOrdinaryProductReused);
-    status += "/";
-    status += yesNo(WholeSceneTrace.StrictAffineResolvedOBJMergeExecuted);
-    status += "; rejection ";
-    status += FormatHex(
-        WholeSceneTrace.StrictAffineResolvedOBJRejectionMask, 2);
-    status += "\n  strict affine OBJ operand plan requested/policy-ready/execution-ready/executed: ";
-    status += yesNo(WholeSceneTrace.StrictAffineOBJOperandPlanRequested);
-    status += "/";
-    status += yesNo(WholeSceneRecipePreparation.OrderedPresentation.Bound);
-    status += "/";
-    status += yesNo(WholeSceneExecutionTrace.
-        StrictAffineProductAssessment.OrderedOperandsReady);
-    status += "/";
-    status += yesNo(WholeSceneExecutionTrace.
-        StrictAffinePresentationExecutionKind ==
-            WholeSceneStrictAffinePresentationKind::OrderedOperands);
-    status += "; no-affine extension/isolation ";
-    status += yesNo(
-        WholeSceneTrace.StrictAffineOBJOperandPlanNoAffineExtension);
-    status += "/";
-    status += yesNo(
-        WholeSceneTrace.StrictAffineOBJOperandPlanSpecialIsolationReady);
-    status += "; native-stack base ";
-    status += "no";
-    status += "; clean BG/3D base ";
-    status += yesNo(WholeSceneTrace.StrictAffineOBJOperandPlanCleanBG3DBase);
-    status += "; rejection/operands/products/hash ";
-    status += FormatHex(WholeSceneTrace.StrictAffineOBJOperandPlanRejectionMask, 2);
-    status += "/";
-    status += std::to_string(WholeSceneTrace.StrictAffineOBJOperandPlanOperandCount);
-    status += "/";
-    status += std::to_string(
-        WholeSceneTrace.StrictAffineOBJOperandPlanPresentationProductCount);
-    status += "/";
-    status += std::to_string(WholeSceneTrace.StrictAffineOBJOperandPlanHash);
-    status += "\n  strict affine operand-excluded overlay requested/ready/executed: ";
-    status += yesNo(WholeSceneTrace.StrictAffineOperandExcludedOverlayRequested);
-    status += "/";
-    status += yesNo(WholeSceneExecutionTrace.
-        StrictAffineProductAssessment.OperandExcludedOverlayReady);
-    status += "/";
-    status += yesNo(WholeSceneExecutionTrace.
-        OperandExcludedOverlayRecipeExecutionObserved);
-    status += "; rejection/OAM hash ";
-    status += FormatHex(
-        WholeSceneTrace.StrictAffineOperandExcludedOverlayRejectionMask, 3);
-    status += "/";
-    status += std::to_string(
-        WholeSceneTrace.StrictAffineOperandExcludedOverlayOAMHash);
-    status += "\n  strict affine enhanced BG active layers: ";
-    status += std::to_string(WholeSceneTrace.StrictAffineEnhancedBGActiveLayers);
-    status += "\n  strict affine enhanced BG cache hits/misses: ";
-    status += std::to_string(WholeSceneTrace.StrictAffineEnhancedBGCacheHits);
-    status += "/";
-    status += std::to_string(WholeSceneTrace.StrictAffineEnhancedBGCacheMisses);
-    status += "\n  strict affine enhanced BG scaler dispatches/fallbacks: ";
-    status += std::to_string(WholeSceneTrace.StrictAffineEnhancedBGNeuralDispatches);
-    status += "/";
-    status += std::to_string(WholeSceneTrace.StrictAffineEnhancedBGFallbacks);
-    status += "\n  strict affine underlay candidate/proven BG mask: ";
-    status += FormatHex(WholeSceneTrace.StrictAffineUnderlayCandidateBGMask, 1);
-    status += "/";
-    status += FormatHex(WholeSceneTrace.StrictAffineConstantBackdropProofBGMask, 1);
-    status += "\n  strict affine constant-backdrop composited BG mask: ";
-    status += FormatHex(
-        WholeSceneTrace.StrictAffineConstantBackdropCompositeBGMask, 1);
-    status += "\n  strict affine BG2/BG3 underlay rejection mask: ";
-    status += FormatHex(WholeSceneTrace.StrictAffineBG2UnderlayRejectReasons, 2);
-    status += "/";
-    status += FormatHex(WholeSceneTrace.StrictAffineBG3UnderlayRejectReasons, 2);
-    status += " (";
-    status += StrictAffineUnderlayProofSummary(
-        (WholeSceneTrace.StrictAffineUnderlayCandidateBGMask & (1u << 2)) != 0,
-        WholeSceneTrace.StrictAffineBG2UnderlayRejectReasons);
-    status += "/";
-    status += StrictAffineUnderlayProofSummary(
-        (WholeSceneTrace.StrictAffineUnderlayCandidateBGMask & (1u << 3)) != 0,
-        WholeSceneTrace.StrictAffineBG3UnderlayRejectReasons);
-    status += ")";
-    status += "\n  strict affine BG2/BG3 observed backdrop color: ";
-    status += FormatHex(WholeSceneTrace.StrictAffineBG2UnderlayBackdropColor, 4);
-    status += "/";
-    status += FormatHex(WholeSceneTrace.StrictAffineBG3UnderlayBackdropColor, 4);
-    status += "\n  strict affine deferred text-BG AA requested/executed: ";
-    status += yesNo(WholeSceneTrace.StrictAffineDeferredTextBGAARequested);
-    status += "/";
-    status += yesNo(WholeSceneTrace.StrictAffineDeferredTextBGAAExecuted);
-    status += "\n  strict affine deferred ordinary-OBJ candidate requested/product/evaluated: ";
-    status += yesNo(
-        WholeSceneTrace.StrictAffineDeferredOrdinaryOBJCandidateRequested);
-    status += "/";
-    status += yesNo(
-        WholeSceneTrace.StrictAffineDeferredOrdinaryOBJCandidateProductReady);
-    status += "/";
-    status += yesNo(
-        WholeSceneTrace.StrictAffineDeferredOrdinaryOBJCandidateEvaluated);
-    status += "\n  strict affine candidate valid: ";
-    status += yesNo(WholeSceneTrace.StrictAffineCandidateValid);
-    status += "\n  strict affine native reference valid: ";
-    status += yesNo(WholeSceneTrace.StrictAffineNativeReferenceValid);
-    status += "\n  poison high-res Direct3D source: ";
-    status += yesNo(WholeSceneDebugPoison.Source3D);
-    status += "\n  poison native 3D resolve: ";
-    status += yesNo(WholeSceneDebugPoison.Native3DResolve);
-    status += "\n  force native 3D resolve alpha: ";
-    status += yesNo(WholeSceneDebugPoison.Native3DResolveAlpha);
-    status += "\n  representative native-stage 3D semantics: ";
-    status += yesNo(WholeSceneScaleFinalUpscale3DRepresentativeSemantics);
-    status += "\n  split native-stage 3D coverage/material alpha: ";
-    status += yesNo(WholeSceneScaleFinalUpscale3DSplitSemantics);
-    status += "\n  sharpen split 3D coverage: ";
-    status += yesNo(WholeSceneScaleFinalUpscale3DSharpenSplitCoverage);
-    status += "\n  Parent.OutputTex3D id: ";
-    status += std::to_string(WholeSceneTrace.OutputTex3D);
-    status += "\n  native-stage Direct3D tex id: ";
-    status += std::to_string(WholeSceneTrace.NativeStage3D);
-    status += "\n  NativeExactFinal valid: ";
-    status += yesNo(WholeSceneTrace.NativeExactFinalValid);
-    status += "\n  Physical final native input valid: ";
-    status += yesNo(WholeSceneTrace.PhysicalFinalNativeInputValid);
-    status += "\n  Native3DResolve valid: ";
-    status += yesNo(WholeSceneTrace.Native3DResolveValid);
-    status += "\n  Native3DSemantics valid: ";
-    status += yesNo(WholeSceneTrace.Native3DSemanticsValid);
-    status += "\n  OverlayTrueNativeFinal valid: ";
-    status += yesNo(WholeSceneTrace.OverlayTrueFinalValid);
-    status += "\n  overlay endpoint final path: ";
-    status += WholeSceneOverlayEndpointFinalModeName(WholeSceneTrace.OverlayEndpointFinalMode);
-}
-
-void GLRenderer2D::CaptureAffineOBJDebugEvidence(
-    WholeScene2DAffineOBJDebugEvidence& evidence) const
-{
-    evidence = {};
-    auto& summary = evidence.Summary;
-    summary.SourceGeneration = SpriteSourceGeneration;
-
-    auto hashValue = [](u64& hash, u64 value)
-    {
-        constexpr u64 kFNVPrime = 1099511628211ull;
-        for (int byte = 0; byte < 8; byte++)
-        {
-            hash ^= (value >> (byte * 8)) & 0xFFu;
-            hash *= kFNVPrime;
-        }
-    };
-    u64 sourceHash = 1469598103934665603ull;
-    u64 transformHash = 1469598103934665603ull;
-    int rotscaleUseCount[32] {};
-
-    for (int spriteIndex = 0; spriteIndex < NumSprites; spriteIndex++)
-    {
-        const auto& sprite = SpriteConfig.uOAM[spriteIndex];
-        if (sprite.Rotscale >= 32)
-            continue;
-
-        WholeScene2DAffineOBJDebugRecord record;
-        record.RenderedIndex = spriteIndex;
-        record.OAMIndex = SpriteOAMIndex[spriteIndex];
-        if (record.OAMIndex >= 0 && record.OAMIndex < 128)
-        {
-            record.Attr0 = OAM[record.OAMIndex * 4 + 0];
-            record.Attr1 = OAM[record.OAMIndex * 4 + 1];
-            record.Attr2 = OAM[record.OAMIndex * 4 + 2];
-        }
-        record.PositionX = sprite.Position[0];
-        record.PositionY = sprite.Position[1];
-        record.Width = sprite.Size[0];
-        record.Height = sprite.Size[1];
-        record.BoundWidth = sprite.BoundSize[0];
-        record.BoundHeight = sprite.BoundSize[1];
-        record.RotscaleIndex = static_cast<int>(sprite.Rotscale);
-        for (int component = 0; component < 4; component++)
-            record.Rotscale[component] = SpriteConfig.uRotscale[sprite.Rotscale][component];
-        record.OBJMode = sprite.OBJMode;
-        record.SourceType = sprite.Type;
-        record.PaletteOffset = sprite.PalOffset;
-        record.TileOffset = sprite.TileOffset;
-        record.TileStride = sprite.TileStride;
-        record.Priority = sprite.BGPrio;
-        record.Mosaic = sprite.Mosaic != 0;
-        record.DoubleSize = record.BoundWidth != record.Width ||
-                            record.BoundHeight != record.Height;
-        record.IdentityTransform =
-            record.Rotscale[0] == 256 && record.Rotscale[1] == 0 &&
-            record.Rotscale[2] == 0 && record.Rotscale[3] == 256;
-        record.SourceGeneration = SpriteSourceGeneration;
-        record.EnhancedSourceCacheValid = IsEnhancedOBJSourceValid(
-            spriteIndex, BuildEnhancedOBJSourceKey(spriteIndex));
-        if (record.EnhancedSourceCacheValid)
-        {
-            const auto& key = EnhancedOBJSourceKeys[spriteIndex];
-            record.EnhancedAlgorithm = key.Algorithm;
-            record.EnhancedSourceScale = key.SourceScale;
-        }
-
-        evidence.Records.push_back(record);
-        rotscaleUseCount[record.RotscaleIndex]++;
-        summary.Count++;
-        summary.TransformedCount += !record.IdentityTransform;
-        summary.DoubleSizeCount += record.DoubleSize;
-        summary.SemiTransparentCount +=
-            record.OBJMode == 1 || record.OBJMode == 3;
-        summary.BitmapCount += record.SourceType >= 2;
-        summary.MosaicCount += record.Mosaic;
-        summary.OBJModeMask |= 1u << std::min<u32>(record.OBJMode, 31u);
-        summary.SourceTypeMask |= 1u << std::min<u32>(record.SourceType, 31u);
-        summary.PriorityMask |= 1u << std::min<u32>(record.Priority, 31u);
-
-        const int maxX = record.PositionX + record.BoundWidth;
-        const int maxY = record.PositionY + record.BoundHeight;
-        if (summary.Count == 1)
-        {
-            summary.MinX = record.PositionX;
-            summary.MinY = record.PositionY;
-            summary.MaxX = maxX;
-            summary.MaxY = maxY;
-        }
-        else
-        {
-            summary.MinX = std::min(summary.MinX, record.PositionX);
-            summary.MinY = std::min(summary.MinY, record.PositionY);
-            summary.MaxX = std::max(summary.MaxX, maxX);
-            summary.MaxY = std::max(summary.MaxY, maxY);
-        }
-
-        hashValue(sourceHash, static_cast<u32>(record.OAMIndex));
-        hashValue(sourceHash, static_cast<u32>(record.Width));
-        hashValue(sourceHash, static_cast<u32>(record.Height));
-        hashValue(sourceHash, record.OBJMode);
-        hashValue(sourceHash, record.SourceType);
-        hashValue(sourceHash, record.PaletteOffset);
-        hashValue(sourceHash, record.TileOffset);
-        hashValue(sourceHash, record.TileStride);
-        hashValue(sourceHash, record.Priority);
-        hashValue(sourceHash, record.Mosaic);
-
-        hashValue(transformHash, static_cast<u32>(record.OAMIndex));
-        hashValue(transformHash, static_cast<u32>(record.PositionX));
-        hashValue(transformHash, static_cast<u32>(record.PositionY));
-        hashValue(transformHash, static_cast<u32>(record.BoundWidth));
-        hashValue(transformHash, static_cast<u32>(record.BoundHeight));
-        hashValue(transformHash, static_cast<u32>(record.RotscaleIndex));
-        for (s32 component : record.Rotscale)
-            hashValue(transformHash, static_cast<u32>(component));
-    }
-
-    for (int count : rotscaleUseCount)
-    {
-        if (count > 0)
-            summary.DistinctRotscaleCount++;
-        if (count > 1)
-            summary.SharedRotscaleSpriteCount += count;
-    }
-
-    for (size_t firstIndex = 0; firstIndex < evidence.Records.size(); firstIndex++)
-    {
-        const auto& first = evidence.Records[firstIndex];
-        const int firstMaxX = first.PositionX + first.BoundWidth;
-        const int firstMaxY = first.PositionY + first.BoundHeight;
-        for (size_t secondIndex = firstIndex + 1;
-             secondIndex < evidence.Records.size();
-             secondIndex++)
-        {
-            const auto& second = evidence.Records[secondIndex];
-            const int secondMaxX = second.PositionX + second.BoundWidth;
-            const int secondMaxY = second.PositionY + second.BoundHeight;
-            const int overlapX = std::min(firstMaxX, secondMaxX) -
-                                 std::max(first.PositionX, second.PositionX);
-            const int overlapY = std::min(firstMaxY, secondMaxY) -
-                                 std::max(first.PositionY, second.PositionY);
-            const bool overlapping = overlapX > 0 && overlapY > 0;
-            const bool touching = !overlapping && overlapX >= 0 && overlapY >= 0;
-            if (!overlapping && !touching)
-                continue;
-
-            const bool sameRotscale =
-                first.RotscaleIndex == second.RotscaleIndex;
-            const bool sameState =
-                sameRotscale && first.OBJMode == second.OBJMode &&
-                first.SourceType == second.SourceType &&
-                first.PaletteOffset == second.PaletteOffset &&
-                first.Priority == second.Priority &&
-                first.Mosaic == second.Mosaic;
-
-            summary.OverlappingPairs += overlapping;
-            summary.TouchingPairs += touching;
-            summary.SameRotscaleOverlappingPairs += overlapping && sameRotscale;
-            summary.SameRotscaleTouchingPairs += touching && sameRotscale;
-            summary.SameStateOverlappingPairs += overlapping && sameState;
-            summary.SameStateTouchingPairs += touching && sameState;
-        }
-    }
-
-    u64 groupSourceHash = 1469598103934665603ull;
-    u64 canonicalGroupLayoutHash = 1469598103934665603ull;
-    for (int rotscaleIndex = 0; rotscaleIndex < 32; rotscaleIndex++)
-    {
-        size_t anchorRecordIndex = evidence.Records.size();
-        int memberCount = 0;
-        for (size_t recordIndex = 0;
-             recordIndex < evidence.Records.size();
-             recordIndex++)
-        {
-            if (evidence.Records[recordIndex].RotscaleIndex != rotscaleIndex)
-                continue;
-            if (anchorRecordIndex == evidence.Records.size())
-                anchorRecordIndex = recordIndex;
-            memberCount++;
-        }
-        if (memberCount == 0)
-            continue;
-
-        auto& anchor = evidence.Records[anchorRecordIndex];
-        WholeScene2DAffineOBJGroupDebugRecord group;
-        group.RotscaleIndex = rotscaleIndex;
-        group.AnchorRenderedIndex = anchor.RenderedIndex;
-        group.AnchorOAMIndex = anchor.OAMIndex;
-        group.MemberCount = memberCount;
-        for (int component = 0; component < 4; component++)
-            group.Rotscale[component] = anchor.Rotscale[component];
-        group.AllNormalMode = true;
-        group.AllSupportedSource = true;
-        group.NoMosaic = true;
-        group.SameMode = true;
-        group.SameSourceType = true;
-        group.SamePriority = true;
-        group.AllEnhancedCachesValid = true;
-
-        const s64 anchorCenterX2 =
-            static_cast<s64>(anchor.PositionX) * 2 + anchor.BoundWidth;
-        const s64 anchorCenterY2 =
-            static_cast<s64>(anchor.PositionY) * 2 + anchor.BoundHeight;
-        u64 memberSourceHash = 1469598103934665603ull;
-        u64 memberLayoutHash = 1469598103934665603ull;
-        int memberIndex = 0;
-        for (auto& member : evidence.Records)
-        {
-            if (member.RotscaleIndex != rotscaleIndex)
-                continue;
-
-            member.CandidateGroupMemberIndex = memberIndex++;
-            member.CandidateGroupMemberCount = memberCount;
-            member.CandidateGroupAnchorOAMIndex = anchor.OAMIndex;
-            const s64 centerX2 =
-                static_cast<s64>(member.PositionX) * 2 + member.BoundWidth;
-            const s64 centerY2 =
-                static_cast<s64>(member.PositionY) * 2 + member.BoundHeight;
-            const s64 deltaX2 = centerX2 - anchorCenterX2;
-            const s64 deltaY2 = centerY2 - anchorCenterY2;
-            // The sprite shader evaluates source = screen * OAM-matrix / 256.
-            // Centers may be half-integral, hence the exact /512 numerator.
-            member.CandidateGroupSourceOffsetX512 =
-                deltaX2 * group.Rotscale[0] +
-                deltaY2 * group.Rotscale[1];
-            member.CandidateGroupSourceOffsetY512 =
-                deltaX2 * group.Rotscale[2] +
-                deltaY2 * group.Rotscale[3];
-
-            if (member.OAMIndex >= 0 && member.OAMIndex < 128)
-            {
-                group.MemberOAMMask[member.OAMIndex >> 6] |=
-                    1ull << (member.OAMIndex & 63);
-            }
-            const int memberMaxX = member.PositionX + member.BoundWidth;
-            const int memberMaxY = member.PositionY + member.BoundHeight;
-            if (member.CandidateGroupMemberIndex == 0)
-            {
-                group.MinX = member.PositionX;
-                group.MinY = member.PositionY;
-                group.MaxX = memberMaxX;
-                group.MaxY = memberMaxY;
-            }
-            else
-            {
-                group.MinX = std::min(group.MinX, member.PositionX);
-                group.MinY = std::min(group.MinY, member.PositionY);
-                group.MaxX = std::max(group.MaxX, memberMaxX);
-                group.MaxY = std::max(group.MaxY, memberMaxY);
-            }
-
-            group.AllNormalMode &= member.OBJMode == 0;
-            group.AllSupportedSource &= member.SourceType < 3;
-            group.NoMosaic &= !member.Mosaic;
-            group.SameMode &= member.OBJMode == anchor.OBJMode;
-            group.SameSourceType &= member.SourceType == anchor.SourceType;
-            group.SamePriority &= member.Priority == anchor.Priority;
-            group.AllEnhancedCachesValid &= member.EnhancedSourceCacheValid;
-
-            hashValue(memberSourceHash, static_cast<u32>(member.OAMIndex));
-            hashValue(memberSourceHash, member.SourceGeneration);
-            hashValue(memberSourceHash, static_cast<u32>(member.Width));
-            hashValue(memberSourceHash, static_cast<u32>(member.Height));
-            hashValue(memberSourceHash, member.OBJMode);
-            hashValue(memberSourceHash, member.SourceType);
-            hashValue(memberSourceHash, member.PaletteOffset);
-            hashValue(memberSourceHash, member.TileOffset);
-            hashValue(memberSourceHash, member.TileStride);
-            hashValue(memberSourceHash, member.Priority);
-            hashValue(memberSourceHash, member.Mosaic);
-            hashValue(memberSourceHash, member.EnhancedAlgorithm);
-            hashValue(memberSourceHash, member.EnhancedSourceScale);
-
-            hashValue(memberLayoutHash, static_cast<u32>(member.OAMIndex));
-            hashValue(memberLayoutHash,
-                      static_cast<u64>(member.CandidateGroupSourceOffsetX512));
-            hashValue(memberLayoutHash,
-                      static_cast<u64>(member.CandidateGroupSourceOffsetY512));
-            hashValue(memberLayoutHash, static_cast<u32>(member.Width));
-            hashValue(memberLayoutHash, static_cast<u32>(member.Height));
-        }
-
-        for (size_t firstIndex = 0;
-             firstIndex < evidence.Records.size();
-             firstIndex++)
-        {
-            const auto& first = evidence.Records[firstIndex];
-            if (first.RotscaleIndex != rotscaleIndex)
-                continue;
-            const int firstMaxX = first.PositionX + first.BoundWidth;
-            const int firstMaxY = first.PositionY + first.BoundHeight;
-            for (size_t secondIndex = firstIndex + 1;
-                 secondIndex < evidence.Records.size();
-                 secondIndex++)
-            {
-                const auto& second = evidence.Records[secondIndex];
-                if (second.RotscaleIndex != rotscaleIndex)
-                    continue;
-                const int secondMaxX = second.PositionX + second.BoundWidth;
-                const int secondMaxY = second.PositionY + second.BoundHeight;
-                const int overlapX = std::min(firstMaxX, secondMaxX) -
-                                     std::max(first.PositionX, second.PositionX);
-                const int overlapY = std::min(firstMaxY, secondMaxY) -
-                                     std::max(first.PositionY, second.PositionY);
-                const bool overlapping = overlapX > 0 && overlapY > 0;
-                const bool touching =
-                    !overlapping && overlapX >= 0 && overlapY >= 0;
-                group.OverlappingPairs += overlapping;
-                group.TouchingPairs += touching;
-            }
-        }
-
-        if (!group.AllSupportedSource)
-            group.RejectionMask |= AffineOBJGroupRejectUnsupportedSource;
-        if (!group.AllNormalMode)
-            group.RejectionMask |= AffineOBJGroupRejectNonNormalMode;
-        if (!group.NoMosaic)
-            group.RejectionMask |= AffineOBJGroupRejectMosaic;
-        if (!group.SameMode)
-            group.RejectionMask |= AffineOBJGroupRejectMixedMode;
-        if (!group.SameSourceType)
-            group.RejectionMask |= AffineOBJGroupRejectMixedSourceType;
-        if (!group.SamePriority)
-            group.RejectionMask |= AffineOBJGroupRejectMixedPriority;
-        if (memberCount > 1 && group.TouchingPairs == 0 &&
-            group.OverlappingPairs == 0)
-        {
-            group.RejectionMask |= AffineOBJGroupRejectNoBoundContact;
-        }
-
-        group.SourceHash = memberSourceHash ? memberSourceHash : 1;
-        group.CanonicalLayoutHash = memberLayoutHash ? memberLayoutHash : 1;
-        group.SingletonCacheControlReady =
-            memberCount == 1 && group.RejectionMask == AffineOBJGroupRejectNone &&
-            group.AllEnhancedCachesValid;
-        group.StructuralMultiSpriteCandidate =
-            memberCount > 1 && group.RejectionMask == AffineOBJGroupRejectNone;
-        group.RequiresTemporalLayoutProof =
-            group.StructuralMultiSpriteCandidate;
-
-        summary.SingletonGroupCount += memberCount == 1;
-        summary.SharedGroupCount += memberCount > 1;
-        summary.SingletonCacheControlReadyCount +=
-            group.SingletonCacheControlReady;
-        summary.StructuralMultiSpriteCandidateGroupCount +=
-            group.StructuralMultiSpriteCandidate;
-        summary.RejectedSharedGroupCount +=
-            memberCount > 1 && !group.StructuralMultiSpriteCandidate;
-
-        hashValue(groupSourceHash, static_cast<u32>(group.RotscaleIndex));
-        hashValue(groupSourceHash, group.SourceHash);
-        hashValue(canonicalGroupLayoutHash,
-                  static_cast<u32>(group.RotscaleIndex));
-        hashValue(canonicalGroupLayoutHash, group.CanonicalLayoutHash);
-        evidence.Groups.push_back(group);
-    }
-
-    if (summary.Count > 0)
-    {
-        summary.SourceHash = sourceHash ? sourceHash : 1;
-        summary.TransformHash = transformHash ? transformHash : 1;
-        summary.GroupSourceHash = groupSourceHash ? groupSourceHash : 1;
-        summary.CanonicalGroupLayoutHash =
-            canonicalGroupLayoutHash ? canonicalGroupLayoutHash : 1;
-    }
-
-    // Describe the compositor-input boundary separately from the affine
-    // source-group evidence above. A genuinely transformed role remains on
-    // the affine side through a brief exact-identity crossing, while an
-    // authored rotscale entry which has never moved may remain in its
-    // assembled ordinary band. Classification alone grants no authority; a
-    // separate bounded consumer policy must prove a supported recipe.
-    std::vector<WholeSceneOBJBandInput> bandInputs;
-    bandInputs.reserve(NumSprites);
-    for (int spriteIndex = 0; spriteIndex < NumSprites; spriteIndex++)
-    {
-        const auto& sprite = SpriteConfig.uOAM[spriteIndex];
-        WholeSceneOBJBandInput input;
-        input.RenderedIndex = spriteIndex;
-        input.OAMIndex = SpriteOAMIndex[spriteIndex];
-        input.Priority = sprite.BGPrio;
-        input.OBJMode = sprite.OBJMode;
-        input.SourceType = sprite.Type;
-        input.Mosaic = sprite.Mosaic != 0;
-        input.PositionX = sprite.Position[0];
-        input.PositionY = sprite.Position[1];
-        input.BoundWidth = sprite.BoundSize[0];
-        input.BoundHeight = sprite.BoundSize[1];
-        input.IsAffine = IsSemanticAffineOBJRole(spriteIndex);
-        if (input.IsAffine)
-        {
-            input.AffineGroupKey = static_cast<int>(sprite.Rotscale);
-            const auto group = std::find_if(
-                evidence.Groups.begin(), evidence.Groups.end(),
-                [&input](const WholeScene2DAffineOBJGroupDebugRecord& candidate)
-                {
-                    return candidate.RotscaleIndex == input.AffineGroupKey;
-                });
-            input.AffineGroupReady =
-                group != evidence.Groups.end() &&
-                group->MemberCount == 1 &&
-                group->RejectionMask == AffineOBJGroupRejectNone;
-        }
-        bandInputs.push_back(input);
-    }
-    WholeSceneOBJBandContext bandContext;
-    for (int layer = 0; layer < 4; layer++)
-    {
-        if ((LayerEnable & (1u << layer)) == 0)
-            continue;
-        const u32 type = LayerConfig.uBGConfig[layer].Type;
-        if (type == 2 || type == 3)
-            bandContext.AffineBGMask |= 1u << layer;
-        bandContext.BGPriority[layer] = BGCnt[layer] & 0x3u;
-    }
-    bandContext.OBJWindowEnabled = HasActiveOBJWindowParticipant();
-    evidence.OrdinaryBands = ClassifyWholeSceneOBJBands(
-        bandInputs, WholeSceneOBJBandLimit, bandContext);
-}
-
-void GLRenderer2D::AppendWholeSceneTimingCSVHeader(std::string& header, const char* prefix) const
-{
-    auto add = [&header, prefix](const auto& name)
-    {
-        if (!header.empty())
-            header += ",";
-        header += prefix;
-        header += "_";
-        header += name;
-    };
-    auto addStateDebugTraceHeader = [&add](const char* tag)
-    {
-        add(std::string(tag) + "_state_dirty_events");
-        add(std::string(tag) + "_state_dirty_reason_mask");
-        add(std::string(tag) + "_state_dirty_dispcnt_diff");
-        add(std::string(tag) + "_state_dirty_layer_enable_diff");
-        add(std::string(tag) + "_state_dirty_bg0cnt_diff");
-        add(std::string(tag) + "_state_dirty_bg1cnt_diff");
-        add(std::string(tag) + "_state_dirty_bg2cnt_diff");
-        add(std::string(tag) + "_state_dirty_bg3cnt_diff");
-        add(std::string(tag) + "_state_dirty_misc_diff_mask");
-        add(std::string(tag) + "_full_frame_unsafe");
-        add(std::string(tag) + "_full_frame_unsafe_events");
-        add(std::string(tag) + "_full_frame_unsafe_reason_mask");
-        add(std::string(tag) + "_full_frame_unsafe_first_line");
-        add(std::string(tag) + "_full_frame_unsafe_last_line");
-        add(std::string(tag) + "_full_frame_unsafe_layer_mask");
-        add(std::string(tag) + "_full_frame_unsafe_dispcnt_diff");
-        add(std::string(tag) + "_full_frame_unsafe_layer_enable_diff");
-        add(std::string(tag) + "_full_frame_unsafe_bg0cnt_diff");
-        add(std::string(tag) + "_full_frame_unsafe_bg1cnt_diff");
-        add(std::string(tag) + "_full_frame_unsafe_bg2cnt_diff");
-        add(std::string(tag) + "_full_frame_unsafe_bg3cnt_diff");
-        add(std::string(tag) + "_full_frame_unsafe_misc_diff_mask");
-    };
-
-    AppendWholeSceneOutputPlanCSVHeader(header, prefix);
-    add("affine_obj_count");
-    add("affine_obj_transformed_count");
-    add("affine_obj_double_size_count");
-    add("affine_obj_semitransparent_count");
-    add("affine_obj_bitmap_count");
-    add("affine_obj_mosaic_count");
-    add("affine_obj_distinct_rotscale_count");
-    add("affine_obj_shared_rotscale_sprite_count");
-    add("affine_obj_singleton_group_count");
-    add("affine_obj_shared_group_count");
-    add("affine_obj_singleton_cache_control_ready_count");
-    add("affine_obj_structural_multisprite_candidate_group_count");
-    add("strict_affine_connected_obj_source_slots");
-    add("affine_obj_rejected_shared_group_count");
-    add("affine_obj_touching_pairs");
-    add("affine_obj_overlapping_pairs");
-    add("affine_obj_same_rotscale_touching_pairs");
-    add("affine_obj_same_rotscale_overlapping_pairs");
-    add("affine_obj_same_state_touching_pairs");
-    add("affine_obj_same_state_overlapping_pairs");
-    add("affine_obj_min_x");
-    add("affine_obj_min_y");
-    add("affine_obj_max_x");
-    add("affine_obj_max_y");
-    add("affine_obj_mode_mask");
-    add("affine_obj_source_type_mask");
-    add("affine_obj_priority_mask");
-    add("affine_obj_source_generation");
-    add("affine_obj_source_hash");
-    add("affine_obj_transform_hash");
-    add("affine_obj_group_source_hash");
-    add("affine_obj_canonical_group_layout_hash");
-    add("eligibility");
-    add("path");
-    add("current_path_reason");
-    add("mode");
-    add("frag_policy");
-    add("hybrid_frag_guard");
-    add("hybrid_frag_fallback");
-    add("hybrid_frag_guard_frames");
-    add("current_frag_guard");
-    add("current_frag_fallback");
-    add("current_frag_guard_frames");
-    add("route_guard_active");
-    add("route_guard_frames");
-    add("route_slot");
-    add("route_has_captured_phase");
-    add("route_handoff_snapshot_valid");
-    add("route_handoff_snapshot_updated");
-    add("route_current_source_phase");
-    add("route_latched_source_phase");
-    add("route_reuse_reason");
-    add("route_current_screen_swap");
-    add("route_latched_screen_swap");
-    add("route_current_final_bottom");
-    add("route_latched_final_bottom");
-    add("route_current_bg_mode");
-    add("route_latched_bg_mode");
-    add("route_current_layer_enable");
-    add("route_latched_layer_enable");
-    add("route_current_bitmap_mask");
-    add("route_latched_bitmap_mask");
-    add("route_current_bg_upload_rows");
-    add("route_latched_frame_age");
-    add("frame_partial_count");
-    add("prev_frame_partial_count");
-    add("native_chunk_accum_passes");
-    add("full_frame_finalizer_passes");
-    add("native_product_valid_rows");
-    add("native_products_complete");
-    add("native_product_row_identity_valid");
-    add("native_product_row_identity_invalid_reason");
-    add("native_product_identity_rows");
-    add("native_product_frame_identity");
-    add("native_product_epoch_valid");
-    add("native_product_epoch_invalid_reason");
-    add("native_product_frame_eligibility");
-    add("native_product_last_eligibility");
-    add("native_product_frame_path");
-    add("native_product_last_path");
-    add("native_product_finalizer_path_seen");
-    add("source_a_request_background_epoch_serial");
-    add("source_a_resolved_background_source");
-    add("source_a_resolved_background_epoch_serial");
-    add("source_a_route_product_ref_background_epoch_serial");
-    add("source_a_route_product_ref_source_3d_serial");
-    add("source_a_route_product_ref_source_3d_scene_hash");
-    add("source_a_route_product_ref_capture_event_serial");
-    add("source_a_route_product_ref_capture_presentation_hash");
-    add("source_a_route_product_ref_current_presentation_hash");
-    add("source_a_route_product_ref_stable_frames");
-    add("source_a_route_product_ref_class");
-    add("route_product_lookup_attempted");
-    add("route_product_lookup_success");
-    add("route_product_lookup_result_source");
-    add("route_product_lookup_slot");
-    add("route_product_lookup_event_serial");
-    add("route_product_lookup_capture_bank");
-    add("route_product_lookup_capture_presentation_hash");
-    add("route_product_lookup_source_3d_serial");
-    add("route_product_lookup_source_3d_scene_hash");
-    add("route_product_lookup_event_product_valid");
-    add("route_product_lookup_event_product_captured_serial");
-    add("route_product_lookup_event_product_capture_bank");
-    add("route_product_lookup_event_product_current_presentation_hash");
-    add("route_product_lookup_event_product_source_3d_serial");
-    add("route_product_lookup_event_product_source_3d_scene_hash");
-    add("route_product_lookup_product_valid");
-    add("route_product_lookup_product_captured_serial");
-    add("route_product_lookup_product_capture_bank");
-    add("route_product_lookup_product_current_presentation_hash");
-    add("route_product_lookup_product_source_3d_serial");
-    add("route_product_lookup_product_source_3d_scene_hash");
-    add("route_event_publish_attempted");
-    add("route_event_publish_success");
-    add("route_event_publish_reject_reason");
-    add("route_event_publish_slot");
-    add("route_event_publish_pending_event_serial");
-    add("route_event_publish_pending_capture_bank");
-    add("route_event_publish_pending_presentation_hash");
-    add("route_event_publish_pending_source_3d_serial");
-    add("route_event_publish_pending_source_3d_scene_hash");
-    add("route_event_publish_product_valid");
-    add("route_event_publish_product_tex_valid");
-    add("route_event_publish_event_product_tex_valid");
-    add("route_event_publish_event_product_fb_valid");
-    add("route_event_publish_product_background_epoch_serial");
-    add("route_event_publish_product_source_3d_serial");
-    add("route_event_publish_product_source_3d_scene_hash");
-    add("route_event_publish_product_captured_event_serial");
-    add("route_event_publish_product_capture_bank");
-    add("route_event_publish_product_capture_presentation_hash");
-    add("route_event_publish_product_current_presentation_hash");
-    add("route_event_publish_product_class");
-    add("capture_policy_authority");
-    add("capture_policy_role");
-    add("capture_policy_request_kind");
-    add("capture_policy_product_kind");
-    add("capture_policy_proof_kind");
-    add("capture_policy_render_action");
-    add("capture_repr_request_role");
-    add("capture_repr_physical_screen");
-    add("capture_repr_source_engine");
-    add("capture_repr_product_class");
-    add("capture_repr_selected_product_kind");
-    add("capture_repr_selected_event_serial");
-    add("capture_repr_content_proof_match");
-    add("capture_repr_route_proof_match");
-    add("capture_repr_effect_owner");
-    add("capture_repr_effect_state");
-    add("capture_repr_effect_compatible");
-    add("capture_repr_product_use_accepted");
-    add("capture_repr_product_row_scope_compatible");
-    add("capture_repr_product_valid_y_start");
-    add("capture_repr_product_valid_y_end");
-    add("capture_repr_output_brightness_applied");
-    add("capture_repr_output_effect_owner");
-    add("capture_repr_output_effect_state");
-    add("capture_repr_output_tex");
-    add("capture_repr_would_represent_raw_product");
-    add("capture_repr_fallback_class");
-    add("source_a_request_capture_presentation_hash");
-    add("source_a_request_current_presentation_hash");
-    add("source_a_chosen_product_tex");
-    add("source_a_chosen_product_capture_bank");
-    add("source_a_chosen_product_background_epoch_serial");
-    add("source_a_chosen_product_source_3d_serial");
-    add("source_a_chosen_product_source_3d_scene_hash");
-    add("source_a_chosen_product_capture_event_serial");
-    add("source_a_chosen_product_capture_presentation_hash");
-    add("source_a_chosen_product_current_presentation_hash");
-    add("source_a_chosen_product_kind");
-    add("source_a_chosen_product_render_action");
-    add("source_a_chosen_product_class");
-    add("source_a_full_product_candidate_capture_bank");
-    add("source_a_full_product_candidate_tex");
-    add("source_a_full_product_candidate_event_valid");
-    add("source_a_full_product_candidate_event_serial");
-    add("source_a_full_product_candidate_event_source_3d_serial");
-    add("source_a_full_product_candidate_event_source_3d_scene_hash");
-    add("source_a_full_product_candidate_event_source_presentation_hash");
-    add("source_a_full_product_candidate_event_source_kind");
-    add("source_a_full_product_candidate_event_product_mask");
-    add("source_a_full_product_candidate_event_reject_reason");
-    add("source_a_full_product_candidate_event_dst_block");
-    add("source_a_full_product_candidate_event_dst_offset");
-    add("source_a_full_product_candidate_event_source_obj");
-    add("source_a_full_product_candidate_event_screen_swap");
-    add("source_a_full_product_candidate_event_main_final_bottom");
-    add("direct_final_display_consumer");
-    add("direct_final_bottom_consumer");
-    add("active_display_capture_source_a_2d");
-    add("active_full_display_capture_source_a");
-    add("active_display_capture_dst_bank");
-    add("active_display_capture_dst_offset");
-    add("algorithm");
-    add("scale");
-    add("width");
-    add("height");
-    add("ystart");
-    add("yend");
-    add("submit_us");
-    add("highres_3d");
-    add("linear_3d");
-    add("resolve_3d");
-    add("deferred_scanline_strict_affine_evaluated");
-    add("deferred_scanline_strict_affine_eligible");
-    add("deferred_scanline_strict_affine_reason");
-    add("deferred_strict_affine_historical_source_attempted");
-    add("deferred_strict_affine_historical_source_valid");
-    add("deferred_strict_affine_historical_source_used");
-    add("deferred_strict_affine_historical_source_y_end");
-    add("deferred_strict_affine_historical_native_bg_mask");
-    add("deferred_strict_affine_historical_enhanced_bg_mask");
-    add("deferred_strict_affine_row_source_epoch_count");
-    add("deferred_strict_affine_first_source_transition_y");
-    add("deferred_strict_affine_first_row_source_generation");
-    add("deferred_strict_affine_live_source_generation");
-    add("strict_affine_debug_product_class");
-    add("strict_affine_source_enhancement_decision");
-    add("strict_affine_enhanced_obj_active_slots");
-    add("strict_affine_enhanced_obj_cache_hits");
-    add("strict_affine_enhanced_obj_cache_misses");
-    add("strict_affine_enhanced_obj_neural_dispatches");
-    add("strict_affine_enhanced_obj_fallbacks");
-    add("strict_affine_ordinary_obj_native_stack");
-    add("strict_affine_resolved_obj_requested");
-    add("strict_affine_resolved_obj_ordinary_product_ready");
-    add("strict_affine_resolved_obj_ordinary_product_reused");
-    add("strict_affine_resolved_obj_merge_executed");
-    add("strict_affine_resolved_obj_rejection_mask");
-    add("strict_affine_obj_operand_plan_requested");
-    add("strict_affine_obj_operand_plan_no_affine_extension");
-    add("strict_affine_obj_operand_plan_special_isolation_ready");
-    add("strict_affine_obj_operand_plan_policy_ready");
-    add("strict_affine_obj_operand_plan_execution_ready");
-    add("strict_affine_obj_operand_plan_executed");
-    add("strict_affine_obj_operand_plan_native_stack_base");
-    add("strict_affine_obj_operand_plan_clean_bg3d_base");
-    add("strict_affine_obj_operand_plan_rejection_mask");
-    add("strict_affine_obj_operand_plan_operand_count");
-    add("strict_affine_obj_operand_plan_presentation_product_count");
-    add("strict_affine_obj_operand_plan_hash");
-    add("strict_affine_operand_excluded_overlay_requested");
-    add("strict_affine_operand_excluded_overlay_ready");
-    add("strict_affine_operand_excluded_overlay_executed");
-    add("strict_affine_operand_excluded_overlay_rejection_mask");
-    add("strict_affine_operand_excluded_overlay_oam_hash");
-    add("strict_affine_enhanced_bg_active_layers");
-    add("strict_affine_enhanced_bg_cache_hits");
-    add("strict_affine_enhanced_bg_cache_misses");
-    add("strict_affine_enhanced_bg_neural_dispatches");
-    add("strict_affine_enhanced_bg_fallbacks");
-    add("strict_affine_underlay_candidate_bg_mask");
-    add("strict_affine_constant_backdrop_proof_bg_mask");
-    add("strict_affine_constant_backdrop_composite_bg_mask");
-    add("strict_affine_bg2_underlay_reject_reasons");
-    add("strict_affine_bg3_underlay_reject_reasons");
-    add("strict_affine_bg2_underlay_backdrop_color");
-    add("strict_affine_bg3_underlay_backdrop_color");
-    add("strict_affine_deferred_text_bg_aa_requested");
-    add("strict_affine_deferred_text_bg_aa_executed");
-    add("strict_affine_deferred_ordinary_obj_candidate_requested");
-    add("strict_affine_deferred_ordinary_obj_candidate_product_ready");
-    add("strict_affine_deferred_ordinary_obj_candidate_evaluated");
-    add("strict_affine_candidate_valid");
-    add("strict_affine_native_reference_valid");
-    add("native_exact_final");
-    add("physical_final_native_input");
-    add("native_3d_resolve");
-    add("native_3d_semantics");
-    add("overlay_true_final");
-    add("overlay_endpoint_final_mode");
-    add("dispcnt");
-    add("layer_enable");
-    add("obj_enable");
-    add("blendcnt");
-    add("bldalpha_eva");
-    add("bldalpha_evb");
-    add("bldy_evy");
-    add("palette_hash");
-    add("visible_bitmap_bg_mask");
-    add("source_a_only_capture_bg_mask");
-    add("full_source_a_capture_bg_mask");
-    add("visible_capture_event_serial");
-    add("visible_capture_event_match");
-    add("visible_capture_event_source_kind");
-    add("visible_capture_event_product_mask");
-    add("visible_capture_event_reject_reason");
-    add("visible_obj_capture_found");
-    add("visible_obj_capture_bank");
-    add("visible_obj_capture_mixed_bank");
-    add("visible_obj_capture_current_source_a_only");
-    add("visible_obj_capture_current_full_source_a");
-    add("visible_obj_capture_fullscreen");
-    add("visible_obj_capture_full_width_strip");
-    add("visible_obj_capture_product_available");
-    add("visible_obj_capture_event_valid");
-    add("visible_obj_capture_event_source_obj");
-    add("visible_obj_capture_event_product_mask");
-    add("visible_obj_capture_event_reject_reason");
-    add("visible_obj_capture_event_serial");
-    add("visible_obj_capture_type3_count");
-    add("visible_obj_capture_type4_count");
-    add("visible_obj_capture_sprite_count");
-    add("visible_obj_capture_non_capture_sprite_count");
-    add("visible_obj_capture_coverage_area");
-    add("visible_obj_capture_min_x");
-    add("visible_obj_capture_min_y");
-    add("visible_obj_capture_max_x");
-    add("visible_obj_capture_max_y");
-    add("visible_obj_capture_reject_reason");
-    add("bg0_type");
-    add("bg1_type");
-    add("bg2_type");
-    add("bg3_type");
-    add("bg0_tile");
-    add("bg1_tile");
-    add("bg2_tile");
-    add("bg3_tile");
-    add("streaming_bitmap_candidate");
-    add("frame_layer_dirty_events");
-    add("frame_layer_dirty_mask");
-    add("frame_bg_upload_calls");
-    add("frame_bg_upload_ranges");
-    add("frame_bg_upload_rows");
-    add("frame_layer_prerender_calls");
-    add("frame_layer_prerender_mask");
-    add("frame_bitmap_prerender_mask");
-    addStateDebugTraceHeader("frame");
-    add("frame_register_layer_dirty_mask");
-    add("frame_vram_layer_dirty_mask");
-    add("frame_palette_layer_dirty_mask");
-    add("frame_deferred_layer_dirty_mask");
-    add("frame_inactive_deferred_layer_dirty_mask");
-    add("frame_flat_vram_capture_sync_layer_mask");
-    add("frame_covered_bitmap_mask");
-    add("frame_contributing_layer_mask");
-    add("frame_visible_bitmap_dirty_mask");
-    add("frame_visible_bitmap_vram_dirty_mask");
-    add("frame_visible_bitmap_dirty_before_line_mask");
-    add("frame_visible_bitmap_dirty_after_line_mask");
-    add("frame_visible_bitmap_dirty_crosses_line_mask");
-    add("frame_visible_bitmap_row_limited_prerender_mask");
-    add("frame_visible_bitmap_covered_dirty_deferred_mask");
-    add("frame_visible_bitmap_dirty_first_row");
-    add("frame_visible_bitmap_dirty_last_row");
-    add("frame_bg0_visible_bitmap_dirty_first_row");
-    add("frame_bg0_visible_bitmap_dirty_last_row");
-    add("frame_bg1_visible_bitmap_dirty_first_row");
-    add("frame_bg1_visible_bitmap_dirty_last_row");
-    add("frame_bg2_visible_bitmap_dirty_first_row");
-    add("frame_bg2_visible_bitmap_dirty_last_row");
-    add("frame_bg3_visible_bitmap_dirty_first_row");
-    add("frame_bg3_visible_bitmap_dirty_last_row");
-    add("frame_bg0_visible_bitmap_row_limited_first_row");
-    add("frame_bg0_visible_bitmap_row_limited_last_row");
-    add("frame_bg1_visible_bitmap_row_limited_first_row");
-    add("frame_bg1_visible_bitmap_row_limited_last_row");
-    add("frame_bg2_visible_bitmap_row_limited_first_row");
-    add("frame_bg2_visible_bitmap_row_limited_last_row");
-    add("frame_bg3_visible_bitmap_row_limited_first_row");
-    add("frame_bg3_visible_bitmap_row_limited_last_row");
-    add("prev_layer_dirty_events");
-    add("prev_layer_dirty_mask");
-    add("prev_bg_upload_calls");
-    add("prev_bg_upload_ranges");
-    add("prev_bg_upload_rows");
-    add("prev_layer_prerender_calls");
-    add("prev_layer_prerender_mask");
-    add("prev_bitmap_prerender_mask");
-    addStateDebugTraceHeader("prev");
-    add("prev_register_layer_dirty_mask");
-    add("prev_vram_layer_dirty_mask");
-    add("prev_palette_layer_dirty_mask");
-    add("prev_deferred_layer_dirty_mask");
-    add("prev_inactive_deferred_layer_dirty_mask");
-    add("prev_flat_vram_capture_sync_layer_mask");
-    add("prev_covered_bitmap_mask");
-    add("prev_contributing_layer_mask");
-    add("prev_visible_bitmap_dirty_mask");
-    add("prev_visible_bitmap_vram_dirty_mask");
-    add("prev_visible_bitmap_dirty_before_line_mask");
-    add("prev_visible_bitmap_dirty_after_line_mask");
-    add("prev_visible_bitmap_dirty_crosses_line_mask");
-    add("prev_visible_bitmap_row_limited_prerender_mask");
-    add("prev_visible_bitmap_covered_dirty_deferred_mask");
-    add("prev_visible_bitmap_dirty_first_row");
-    add("prev_visible_bitmap_dirty_last_row");
-    add("prev_bg0_visible_bitmap_dirty_first_row");
-    add("prev_bg0_visible_bitmap_dirty_last_row");
-    add("prev_bg1_visible_bitmap_dirty_first_row");
-    add("prev_bg1_visible_bitmap_dirty_last_row");
-    add("prev_bg2_visible_bitmap_dirty_first_row");
-    add("prev_bg2_visible_bitmap_dirty_last_row");
-    add("prev_bg3_visible_bitmap_dirty_first_row");
-    add("prev_bg3_visible_bitmap_dirty_last_row");
-    add("prev_bg0_visible_bitmap_row_limited_first_row");
-    add("prev_bg0_visible_bitmap_row_limited_last_row");
-    add("prev_bg1_visible_bitmap_row_limited_first_row");
-    add("prev_bg1_visible_bitmap_row_limited_last_row");
-    add("prev_bg2_visible_bitmap_row_limited_first_row");
-    add("prev_bg2_visible_bitmap_row_limited_last_row");
-    add("prev_bg3_visible_bitmap_row_limited_first_row");
-    add("prev_bg3_visible_bitmap_row_limited_last_row");
-    add("copied_capture_generation");
-    add("copied_capture_event");
-    add("copied_capture_bank");
-    add("copied_capture_rows");
-    add("copied_capture_rejected");
-    AppendWholeSceneUpdateTimingCSVHeader(header, prefix);
-}
-
-void GLRenderer2D::AppendWholeSceneTimingCSVRow(std::string& row) const
-{
-    auto addInt = [&row](auto value)
-    {
-        if (!row.empty())
-            row += ",";
-        row += std::to_string(static_cast<int>(value));
-    };
-    auto addU64 = [&row](u64 value)
-    {
-        if (!row.empty())
-            row += ",";
-        row += std::to_string(value);
-    };
-
-    AppendWholeSceneOutputPlanCSVRow(
-        row,
-        WholeScenePlan,
-        WholeSceneRecipePreparation,
-        WholeSceneExecutionTrace);
-    WholeScene2DAffineOBJDebugEvidence affineOBJEvidence;
-    CaptureAffineOBJDebugEvidence(affineOBJEvidence);
-    const auto& affineOBJ = affineOBJEvidence.Summary;
-    addInt(affineOBJ.Count);
-    addInt(affineOBJ.TransformedCount);
-    addInt(affineOBJ.DoubleSizeCount);
-    addInt(affineOBJ.SemiTransparentCount);
-    addInt(affineOBJ.BitmapCount);
-    addInt(affineOBJ.MosaicCount);
-    addInt(affineOBJ.DistinctRotscaleCount);
-    addInt(affineOBJ.SharedRotscaleSpriteCount);
-    addInt(affineOBJ.SingletonGroupCount);
-    addInt(affineOBJ.SharedGroupCount);
-    addInt(affineOBJ.SingletonCacheControlReadyCount);
-    addInt(affineOBJ.StructuralMultiSpriteCandidateGroupCount);
-    addInt(std::count_if(ConnectedOBJSourceHashes, ConnectedOBJSourceHashes + NumSprites,
-                         [](u64 hash) { return hash != 0; }));
-    addInt(affineOBJ.RejectedSharedGroupCount);
-    addInt(affineOBJ.TouchingPairs);
-    addInt(affineOBJ.OverlappingPairs);
-    addInt(affineOBJ.SameRotscaleTouchingPairs);
-    addInt(affineOBJ.SameRotscaleOverlappingPairs);
-    addInt(affineOBJ.SameStateTouchingPairs);
-    addInt(affineOBJ.SameStateOverlappingPairs);
-    addInt(affineOBJ.MinX);
-    addInt(affineOBJ.MinY);
-    addInt(affineOBJ.MaxX);
-    addInt(affineOBJ.MaxY);
-    addInt(affineOBJ.OBJModeMask);
-    addInt(affineOBJ.SourceTypeMask);
-    addInt(affineOBJ.PriorityMask);
-    addU64(affineOBJ.SourceGeneration);
-    addU64(affineOBJ.SourceHash);
-    addU64(affineOBJ.TransformHash);
-    addU64(affineOBJ.GroupSourceHash);
-    addU64(affineOBJ.CanonicalGroupLayoutHash);
-    addInt(WholeSceneScaleState);
-    addInt(WholeSceneTrace.Path);
-    addInt(WholeSceneTrace.CurrentReason);
-    addInt(WholeSceneScaleMode);
-    addInt(WholeSceneScaleFragmentationFallback);
-    addInt(IsWholeSceneHybridFragmentationGuardActive());
-    addInt(WholeSceneTrace.HybridFragmentationFallback);
-    addInt(WholeSceneHybridFragmentationGuardFrames);
-    addInt(IsWholeSceneCurrentFragmentationGuardActive());
-    addInt(WholeSceneTrace.CurrentFragmentationFallback);
-    addInt(WholeSceneCurrentFragmentationGuardFrames);
-    addInt(IsWholeSceneCaptureBackedHandoffGuardActive());
-    addInt(WholeSceneCaptureBackedHandoffGuardFrames);
-    const int handoffSlot = std::min<int>(CaptureBackedHandoff.CurrentSlot, kCaptureBackedHandoffRouteSlots - 1);
-    const auto& handoffLatch = CaptureBackedRoute[handoffSlot].HandoffLatchedKey;
-    addInt(handoffSlot);
-    addInt(CaptureBackedRoute[handoffSlot].HasCapturedPhase);
-    addInt(CaptureBackedRoute[handoffSlot].Handoff3DValid);
-    addInt(CaptureBackedHandoff.BackgroundUpdated);
-    addInt(CaptureBackedHandoff.CurrentKey.Phase);
-    addInt(handoffLatch.Phase);
-    addInt(CaptureBackedHandoff.ReuseDecision);
-    addInt(CaptureBackedHandoff.CurrentKey.ScreenSwap);
-    addInt(handoffLatch.ScreenSwap);
-    addInt(CaptureBackedHandoff.CurrentKey.EngineFinalBottom);
-    addInt(handoffLatch.EngineFinalBottom);
-    addInt(CaptureBackedHandoff.CurrentKey.BGMode);
-    addInt(handoffLatch.BGMode);
-    addInt(CaptureBackedHandoff.CurrentKey.LayerEnable);
-    addInt(handoffLatch.LayerEnable);
-    addInt(CaptureBackedHandoff.CurrentKey.VisibleBitmapMask);
-    addInt(handoffLatch.VisibleBitmapMask);
-    addInt(CaptureBackedHandoff.CurrentKey.BGUploadRows);
-    addInt(CaptureBackedRoute[handoffSlot].Handoff3DValid
-        ? CaptureBackedHandoff.CurrentKey.FrameSerial - handoffLatch.FrameSerial
-        : 0);
-    addInt(WholeSceneCurrentFramePartialComposites);
-    addInt(WholeScenePreviousFramePartialComposites);
-    addInt(WholeSceneTrace.NativeChunkAccumulationPasses);
-    addInt(WholeSceneTrace.FullFrameFinalizerPasses);
-    addInt(WholeSceneTrace.NativeProductValidRows);
-    addInt(WholeSceneTrace.NativeProductsFrameComplete);
-    addInt(WholeSceneTrace.NativeProductRowIdentityValid);
-    addInt(WholeSceneTrace.NativeProductRowIdentityInvalidReason);
-    addInt(WholeSceneTrace.NativeProductIdentityRows);
-    addU64(WholeSceneTrace.NativeProductFrameIdentity);
-    addInt(WholeSceneTrace.NativeProductEpochValid);
-    addInt(WholeSceneTrace.NativeProductEpochInvalidReason);
-    addInt(WholeSceneTrace.NativeProductFrameEligibility);
-    addInt(WholeSceneTrace.NativeProductLastEligibility);
-    addInt(WholeSceneTrace.NativeProductFramePath);
-    addInt(WholeSceneTrace.NativeProductLastPath);
-    addInt(WholeSceneTrace.NativeProductFinalizerPathSeen);
-    addU64(WholeSceneTrace.SourceABackgroundEpochSerial);
-    addInt(WholeSceneTrace.EffectiveSourceABackgroundSource);
-    addU64(WholeSceneTrace.EffectiveSourceABackgroundEpochSerial);
-    addU64(WholeSceneTrace.SourceARouteProductBackgroundEpochSerial);
-    addU64(WholeSceneTrace.SourceARouteProductSource3DSerial);
-    addU64(WholeSceneTrace.SourceARouteProductSource3DSceneHash);
-    addU64(WholeSceneTrace.SourceARouteProductCapturedEventSerial);
-    addU64(WholeSceneTrace.SourceARouteProductCapturePresentationHash);
-    addU64(WholeSceneTrace.SourceARouteProductCurrentPresentationHash);
-    addU64(WholeSceneTrace.SourceARouteProductStableFrames);
-    addInt(WholeSceneTrace.SourceARouteProductPresentationClass);
-    addInt(WholeSceneTrace.RouteProductLookupAttempted);
-    addInt(WholeSceneTrace.RouteProductLookupSuccess);
-    addInt(WholeSceneTrace.RouteProductLookupResultSource);
-    addInt(WholeSceneTrace.RouteProductLookupSlot);
-    addU64(WholeSceneTrace.RouteProductLookupEventSerial);
-    addU64(WholeSceneTrace.RouteProductLookupCaptureBank);
-    addU64(WholeSceneTrace.RouteProductLookupCapturePresentationHash);
-    addU64(WholeSceneTrace.RouteProductLookupSource3DSerial);
-    addU64(WholeSceneTrace.RouteProductLookupSource3DSceneHash);
-    addInt(WholeSceneTrace.RouteProductLookupEventProductValid);
-    addU64(WholeSceneTrace.RouteProductLookupEventProductCapturedSerial);
-    addU64(WholeSceneTrace.RouteProductLookupEventProductCaptureBank);
-    addU64(WholeSceneTrace.RouteProductLookupEventProductCurrentPresentationHash);
-    addU64(WholeSceneTrace.RouteProductLookupEventProductSource3DSerial);
-    addU64(WholeSceneTrace.RouteProductLookupEventProductSource3DSceneHash);
-    addInt(WholeSceneTrace.RouteProductLookupProductValid);
-    addU64(WholeSceneTrace.RouteProductLookupProductCapturedSerial);
-    addU64(WholeSceneTrace.RouteProductLookupProductCaptureBank);
-    addU64(WholeSceneTrace.RouteProductLookupProductCurrentPresentationHash);
-    addU64(WholeSceneTrace.RouteProductLookupProductSource3DSerial);
-    addU64(WholeSceneTrace.RouteProductLookupProductSource3DSceneHash);
-    addInt(WholeSceneTrace.RouteEventPublishAttempted);
-    addInt(WholeSceneTrace.RouteEventPublishSuccess);
-    addInt(WholeSceneTrace.RouteEventPublishRejectReason);
-    addInt(WholeSceneTrace.RouteEventPublishSlot);
-    addU64(WholeSceneTrace.RouteEventPublishPendingEventSerial);
-    addU64(WholeSceneTrace.RouteEventPublishPendingCaptureBank);
-    addU64(WholeSceneTrace.RouteEventPublishPendingPresentationHash);
-    addU64(WholeSceneTrace.RouteEventPublishPendingSource3DSerial);
-    addU64(WholeSceneTrace.RouteEventPublishPendingSource3DSceneHash);
-    addInt(WholeSceneTrace.RouteEventPublishProductValid);
-    addInt(WholeSceneTrace.RouteEventPublishProductTexValid);
-    addInt(WholeSceneTrace.RouteEventPublishEventProductTexValid);
-    addInt(WholeSceneTrace.RouteEventPublishEventProductFBValid);
-    addU64(WholeSceneTrace.RouteEventPublishProductBackgroundEpochSerial);
-    addU64(WholeSceneTrace.RouteEventPublishProductSource3DSerial);
-    addU64(WholeSceneTrace.RouteEventPublishProductSource3DSceneHash);
-    addU64(WholeSceneTrace.RouteEventPublishProductCapturedEventSerial);
-    addU64(WholeSceneTrace.RouteEventPublishProductCaptureBank);
-    addU64(WholeSceneTrace.RouteEventPublishProductCapturePresentationHash);
-    addU64(WholeSceneTrace.RouteEventPublishProductCurrentPresentationHash);
-    addInt(WholeSceneTrace.RouteEventPublishProductPresentationClass);
-    addInt(WholeSceneTrace.CaptureAuthority);
-    addInt(WholeSceneTrace.CaptureRole);
-    addInt(WholeSceneTrace.CaptureRequestKind);
-    addInt(WholeSceneTrace.CaptureProductKind);
-    addInt(WholeSceneTrace.CaptureProofKind);
-    addInt(WholeSceneTrace.CaptureRenderAction);
-    bool finalScreenSwap = GPU.ScreenSwap;
-    const bool finalScreenSwapKnown =
-        Parent.GetFinalPassScreenSwapForRange(WholeSceneTrace.YStart,
-                                              WholeSceneTrace.YEnd,
-                                              finalScreenSwap);
-    const int physicalScreen =
-        !finalScreenSwapKnown ? 0 :
-        GPU2D.Num == 0 ? (finalScreenSwap ? 1 : 2) :
-                         (finalScreenSwap ? 2 : 1);
-    const u16 routeMasterBrightness = GPU2D.Num ? GPU.MasterBrightnessB : GPU.MasterBrightnessA;
-    const int routeBrightMode = (routeMasterBrightness >> 14) & 0x3;
-    const int routeBrightFactor = std::min<int>(routeMasterBrightness & 0x1F, 16);
-    const int routeEffectState = (routeBrightMode << 8) | routeBrightFactor;
-    const bool routeEffectActive =
-        (routeBrightMode == 1 || routeBrightMode == 2) &&
-        routeBrightFactor > 0;
-    const auto representationProductClass =
-        CaptureRepresentationProductClassForTrace(WholeSceneTrace);
-    const bool representationContentProof =
-        CaptureRepresentationHasContentProof(WholeSceneTrace);
-    const bool representationRouteProof =
-        CaptureRepresentationHasRouteProof(WholeSceneTrace);
-    const auto representationEffectOwner =
-        CaptureRepresentationEffectOwnerForTrace(WholeSceneTrace);
-    const bool selectedProductPresentationCompatible =
-        CanUseCaptureProductAsPresented(
-            representationProductClass,
-            WholeSceneTrace.SourceAChosenProductCapturePresentationHash,
-            WholeSceneTrace.SourceAChosenProductCurrentPresentationHash);
-    const auto representationEffectCompatible =
-        representationProductClass == WholeSceneCaptureProductPresentationClass::RawContent
-            ? CaptureRepresentationEffectCompatibility::Compatible
-            : representationProductClass == WholeSceneCaptureProductPresentationClass::AlreadyPresented
-                ? (selectedProductPresentationCompatible
-                    ? CaptureRepresentationEffectCompatibility::Compatible
-                    : CaptureRepresentationEffectCompatibility::UnknownNeedsProof)
-                : CaptureRepresentationEffectCompatibility::IncompatibleOrNoProduct;
-    const bool wouldRepresentRawProduct =
-        representationProductClass == WholeSceneCaptureProductPresentationClass::RawContent &&
-        representationContentProof &&
-        routeEffectActive;
-    const u64 selectedProductEventSerial =
-        WholeSceneTrace.SourceAChosenProductCaptureEventSerial != 0
-            ? WholeSceneTrace.SourceAChosenProductCaptureEventSerial
-            : WholeSceneTrace.SourceAFullProductEventSerial;
-    addInt(WholeSceneTrace.CaptureRole);
-    addInt(physicalScreen);
-    addInt(GPU2D.Num ? 1 : 0);
-    addInt(representationProductClass);
-    addInt(WholeSceneTrace.CaptureProductKind);
-    addU64(selectedProductEventSerial);
-    addInt(representationContentProof);
-    addInt(representationRouteProof);
-    addInt(representationEffectOwner);
-    addInt(routeEffectState);
-    addInt(representationEffectCompatible);
-    addInt(WholeSceneTrace.CaptureProductUseAccepted);
-    addInt(WholeSceneTrace.CaptureProductRowScopeCompatible);
-    addInt(WholeSceneTrace.CaptureProductValidYStart);
-    addInt(WholeSceneTrace.CaptureProductValidYEnd);
-    addInt(WholeSceneTrace.OutputPresentationMasterBrightnessApplied);
-    addInt(WholeSceneTrace.OutputPresentationEffectOwner);
-    addInt(WholeSceneTrace.OutputPresentationEffectState);
-    addInt(WholeSceneTrace.OutputPresentationTex);
-    addInt(wouldRepresentRawProduct);
-    addInt(CaptureRepresentationFallbackForTrace(WholeSceneTrace));
-    addU64(WholeSceneTrace.SourceACapturePresentationHash);
-    addU64(WholeSceneTrace.SourceACurrentPresentationHash);
-    addInt(WholeSceneTrace.SourceAChosenProductTex);
-    addInt(WholeSceneTrace.SourceAChosenProductCaptureBank);
-    addU64(WholeSceneTrace.SourceAChosenProductBackgroundEpochSerial);
-    addU64(WholeSceneTrace.SourceAChosenProductSource3DSerial);
-    addU64(WholeSceneTrace.SourceAChosenProductSource3DSceneHash);
-    addU64(WholeSceneTrace.SourceAChosenProductCaptureEventSerial);
-    addU64(WholeSceneTrace.SourceAChosenProductCapturePresentationHash);
-    addU64(WholeSceneTrace.SourceAChosenProductCurrentPresentationHash);
-    addInt(WholeSceneTrace.SourceAChosenProductKind);
-    addInt(WholeSceneTrace.SourceAChosenProductRenderAction);
-    addInt(WholeSceneTrace.SourceAChosenProductPresentationClass);
-    addInt(WholeSceneTrace.SourceAFullProductCaptureBank);
-    addInt(WholeSceneTrace.SourceAFullProductTex);
-    addInt(WholeSceneTrace.SourceAFullProductEventValid);
-    addU64(WholeSceneTrace.SourceAFullProductEventSerial);
-    addU64(WholeSceneTrace.SourceAFullProductEventSource3DSerial);
-    addU64(WholeSceneTrace.SourceAFullProductEventSource3DSceneHash);
-    addU64(WholeSceneTrace.SourceAFullProductEventSourcePresentationHash);
-    addInt(WholeSceneTrace.SourceAFullProductEventSourceKind);
-    addInt(WholeSceneTrace.SourceAFullProductEventProductMask);
-    addInt(WholeSceneTrace.SourceAFullProductEventRejectReason);
-    addInt(WholeSceneTrace.SourceAFullProductEventDstBlock);
-    addInt(WholeSceneTrace.SourceAFullProductEventDstOffset);
-    addInt(WholeSceneTrace.SourceAFullProductEventSourceOBJ);
-    addInt(WholeSceneTrace.SourceAFullProductEventScreenSwap);
-    addInt(WholeSceneTrace.SourceAFullProductEventMainFinalBottom);
-    addInt(WholeSceneTrace.DirectFinalDisplayConsumer);
-    addInt(WholeSceneTrace.DirectFinalBottomConsumer);
-    addInt(WholeSceneTrace.ActiveDisplayCaptureSourceA2D);
-    addInt(WholeSceneTrace.ActiveFullDisplayCaptureSourceA);
-    addInt(WholeSceneTrace.ActiveDisplayCaptureDstBank);
-    addInt(WholeSceneTrace.ActiveDisplayCaptureDstOffset);
-    addInt(WholeSceneScaleAlgorithm);
-    addInt(ScaleFactor);
-    addInt(ScreenW);
-    addInt(ScreenH);
-    addInt(WholeSceneTrace.YStart);
-    addInt(WholeSceneTrace.YEnd);
-    addU64(WholeSceneTrace.RenderTimeUS);
-    addInt(WholeSceneTrace.HighRes3D);
-    addInt(WholeSceneTrace.Linear3D);
-    addInt(WholeSceneTrace.Resolve3D);
-    addInt(WholeSceneTrace.DeferredScanlineStrictAffineEvaluated);
-    addInt(WholeSceneTrace.DeferredScanlineStrictAffineEligible);
-    addInt(WholeSceneTrace.DeferredScanlineStrictAffineReason);
-    addInt(WholeSceneTrace.DeferredStrictAffineHistoricalSourceAttempted);
-    addInt(WholeSceneTrace.DeferredStrictAffineHistoricalSourceValid);
-    addInt(WholeSceneTrace.DeferredStrictAffineHistoricalSourceUsed);
-    addInt(WholeSceneTrace.DeferredStrictAffineHistoricalSourceYEnd);
-    addInt(WholeSceneTrace.DeferredStrictAffineHistoricalNativeBGMask);
-    addInt(WholeSceneTrace.DeferredStrictAffineHistoricalEnhancedBGMask);
-    addInt(WholeSceneTrace.DeferredStrictAffineRowSourceEpochCount);
-    addInt(WholeSceneTrace.DeferredStrictAffineFirstSourceTransitionY);
-    addU64(WholeSceneTrace.DeferredStrictAffineFirstRowSourceGeneration);
-    addU64(WholeSceneTrace.DeferredStrictAffineLiveSourceGeneration);
-    addInt(WholeSceneTrace.StrictAffineDebugClass);
-    addInt(WholeSceneTrace.StrictAffineSourceEnhancement);
-    addInt(WholeSceneTrace.StrictAffineEnhancedOBJActiveSlots);
-    addInt(WholeSceneTrace.StrictAffineEnhancedOBJCacheHits);
-    addInt(WholeSceneTrace.StrictAffineEnhancedOBJCacheMisses);
-    addInt(WholeSceneTrace.StrictAffineEnhancedOBJNeuralDispatches);
-    addInt(WholeSceneTrace.StrictAffineEnhancedOBJFallbacks);
-    addInt(WholeSceneTrace.StrictAffineOrdinaryOBJNativeStack);
-    addInt(WholeSceneTrace.StrictAffineResolvedOBJRequested);
-    addInt(WholeSceneTrace.StrictAffineResolvedOBJOrdinaryProductReady);
-    addInt(WholeSceneTrace.StrictAffineResolvedOBJOrdinaryProductReused);
-    addInt(WholeSceneTrace.StrictAffineResolvedOBJMergeExecuted);
-    addInt(WholeSceneTrace.StrictAffineResolvedOBJRejectionMask);
-    addInt(WholeSceneTrace.StrictAffineOBJOperandPlanRequested);
-    addInt(WholeSceneTrace.StrictAffineOBJOperandPlanNoAffineExtension);
-    addInt(WholeSceneTrace.StrictAffineOBJOperandPlanSpecialIsolationReady);
-    // Compatibility columns retained for existing harvested replay
-    // assertions. Their values now derive from plan intent and the typed
-    // execution assessment instead of parallel mutable trace booleans.
-    addInt(WholeSceneRecipePreparation.OrderedPresentation.Bound);
-    addInt(WholeSceneExecutionTrace.
-        StrictAffineProductAssessment.OrderedOperandsReady);
-    addInt(WholeSceneExecutionTrace.StrictAffinePresentationExecutionKind ==
-        WholeSceneStrictAffinePresentationKind::OrderedOperands);
-    addInt(false);
-    addInt(WholeSceneTrace.StrictAffineOBJOperandPlanCleanBG3DBase);
-    addInt(WholeSceneTrace.StrictAffineOBJOperandPlanRejectionMask);
-    addInt(WholeSceneTrace.StrictAffineOBJOperandPlanOperandCount);
-    addInt(WholeSceneTrace.StrictAffineOBJOperandPlanPresentationProductCount);
-    addU64(WholeSceneTrace.StrictAffineOBJOperandPlanHash);
-    addInt(WholeSceneTrace.StrictAffineOperandExcludedOverlayRequested);
-    addInt(WholeSceneExecutionTrace.
-        StrictAffineProductAssessment.OperandExcludedOverlayReady);
-    addInt(WholeSceneExecutionTrace.
-        OperandExcludedOverlayRecipeExecutionObserved);
-    addInt(
-        WholeSceneTrace.StrictAffineOperandExcludedOverlayRejectionMask);
-    addU64(WholeSceneTrace.StrictAffineOperandExcludedOverlayOAMHash);
-    addInt(WholeSceneTrace.StrictAffineEnhancedBGActiveLayers);
-    addInt(WholeSceneTrace.StrictAffineEnhancedBGCacheHits);
-    addInt(WholeSceneTrace.StrictAffineEnhancedBGCacheMisses);
-    addInt(WholeSceneTrace.StrictAffineEnhancedBGNeuralDispatches);
-    addInt(WholeSceneTrace.StrictAffineEnhancedBGFallbacks);
-    addInt(WholeSceneTrace.StrictAffineUnderlayCandidateBGMask);
-    addInt(WholeSceneTrace.StrictAffineConstantBackdropProofBGMask);
-    addInt(WholeSceneTrace.StrictAffineConstantBackdropCompositeBGMask);
-    addInt(WholeSceneTrace.StrictAffineBG2UnderlayRejectReasons);
-    addInt(WholeSceneTrace.StrictAffineBG3UnderlayRejectReasons);
-    addInt(WholeSceneTrace.StrictAffineBG2UnderlayBackdropColor);
-    addInt(WholeSceneTrace.StrictAffineBG3UnderlayBackdropColor);
-    addInt(WholeSceneTrace.StrictAffineDeferredTextBGAARequested);
-    addInt(WholeSceneTrace.StrictAffineDeferredTextBGAAExecuted);
-    addInt(
-        WholeSceneTrace.StrictAffineDeferredOrdinaryOBJCandidateRequested);
-    addInt(
-        WholeSceneTrace.StrictAffineDeferredOrdinaryOBJCandidateProductReady);
-    addInt(
-        WholeSceneTrace.StrictAffineDeferredOrdinaryOBJCandidateEvaluated);
-    addInt(WholeSceneTrace.StrictAffineCandidateValid);
-    addInt(WholeSceneTrace.StrictAffineNativeReferenceValid);
-    addInt(WholeSceneTrace.NativeExactFinalValid);
-    addInt(WholeSceneTrace.PhysicalFinalNativeInputValid);
-    addInt(WholeSceneTrace.Native3DResolveValid);
-    addInt(WholeSceneTrace.Native3DSemanticsValid);
-    addInt(WholeSceneTrace.OverlayTrueFinalValid);
-    addInt(WholeSceneTrace.OverlayEndpointFinalMode);
-    addInt(DispCnt);
-    addInt(LayerEnable);
-    addInt(OBJEnable);
-    addInt(BlendCnt);
-    addInt(GPU2D.EVA);
-    addInt(GPU2D.EVB);
-    addInt(GPU2D.EVY);
-    {
-        // Palette-side fades change no traced register or presentation hash;
-        // this hash is the only trace that can see them.
-        u32 paletteHash = 2166136261u;
-        const u8* palette = &GPU.Palette[GPU2D.Num ? 0x400 : 0];
-        for (int i = 0; i < 0x400; i++)
-            paletteHash = (paletteHash ^ palette[i]) * 16777619u;
-        addU64(paletteHash);
-    }
-    addInt(VisibleBitmapBGLayerMask());
-    addInt(VisibleSourceAOnlyFullDisplayCaptureBGLayerMask());
-    addInt(VisibleFullDisplayCaptureFromSourceABGLayerMask());
-    u64 visibleCaptureEventSerial = 0;
-    u32 visibleCaptureEventSourceKind = 0;
-    u32 visibleCaptureEventProductMask = 0;
-    u32 visibleCaptureEventRejectReason = 0;
-    bool visibleCaptureEventMatch = false;
-    int visibleCaptureEventLayers = 0;
-    for (int layer = 0; layer < 4; layer++)
-    {
-        if ((LayerEnable & (1 << layer)) == 0)
-            continue;
-
-        const auto& cfg = LayerConfig.uBGConfig[layer];
-        if (cfg.Type != 8)
-            continue;
-
-        visibleCaptureEventLayers++;
-        if (visibleCaptureEventLayers == 1)
-        {
-            visibleCaptureEventMatch =
-                Parent.GetHighResDisplayCaptureEventForBG(cfg.Type,
-                                                           cfg.TileOffset,
-                                                           visibleCaptureEventSerial,
-                                                           visibleCaptureEventSourceKind,
-                                                           visibleCaptureEventProductMask,
-                                                           visibleCaptureEventRejectReason);
-        }
-        else
-        {
-            visibleCaptureEventMatch = false;
-            visibleCaptureEventRejectReason = 9;
-        }
-    }
-    addU64(visibleCaptureEventSerial);
-    addInt(visibleCaptureEventMatch);
-    addInt(visibleCaptureEventSourceKind);
-    addInt(visibleCaptureEventProductMask);
-    addInt(visibleCaptureEventRejectReason);
-    const auto& visibleOBJCapture = WholeSceneTrace.VisibleOBJCapture;
-    addInt(visibleOBJCapture.Found);
-    addInt(visibleOBJCapture.Bank);
-    addInt(visibleOBJCapture.MixedBank);
-    addInt(visibleOBJCapture.CurrentSourceAOnly);
-    addInt(visibleOBJCapture.CurrentFullSourceA);
-    addInt(visibleOBJCapture.FullScreen);
-    addInt(visibleOBJCapture.FullWidthTopStrip);
-    addInt(visibleOBJCapture.ProductAvailable);
-    addInt(visibleOBJCapture.EventValid);
-    addInt(visibleOBJCapture.EventSourceOBJ);
-    addInt(visibleOBJCapture.EventProductMask);
-    addInt(visibleOBJCapture.EventRejectReason);
-    addU64(visibleOBJCapture.EventSerial);
-    addInt(visibleOBJCapture.Type3Count);
-    addInt(visibleOBJCapture.Type4Count);
-    addInt(visibleOBJCapture.CaptureSpriteCount);
-    addInt(visibleOBJCapture.NonCaptureSpriteCount);
-    addInt(visibleOBJCapture.CoverageArea);
-    addInt(visibleOBJCapture.MinX);
-    addInt(visibleOBJCapture.MinY);
-    addInt(visibleOBJCapture.MaxX);
-    addInt(visibleOBJCapture.MaxY);
-    addInt(visibleOBJCapture.RejectReason);
-    for (int layer = 0; layer < 4; layer++)
-        addInt(LayerConfig.uBGConfig[layer].Type);
-    for (int layer = 0; layer < 4; layer++)
-        addU64(LayerConfig.uBGConfig[layer].TileOffset);
-    addInt(IsWholeSceneStreamingBitmapFragmentationCandidate());
-    addInt(WholeSceneCurrentUpdateDebugTrace.LayerDirtyEvents);
-    addInt(WholeSceneCurrentUpdateDebugTrace.LayerDirtyMask);
-    addInt(WholeSceneCurrentUpdateDebugTrace.BGUploadCalls);
-    addInt(WholeSceneCurrentUpdateDebugTrace.BGUploadRangeCount);
-    addInt(WholeSceneCurrentUpdateDebugTrace.BGUploadRows);
-    addInt(WholeSceneCurrentUpdateDebugTrace.LayerPrerenderCalls);
-    addInt(WholeSceneCurrentUpdateDebugTrace.LayerPrerenderMask);
-    addInt(WholeSceneCurrentUpdateDebugTrace.LayerPrerenderBitmapMask);
-    auto addStateDebugTrace = [&](const WholeSceneUpdateDebugTrace& trace)
-    {
-        addInt(trace.StateDirtyEvents);
-        addInt(trace.StateDirtyReasonMask);
-        addInt(trace.StateDirtyDispCntDiff);
-        addInt(trace.StateDirtyLayerEnableDiff);
-        for (int layer = 0; layer < 4; layer++)
-            addInt(trace.StateDirtyBGCntDiff[layer]);
-        addInt(trace.StateDirtyMiscDiffMask);
-        addInt(trace.FullFrameUnsafeEvents > 0);
-        addInt(trace.FullFrameUnsafeEvents);
-        addInt(trace.FullFrameUnsafeReasonMask);
-        addInt(trace.FullFrameUnsafeFirstLine);
-        addInt(trace.FullFrameUnsafeLastLine);
-        addInt(trace.FullFrameUnsafeLayerMask);
-        addInt(trace.FullFrameUnsafeDispCntDiff);
-        addInt(trace.FullFrameUnsafeLayerEnableDiff);
-        for (int layer = 0; layer < 4; layer++)
-            addInt(trace.FullFrameUnsafeBGCntDiff[layer]);
-        addInt(trace.FullFrameUnsafeMiscDiffMask);
-    };
-    addStateDebugTrace(WholeSceneCurrentUpdateDebugTrace);
-    auto addBitmapDebugTrace = [&](const WholeSceneUpdateDebugTrace& trace)
-    {
-        addInt(trace.RegisterLayerDirtyMask);
-        addInt(trace.VRAMLayerDirtyMask);
-        addInt(trace.PaletteLayerDirtyMask);
-        addInt(trace.DeferredLayerDirtyMask);
-        addInt(trace.InactiveDeferredLayerDirtyMask);
-        addInt(trace.FlatVRAMCaptureSyncLayerMask);
-        addInt(trace.CoveredBitmapMask);
-        addInt(trace.ContributingLayerMask);
-        addInt(trace.VisibleBitmapDirtyMask);
-        addInt(trace.VisibleBitmapVRAMDirtyMask);
-        addInt(trace.VisibleBitmapDirtyBeforeLineMask);
-        addInt(trace.VisibleBitmapDirtyAfterLineMask);
-        addInt(trace.VisibleBitmapDirtyCrossesLineMask);
-        addInt(trace.VisibleBitmapRowLimitedPrerenderMask);
-        addInt(trace.VisibleBitmapCoveredDirtyDeferredMask);
-        addInt(trace.VisibleBitmapDirtyFirstRow);
-        addInt(trace.VisibleBitmapDirtyLastRow);
-        for (int layer = 0; layer < 4; layer++)
-        {
-            addInt(trace.VisibleBitmapLayerFirstRow[layer]);
-            addInt(trace.VisibleBitmapLayerLastRow[layer]);
-        }
-        for (int layer = 0; layer < 4; layer++)
-        {
-            addInt(trace.VisibleBitmapRowLimitedFirstRow[layer]);
-            addInt(trace.VisibleBitmapRowLimitedLastRow[layer]);
-        }
-    };
-    addBitmapDebugTrace(WholeSceneCurrentUpdateDebugTrace);
-    addInt(WholeScenePreviousUpdateDebugTrace.LayerDirtyEvents);
-    addInt(WholeScenePreviousUpdateDebugTrace.LayerDirtyMask);
-    addInt(WholeScenePreviousUpdateDebugTrace.BGUploadCalls);
-    addInt(WholeScenePreviousUpdateDebugTrace.BGUploadRangeCount);
-    addInt(WholeScenePreviousUpdateDebugTrace.BGUploadRows);
-    addInt(WholeScenePreviousUpdateDebugTrace.LayerPrerenderCalls);
-    addInt(WholeScenePreviousUpdateDebugTrace.LayerPrerenderMask);
-    addInt(WholeScenePreviousUpdateDebugTrace.LayerPrerenderBitmapMask);
-    addStateDebugTrace(WholeScenePreviousUpdateDebugTrace);
-    addBitmapDebugTrace(WholeScenePreviousUpdateDebugTrace);
-    addU64(CopiedBitmapAppliedGeneration);
-    addU64(CopiedBitmapAppliedEvent);
-    addInt(CopiedBitmapAppliedBank);
-    addInt(CopiedBitmapProof.Rows);
-    addInt(CopiedBitmapProof.Rejected);
-    AppendWholeSceneUpdateTimingCSVRow(row);
 }
 
 void GLRenderer2D::ResetWholeSceneUpdateTiming()
@@ -6731,7 +3502,7 @@ bool GLRenderer2D::IsWholeSceneHybridFragmentationGuardActive() const
     if (WholeSceneScaleFragmentationFallback == RendererSettings::WholeScene2DFragmentationFallback::AutoCurrentForBitmap)
         return false;
 
-    if (WholeSceneScaleMode != RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale ||
+    if (CompositionMode() != RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale ||
         WholeSceneHybridFragmentationGuardFrames == 0)
         return false;
 
@@ -6751,7 +3522,7 @@ bool GLRenderer2D::IsWholeSceneCurrentFragmentationGuardActive() const
 
 bool GLRenderer2D::IsWholeSceneHybridPresentationGuardActive(int ystart, int yend) const
 {
-    if (WholeSceneScaleMode != RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale ||
+    if (CompositionMode() != RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale ||
         !CanUseWholeSceneScalePath())
     {
         return false;
@@ -6799,9 +3570,9 @@ bool GLRenderer2D::CanBypassWholeSceneHybridPresentationGuardForDirect2D(int yst
     if (mainDispMode != 1 || subDispMode != 1)
         return false;
 
-    return mainRenderer->WholeSceneScaleMode ==
+    return mainRenderer->CompositionMode() ==
                RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale &&
-           subRenderer->WholeSceneScaleMode ==
+           subRenderer->CompositionMode() ==
                RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale &&
            mainRenderer->CanUseWholeSceneScalePath() &&
            subRenderer->CanUseWholeSceneScalePath();
@@ -6809,7 +3580,7 @@ bool GLRenderer2D::CanBypassWholeSceneHybridPresentationGuardForDirect2D(int yst
 
 bool GLRenderer2D::ShouldUseWholeSceneHybridOverlayForSuppressedDirect3DAlphaBlend() const
 {
-    if (WholeSceneScaleMode != RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale ||
+    if (CompositionMode() != RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale ||
         !CanUseWholeSceneScalePath() ||
         GPU2D.Num)
         return false;
@@ -6839,7 +3610,7 @@ bool GLRenderer2D::IsWholeSceneCaptureBackedHandoffGuardActive() const
 {
     return WholeSceneCaptureBackedHandoffGuardFrames > 0 &&
            WholeSceneScaleRequested &&
-           WholeSceneScaleMode == RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale &&
+           CompositionMode() == RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale &&
            WholeSceneScaleCaptureBacked &&
            !GPU2D.Num;
 }
@@ -6847,7 +3618,7 @@ bool GLRenderer2D::IsWholeSceneCaptureBackedHandoffGuardActive() const
 bool GLRenderer2D::IsWholeSceneCaptureBackedHandoffCandidate() const
 {
     if (!WholeSceneScaleRequested ||
-        WholeSceneScaleMode != RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale ||
+        CompositionMode() != RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale ||
         !WholeSceneScaleCaptureBacked ||
         GPU2D.Num)
         return false;
@@ -6888,7 +3659,7 @@ bool GLRenderer2D::IsWholeSceneCaptureBackedHandoffCandidate() const
         CurrentCaptureEventIsFreshForHandoffRoute(currentRouteSlot);
     stableLiveInputs.HasNoBGUpload =
         WholeSceneCurrentUpdateDebugTrace.BGUploadRows == 0;
-    stableLiveInputs.NativeProductEpochValid = WholeSceneNativeProductEpochValid;
+    stableLiveInputs.NativeProductEpochValid = NativeProducts.State().EpochValid;
     const bool stableKnownLiveRoute =
         ::melonDS::IsHandoffStableLiveCandidate(stableLiveInputs);
 
@@ -7015,7 +3786,7 @@ bool GLRenderer2D::IsStableCaptureBackedHandoffLiveUpdate(const CaptureBackedHan
 {
     return key.Phase == CaptureBackedHandoffPhase::Live3D &&
            key.BGUploadRows == 0 &&
-           WholeSceneNativeProductEpochValid;
+           NativeProducts.State().EpochValid;
 }
 
 bool GLRenderer2D::CanReuseCaptureBackedHandoffSnapshot(const CaptureBackedHandoffRouteKey& key,
@@ -7395,7 +4166,7 @@ bool GLRenderer2D::HasWholeSceneHighResCaptureBackedOBJReplacement(int ystart, i
 
 bool GLRenderer2D::CanUseWholeSceneCaptureOnlyHighResPath(int ystart, int yend) const
 {
-    if (WholeSceneScaleMode != RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale ||
+    if (CompositionMode() != RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale ||
         !WholeSceneScaleCaptureBacked)
         return false;
 
@@ -7957,6 +4728,33 @@ void GLRenderer2D::UpdateCachedRegistersAndLayerConfig(u8 layerPreDirty)
     LayerConfigDirty = false;
 }
 
+bool GLRenderer2D::CanDeferTextBGWrites(int line, const u8* vram, u32 bytes) const
+{
+    if (line <= 0 || line >= 192 || GPU.VCount != line || !(LayerEnable & 15) ||
+        GPU.CaptureEnable || Parent.NeedPartialRender || WideMelon::Enabled() ||
+        ScaleFactor <= 1 || !WholeSceneScaleHybridStrictAffineHighRes ||
+        !WholeSceneScaleHybridStrictAffineTopTextBG ||
+        CompositionMode() != RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale ||
+        WholeSceneScaleHybridStrictAffineMaskedOBJMLAA || WholeSceneScaleDebugTint ||
+        WholeSceneDebugViewsActive.load(std::memory_order_relaxed))
+        return false;
+
+    const int margin = TextBGFilterMargin(WholeSceneScaleAlgorithm, AffineAlpha, CachedArtworkSourceScale(ScaleFactor));
+    const auto& uploaded = BGVRAMUploadCache.UploadedBytes();
+    if (uploaded.size() != bytes) return false;
+    for (int i = 0; i < 4; ++i)
+    {
+        if (!(LayerEnable & (1u << i))) continue;
+        const auto& bg = LayerConfig.uBGConfig[i];
+        const TiledBGSourceLayout layout {bg.Size[0], bg.Size[1], bg.Type, bg.PalOffset,
+                                          bg.TileOffset, bg.MapOffset, bg.Clamp};
+        const u32 y = GPU2D.BGYPos[i] + ((GPU2D.BGCnt[i] & 64) ? GPU2D.BGMosaicLine : line);
+        if (!TextBGScanlineUnchanged(layout, y, uploaded.data(), vram, bytes, margin, &BGVRAMUploadCache))
+            return false;
+    }
+    return true;
+}
+
 void GLRenderer2D::UploadBGVRAM(NonStupidBitField<1024>& bgDirty, int line)
 {
     int dirtybits = GPU2D.Num ? 256 : 1024;
@@ -8066,7 +4864,7 @@ void GLRenderer2D::PrerenderDirtyLayers(u8 layerPreDirty,
 
 bool GLRenderer2D::ShouldArmWholeSceneFinalNativeFragmentationGuard(u32 partialComposites) const
 {
-    if (WholeSceneScaleMode != RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale)
+    if (CompositionMode() != RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale)
         return false;
 
     switch (WholeSceneScaleFragmentationFallback)
@@ -8134,2721 +4932,6 @@ void GLRenderer2D::CountWholeScenePartialComposite(int ystart, int yend)
     }
 }
 
-void GLRenderer2D::AppendWholeSceneUpdateTimingCSVHeader(std::string& header, const char* prefix) const
-{
-    auto addPhase = [&header, prefix](const char* name)
-    {
-        if (!header.empty())
-            header += ",";
-        header += prefix;
-        header += "_";
-        header += name;
-        header += "_us";
-        header += ",";
-        header += prefix;
-        header += "_";
-        header += name;
-        header += "_max_us";
-        header += ",";
-        header += prefix;
-        header += "_";
-        header += name;
-        header += "_count";
-    };
-
-    addPhase("update_state_diff");
-    addPhase("update_vram_flatten");
-    addPhase("update_layer_dirty");
-    addPhase("update_classify");
-    addPhase("update_sprite_render");
-    addPhase("update_partial_composite");
-    addPhase("update_register_cache");
-    addPhase("update_bg_upload");
-    addPhase("update_bg_palette_upload");
-    addPhase("update_layer_prerender");
-    addPhase("update_obj_prerender");
-    addPhase("vblank_sprite_render");
-    addPhase("vblank_composite");
-    addPhase("native_prepass");
-    addPhase("native_exact_final");
-    addPhase("overlay_black_exact_final");
-    addPhase("overlay_white_exact_final");
-    addPhase("overlay_true_exact_final");
-    addPhase("overlay_endpoint");
-    addPhase("hybrid_2d_base_candidate");
-    addPhase("hybrid_legacy_candidate");
-    addPhase("hybrid_foreground_candidate");
-    addPhase("finalizer_upscale");
-    addPhase("finalizer_composite");
-}
-
-void GLRenderer2D::AppendWholeSceneUpdateTimingCSVRow(std::string& row) const
-{
-    auto addPhase = [&row](const WholeSceneUpdatePhaseTiming& phase)
-    {
-        if (!row.empty())
-            row += ",";
-        row += std::to_string(phase.TotalUS);
-        row += ",";
-        row += std::to_string(phase.MaxUS);
-        row += ",";
-        row += std::to_string(phase.Count);
-    };
-
-    addPhase(WholeSceneUpdateTiming.StateDiff);
-    addPhase(WholeSceneUpdateTiming.VRAMFlatten);
-    addPhase(WholeSceneUpdateTiming.LayerDirty);
-    addPhase(WholeSceneUpdateTiming.Classify);
-    addPhase(WholeSceneUpdateTiming.SpriteRender);
-    addPhase(WholeSceneUpdateTiming.PartialComposite);
-    addPhase(WholeSceneUpdateTiming.RegisterCache);
-    addPhase(WholeSceneUpdateTiming.BGUpload);
-    addPhase(WholeSceneUpdateTiming.BGPaletteUpload);
-    addPhase(WholeSceneUpdateTiming.LayerPrerender);
-    addPhase(WholeSceneUpdateTiming.OBJPrerender);
-    addPhase(WholeSceneUpdateTiming.VBlankSpriteRender);
-    addPhase(WholeSceneUpdateTiming.VBlankComposite);
-    addPhase(WholeSceneUpdateTiming.NativePrepass);
-    addPhase(WholeSceneUpdateTiming.NativeExactFinal);
-    addPhase(WholeSceneUpdateTiming.OverlayBlackExactFinal);
-    addPhase(WholeSceneUpdateTiming.OverlayWhiteExactFinal);
-    addPhase(WholeSceneUpdateTiming.OverlayTrueExactFinal);
-    addPhase(WholeSceneUpdateTiming.OverlayEndpoint);
-    addPhase(WholeSceneUpdateTiming.Hybrid2DBaseCandidate);
-    addPhase(WholeSceneUpdateTiming.HybridLegacyCandidate);
-    addPhase(WholeSceneUpdateTiming.HybridForegroundCandidate);
-    addPhase(WholeSceneUpdateTiming.FinalizerUpscale);
-    addPhase(WholeSceneUpdateTiming.FinalizerComposite);
-}
-
-void GLRenderer2D::AppendWholeSceneDisplayStateTrace(std::string& status) const
-{
-    auto yesNo = [](bool value) { return value ? "yes" : "no"; };
-    const u32 cachedDisplayMode = (DispCnt >> 16) & (GPU2D.Num ? 0x1u : 0x3u);
-    const u32 liveDisplayMode = (GPU2D.DispCnt >> 16) & (GPU2D.Num ? 0x1u : 0x3u);
-    const u32 cachedEnabledLayers = (DispCnt >> 8) & 0x1Fu;
-    const u32 liveEnabledLayers = (GPU2D.DispCnt >> 8) & 0x1Fu;
-    const u16 masterBright = GPU2D.Num ? GPU.MasterBrightnessB : GPU.MasterBrightnessA;
-    const u32 capCnt = GPU.CaptureCnt;
-    const u32 capDstMode = (capCnt >> 29) & 0x3u;
-    const u32 capSrcA = (capCnt >> 24) & 0x1u;
-    const u32 capSrcB = (capCnt >> 25) & 0x1u;
-    const u32 capDstBank = (capCnt >> 16) & 0x3u;
-    const u32 capDstOffset = (capCnt >> 18) & 0x3u;
-    const u32 capSize = (capCnt >> 20) & 0x3u;
-    const u32 blendEffect = (BlendCnt >> 6) & 0x3u;
-    const u32 blendTarget1 = BlendCnt & 0x3Fu;
-    const u32 blendTarget2 = (BlendCnt >> 8) & 0x3Fu;
-
-    status += "\n\nDS display state trace:";
-    status += "\n  DISPCNT cached/live: ";
-    status += FormatHex(DispCnt, 8);
-    status += " / ";
-    status += FormatHex(GPU2D.DispCnt, 8);
-    status += "\n  display mode cached/live: ";
-    status += DisplayModeName(GPU2D.Num != 0, cachedDisplayMode);
-    status += " / ";
-    status += DisplayModeName(GPU2D.Num != 0, liveDisplayMode);
-    status += "; BG mode ";
-    status += std::to_string(DispCnt & 0x7u);
-    status += "; BG0 3D cached/live: ";
-    status += yesNo(DispCnt & (1u << 3));
-    status += " / ";
-    status += yesNo(GPU2D.DispCnt & (1u << 3));
-    status += "\n  DISPCNT enable bits cached: ";
-    status += LayerEnableSummary(cachedEnabledLayers);
-    status += "\n  DISPCNT enable bits live: ";
-    status += LayerEnableSummary(liveEnabledLayers);
-    status += "\n  delayed layer enable cached/live: ";
-    status += LayerEnableSummary(LayerEnable);
-    status += " / ";
-    status += LayerEnableSummary(GPU2D.LayerEnable);
-    status += "; OBJ delayed cached/live: ";
-    status += yesNo(OBJEnable);
-    status += " / ";
-    status += yesNo(GPU2D.OBJEnable);
-    status += "; forced blank cached/live: ";
-    status += yesNo(ForcedBlank);
-    status += " / ";
-    status += yesNo(GPU2D.ForcedBlank);
-
-    status += "\n  BGCNT cached:";
-    for (int layer = 0; layer < 4; layer++)
-    {
-        status += " BG";
-        status += std::to_string(layer);
-        status += "=";
-        status += FormatHex(BGCnt[layer], 4);
-        status += "(prio ";
-        status += std::to_string(BGCnt[layer] & 0x3u);
-        status += ")";
-    }
-    status += "\n  BGCNT live:";
-    for (int layer = 0; layer < 4; layer++)
-    {
-        status += " BG";
-        status += std::to_string(layer);
-        status += "=";
-        status += FormatHex(GPU2D.BGCnt[layer], 4);
-        status += "(prio ";
-        status += std::to_string(GPU2D.BGCnt[layer] & 0x3u);
-        status += ")";
-    }
-
-    status += "\n  BLDCNT cached/live: ";
-    status += FormatHex(BlendCnt, 4);
-    status += " / ";
-    status += FormatHex(GPU2D.BlendCnt, 4);
-    status += "; effect ";
-    status += BlendEffectName(blendEffect);
-    status += "; target1 ";
-    status += FormatHex(blendTarget1, 2);
-    status += "; target2 ";
-    status += FormatHex(blendTarget2, 2);
-    status += "; EVA/EVB/EVY cached ";
-    status += std::to_string(EVA);
-    status += "/";
-    status += std::to_string(EVB);
-    status += "/";
-    status += std::to_string(EVY);
-    status += "; live ";
-    status += std::to_string(GPU2D.EVA);
-    status += "/";
-    status += std::to_string(GPU2D.EVB);
-    status += "/";
-    status += std::to_string(GPU2D.EVY);
-
-    status += "\n  windows enabled: WIN0=";
-    status += yesNo(DispCnt & (1u << 13));
-    status += " WIN1=";
-    status += yesNo(DispCnt & (1u << 14));
-    status += " OBJWIN=";
-    status += yesNo(DispCnt & (1u << 15));
-    status += "; WinCnt ";
-    for (int i = 0; i < 4; i++)
-    {
-        if (i)
-            status += "/";
-        status += FormatHex(GPU2D.WinCnt[i], 2);
-    }
-    status += "; Win0 x";
-    status += std::to_string(GPU2D.Win0Coords[0]);
-    status += "-";
-    status += std::to_string(GPU2D.Win0Coords[1]);
-    status += " y";
-    status += std::to_string(GPU2D.Win0Coords[2]);
-    status += "-";
-    status += std::to_string(GPU2D.Win0Coords[3]);
-    status += " active ";
-    status += FormatHex(GPU2D.Win0Active, 2);
-    status += "; Win1 x";
-    status += std::to_string(GPU2D.Win1Coords[0]);
-    status += "-";
-    status += std::to_string(GPU2D.Win1Coords[1]);
-    status += " y";
-    status += std::to_string(GPU2D.Win1Coords[2]);
-    status += "-";
-    status += std::to_string(GPU2D.Win1Coords[3]);
-    status += " active ";
-    status += FormatHex(GPU2D.Win1Active, 2);
-
-    status += "\n  master brightness: ";
-    status += FormatHex(masterBright, 4);
-    status += " mode ";
-    status += std::to_string((masterBright >> 14) & 0x3u);
-    status += " factor ";
-    status += std::to_string(std::min<u32>(masterBright & 0x1Fu, 16u));
-    status += "\n  capture: enabled ";
-    status += yesNo(GPU.CaptureEnable);
-    status += "; CAPCNT ";
-    status += FormatHex(capCnt, 8);
-    status += "; dst mode ";
-    status += std::to_string(capDstMode);
-    status += "; srcA ";
-    status += std::to_string(capSrcA);
-    status += "; srcB ";
-    status += std::to_string(capSrcB);
-    status += "; dst bank/off ";
-    status += std::to_string(capDstBank);
-    status += "/";
-    status += std::to_string(capDstOffset);
-    status += "; size ";
-    status += std::to_string(capSize);
-    status += "\n  screen routing: swap ";
-    status += yesNo(GPU.ScreenSwap);
-    status += "; this engine final bottom ";
-    status += yesNo(Parent.IsEngineRoutedToFinalBottom(GPU2D.Num));
-}
-
-void GLRenderer2D::AppendWholeSceneBitmapFMVTrace(std::string& status) const
-{
-    auto yesNo = [](bool value) { return value ? "yes" : "no"; };
-    auto appendMask = [&status](u32 mask)
-    {
-        status += FormatHex(mask, 1);
-    };
-    auto appendRange = [&status](u32 start, u32 size)
-    {
-        if (start == 0xFFFFFFFF || size == 0xFFFFFFFF)
-        {
-            status += "none";
-            return;
-        }
-
-        status += FormatHex(start, 6);
-        status += "+";
-        status += FormatHex(size, 6);
-    };
-    auto appendEventMaskList = [&status](const char* label,
-                                         const int* lines,
-                                         const u8* masks,
-                                         u32 count,
-                                         u32 overflow)
-    {
-        status += "\n    ";
-        status += label;
-        status += ": ";
-        if (!count)
-        {
-            status += "none";
-            return;
-        }
-
-        const u32 shown = std::min<u32>(count, kWholeSceneDebugRangeRecordLimit);
-        for (u32 i = 0; i < shown; i++)
-        {
-            if (i)
-                status += ", ";
-            status += "L";
-            status += std::to_string(lines[i]);
-            status += "=";
-            status += FormatHex(masks[i], 1);
-        }
-        if (overflow)
-        {
-            status += ", +";
-            status += std::to_string(overflow);
-            status += " more";
-        }
-    };
-    auto appendLayerRows = [&status](const int firstRows[4], const int lastRows[4])
-    {
-        bool any = false;
-        for (int layer = 0; layer < 4; layer++)
-        {
-            if (firstRows[layer] < 0 || lastRows[layer] <= firstRows[layer])
-                continue;
-
-            if (any)
-                status += ", ";
-            status += "BG";
-            status += std::to_string(layer);
-            status += ":";
-            status += std::to_string(firstRows[layer]);
-            status += "-";
-            status += std::to_string(lastRows[layer]);
-            any = true;
-        }
-        if (!any)
-            status += "none";
-    };
-    auto appendFrameTrace = [&](const char* label, const WholeSceneUpdateDebugTrace& trace)
-    {
-        status += "\n  ";
-        status += label;
-        status += ":";
-        status += "\n    layer dirty events: ";
-        status += std::to_string(trace.LayerDirtyEvents);
-        status += "; mask ";
-        appendMask(trace.LayerDirtyMask);
-        appendEventMaskList("layer dirty lines", trace.LayerDirtyLine,
-                            trace.LayerDirtyEventMask,
-                            trace.LayerDirtyEvents,
-                            trace.LayerDirtyOverflow);
-        status += "\n    state dirty events: ";
-        status += std::to_string(trace.StateDirtyEvents);
-        status += "; reason ";
-        appendMask(trace.StateDirtyReasonMask);
-        status += "; DISPCNT diff ";
-        status += FormatHex(trace.StateDirtyDispCntDiff, 8);
-        status += "; layer diff ";
-        appendMask(trace.StateDirtyLayerEnableDiff);
-        status += "; BGCNT diffs";
-        for (int layer = 0; layer < 4; layer++)
-        {
-            status += " BG";
-            status += std::to_string(layer);
-            status += "=";
-            status += FormatHex(trace.StateDirtyBGCntDiff[layer], 4);
-        }
-        status += "; misc ";
-        appendMask(trace.StateDirtyMiscDiffMask);
-        status += "\n    full-frame unsafe events: ";
-        status += std::to_string(trace.FullFrameUnsafeEvents);
-        status += "; reason ";
-        appendMask(trace.FullFrameUnsafeReasonMask);
-        status += "; lines ";
-        if (trace.FullFrameUnsafeFirstLine >= 0)
-        {
-            status += std::to_string(trace.FullFrameUnsafeFirstLine);
-            status += "-";
-            status += std::to_string(trace.FullFrameUnsafeLastLine);
-        }
-        else
-            status += "none";
-        status += "; layer mask ";
-        appendMask(trace.FullFrameUnsafeLayerMask);
-        status += "; DISPCNT diff ";
-        status += FormatHex(trace.FullFrameUnsafeDispCntDiff, 8);
-        status += "; layer diff ";
-        appendMask(trace.FullFrameUnsafeLayerEnableDiff);
-        status += "; BGCNT diffs";
-        for (int layer = 0; layer < 4; layer++)
-        {
-            status += " BG";
-            status += std::to_string(layer);
-            status += "=";
-            status += FormatHex(trace.FullFrameUnsafeBGCntDiff[layer], 4);
-        }
-        status += "; misc ";
-        appendMask(trace.FullFrameUnsafeMiscDiffMask);
-        status += "\n    dirty reasons: register ";
-        appendMask(trace.RegisterLayerDirtyMask);
-        status += ", VRAM ";
-        appendMask(trace.VRAMLayerDirtyMask);
-        status += ", palette ";
-        appendMask(trace.PaletteLayerDirtyMask);
-        status += ", deferred ";
-        appendMask(trace.DeferredLayerDirtyMask);
-        status += ", inactive/covered deferred ";
-        appendMask(trace.InactiveDeferredLayerDirtyMask);
-        status += "\n    bitmap visibility masks: covered ";
-        appendMask(trace.CoveredBitmapMask);
-        status += ", contributing ";
-        appendMask(trace.ContributingLayerMask);
-        status += ", visible dirty ";
-        appendMask(trace.VisibleBitmapDirtyMask);
-        status += ", visible VRAM dirty ";
-        appendMask(trace.VisibleBitmapVRAMDirtyMask);
-        status += "\n    visible bitmap dirty rows: ";
-        if (trace.VisibleBitmapDirtyFirstRow >= 0)
-        {
-            status += std::to_string(trace.VisibleBitmapDirtyFirstRow);
-            status += "-";
-            status += std::to_string(trace.VisibleBitmapDirtyLastRow);
-        }
-        else
-            status += "none";
-        status += "; per layer ";
-        appendLayerRows(trace.VisibleBitmapLayerFirstRow, trace.VisibleBitmapLayerLastRow);
-        status += "; row-limited prerender ";
-        appendMask(trace.VisibleBitmapRowLimitedPrerenderMask);
-        status += " ";
-        appendLayerRows(trace.VisibleBitmapRowLimitedFirstRow, trace.VisibleBitmapRowLimitedLastRow);
-        status += "; covered dirty deferred ";
-        appendMask(trace.VisibleBitmapCoveredDirtyDeferredMask);
-        status += "; before/current-line ";
-        appendMask(trace.VisibleBitmapDirtyBeforeLineMask);
-        status += "; after/current-line ";
-        appendMask(trace.VisibleBitmapDirtyAfterLineMask);
-        status += "; crosses/current-line ";
-        appendMask(trace.VisibleBitmapDirtyCrossesLineMask);
-
-        status += "\n    BG upload calls: ";
-        status += std::to_string(trace.BGUploadCalls);
-        status += "; ranges ";
-        status += std::to_string(trace.BGUploadRangeCount);
-        status += "; VRAM texture rows ";
-        status += std::to_string(trace.BGUploadRows);
-        if (trace.BGUploadRangeCount)
-        {
-            status += "; row span ";
-            status += std::to_string(trace.BGUploadFirstRow);
-            status += "-";
-            status += std::to_string(trace.BGUploadLastRow);
-        }
-
-        status += "\n    BG upload ranges: ";
-        if (!trace.BGUploadRangeCount)
-            status += "none";
-        else
-        {
-            const u32 shown = std::min<u32>(trace.BGUploadRangeCount, kWholeSceneDebugRangeRecordLimit);
-            for (u32 i = 0; i < shown; i++)
-            {
-                if (i)
-                    status += ", ";
-                status += "L";
-                status += std::to_string(trace.BGUploadLine[i]);
-                status += ":";
-                status += std::to_string(trace.BGUploadStartRow[i]);
-                status += "-";
-                status += std::to_string(trace.BGUploadEndRow[i]);
-            }
-            if (trace.BGUploadRangeOverflow)
-            {
-                status += ", +";
-                status += std::to_string(trace.BGUploadRangeOverflow);
-                status += " more";
-            }
-        }
-
-        status += "\n    layer prerender calls: ";
-        status += std::to_string(trace.LayerPrerenderCalls);
-        status += "; mask ";
-        appendMask(trace.LayerPrerenderMask);
-        status += "; visible bitmap mask ";
-        appendMask(trace.LayerPrerenderBitmapMask);
-        appendEventMaskList("layer prerender lines", trace.LayerPrerenderLine,
-                            trace.LayerPrerenderEventMask,
-                            trace.LayerPrerenderCalls,
-                            trace.LayerPrerenderOverflow);
-
-        status += "\n    partial composite ranges: ";
-        if (!trace.PartialCompositeRangeCount)
-            status += "none";
-        else
-        {
-            const u32 shown = std::min<u32>(trace.PartialCompositeRangeCount, kWholeSceneDebugRangeRecordLimit);
-            for (u32 i = 0; i < shown; i++)
-            {
-                if (i)
-                    status += ", ";
-                status += std::to_string(trace.PartialCompositeStart[i]);
-                status += "-";
-                status += std::to_string(trace.PartialCompositeEnd[i]);
-            }
-            if (trace.PartialCompositeRangeOverflow)
-            {
-                status += ", +";
-                status += std::to_string(trace.PartialCompositeRangeOverflow);
-                status += " more";
-            }
-        }
-    };
-
-    status += "\n\nBitmap/FMV source trace:";
-    status += "\n  visible bitmap BG mask: ";
-    appendMask(VisibleBitmapBGLayerMask());
-    status += "; streaming-bitmap candidate: ";
-    status += yesNo(IsWholeSceneStreamingBitmapFragmentationCandidate());
-    status += "; deferred prerender mask: ";
-    appendMask(DeferredLayerPrerenderDirty);
-
-    for (int layer = 0; layer < 4; layer++)
-    {
-        const auto& cfg = LayerConfig.uBGConfig[layer];
-        const bool enabled = (LayerEnable & (1 << layer)) != 0;
-        const bool bitmapLike = IsBitmapLikeBGLayer(layer);
-        if (!enabled && !bitmapLike)
-            continue;
-
-        status += "\n  BG";
-        status += std::to_string(layer);
-        status += ": enabled ";
-        status += yesNo(enabled);
-        status += "; type ";
-        status += BGLayerTypeName(cfg.Type);
-        status += " (";
-        status += std::to_string(cfg.Type);
-        status += ")";
-        status += "; size ";
-        status += std::to_string(cfg.Size[0]);
-        status += "x";
-        status += std::to_string(cfg.Size[1]);
-        status += "; full-screen bitmap ";
-        status += yesNo(IsFullScreenBitmapBGLayer(layer));
-        status += "; capture-backed ";
-        status += yesNo(cfg.Type >= 7);
-        status += "; BGCNT ";
-        status += FormatHex(BGCnt[layer], 4);
-        status += "; tile/map ";
-        status += FormatHex(cfg.TileOffset, 6);
-        status += "/";
-        status += FormatHex(cfg.MapOffset, 6);
-        status += "; VRAM ranges tile ";
-        appendRange(BGVRAMRange[layer][0], BGVRAMRange[layer][1]);
-        status += " map ";
-        appendRange(BGVRAMRange[layer][2], BGVRAMRange[layer][3]);
-    }
-
-    appendFrameTrace("current frame update trace", WholeSceneCurrentUpdateDebugTrace);
-    appendFrameTrace("previous frame update trace", WholeScenePreviousUpdateDebugTrace);
-}
-
-void GLRenderer2D::AppendWholeSceneTextureStatsTrace(std::string& status) const
-{
-    if (WholeSceneTrace.StrictAffineCandidateValid)
-    {
-        status += "\n\nStrict affine candidate trace:";
-        status += FormatTextureContentStats("StrictAffineCandidateTex", StrictAffineCandidateTex);
-        if (WholeSceneTrace.StrictAffineNativeReferenceValid)
-            status += FormatTextureContentStats("NativeOutputTex", NativeOutputTex);
-        return;
-    }
-
-    if (WholeSceneTrace.Path != WholeSceneRenderPath::FinalNativeUpscale &&
-        WholeSceneTrace.Path != WholeSceneRenderPath::OverlayOperatorUpscale &&
-        WholeSceneTrace.Path != WholeSceneRenderPath::ConservativeHybridUpscale)
-        return;
-
-    status += "\n\n3D content trace:";
-    status += FormatTextureContentStats("Parent.OutputTex3D", Parent.OutputTex3D);
-    if (WholeSceneTrace.Native3DResolveValid)
-    {
-        status += FormatTextureContentStats("NativeDirect3DTex", NativeDirect3DTex);
-        status += FormatTextureContentStats("NativeDirect3DSemanticsTex", NativeDirect3DSemanticsTex);
-        status += FormatTextureContentStats("NativeDirect3DCompositorTex", NativeDirect3DCompositorTex);
-    }
-    if (WholeSceneTrace.NativeExactFinalValid)
-        status += FormatTextureContentStats("NativeExactFinalTex", NativeExactFinalTex);
-    if (WholeSceneTrace.OverlayTrueFinalValid)
-        status += FormatTextureContentStats("NativeOverlayTrueFinalTex", NativeOverlayTrueFinalTex);
-    if (WholeSceneTrace.Path == WholeSceneRenderPath::ConservativeHybridUpscale)
-    {
-        status += FormatTextureContentStats("HybridForegroundTex", HybridForegroundTex);
-        if (WholeSceneScaleHybridForeground2DBase)
-            status += FormatTextureContentStats("Hybrid2DBaseTex", Hybrid2DBaseTex);
-        if (WholeSceneScaleHybridCleanLegacyCandidate)
-            status += FormatTextureContentStats("HybridLegacyCandidateTex", HybridLegacyCandidateTex);
-        status += FormatTextureContentStats("HybridNativeFallbackTex", HybridNativeFallbackTex);
-    }
-}
-
-std::string GLRenderer2D::DescribeWholeSceneScaleState(WholeScene2DDebugReadContext* context) const
-{
-    if (!context)
-        return BuildWholeSceneScaleStateDescription();
-
-    auto& status = context->EngineStatus[GPU2D.Num];
-    if (!status)
-        status = BuildWholeSceneScaleStateDescription();
-    return *status;
-}
-
-std::string GLRenderer2D::BuildWholeSceneScaleStateDescription() const
-{
-    auto withCoreTrace = [this](std::string status)
-    {
-        AppendWholeSceneRenderTrace(status);
-        AppendWholeSceneDisplayStateTrace(status);
-        AppendWholeSceneBitmapFMVTrace(status);
-        return status;
-    };
-
-    if (!WholeSceneScaleRequested)
-        return withCoreTrace("Whole-scene 2D scaling is disabled.");
-
-    switch (WholeSceneScaleState)
-    {
-    case WholeSceneScaleEligibility::ScreenUnavailable:
-        return withCoreTrace("The selected screen is currently unavailable for whole-scene 2D scaling.");
-    case WholeSceneScaleEligibility::EngineANotSupportedYet:
-        return withCoreTrace("The main 2D engine path is not supported for this debug view yet.");
-    case WholeSceneScaleEligibility::MainEngineVRAMDisplay:
-        return withCoreTrace("Main-engine VRAM display mode bypasses the whole-scene 2D path.");
-    case WholeSceneScaleEligibility::MainEngineDisplayFIFO:
-        return withCoreTrace("Display FIFO mode bypasses the whole-scene 2D path.");
-    case WholeSceneScaleEligibility::CaptureActive:
-        return withCoreTrace("Active display capture bypasses the whole-scene 2D path.");
-    case WholeSceneScaleEligibility::CaptureBackedBG:
-        return withCoreTrace("Capture-backed BG layers bypass the whole-scene 2D path.");
-    case WholeSceneScaleEligibility::CaptureBackedOBJ:
-        return withCoreTrace("Capture-backed OBJ layers bypass the whole-scene 2D path.");
-    case WholeSceneScaleEligibility::UnsupportedDisplayMode:
-        return withCoreTrace("The current display mode bypasses the whole-scene 2D path.");
-    case WholeSceneScaleEligibility::Eligible:
-    {
-        std::string status = "Whole-scene 2D scaling is active.";
-        AppendWholeSceneModeStatus(status);
-        AppendWholeSceneRenderTrace(status);
-        AppendWholeSceneDisplayStateTrace(status);
-        AppendWholeSceneBitmapFMVTrace(status);
-        AppendWholeSceneTextureStatsTrace(status);
-        return status;
-    }
-    }
-
-    return withCoreTrace("Whole-scene 2D scaling state is unknown.");
-}
-
-bool GLRenderer2D::ReadWholeSceneDebugView(WholeScene2DDebugView view,
-                                           int& width,
-                                           int& height,
-                                           std::vector<u32>& rgba,
-                                           std::string* status,
-                                           WholeScene2DDebugReadContext* context) const
-{
-    width = 0;
-    height = 0;
-    rgba.clear();
-
-    GLuint texture = 0;
-    GLenum textureTarget = GL_TEXTURE_2D;
-    int textureLayer = -1;
-    GLuint stackRoleMetaTexture = 0;
-    GLuint stackRole3DTexture = 0;
-    GLuint stackRole3DColorTexture = 0;
-    GLuint stackRoleTopColorTexture = 0;
-    bool stackRole3DUsesSemantics = false;
-    bool stackRoleUpscaled = false;
-    bool decodeMeta = false;
-    bool decode3DStackRole = false;
-    bool decodeCoverage = false;
-    bool decodeBGMeta = false;
-    bool decodeOBJFlags = false;
-    bool decodeOBJCoverage = false;
-    bool decodeAlphaCoverage = false;
-    bool decodeSandwichProbe = false;
-    bool decodeStrictAffineDownsampleDifference = false;
-    bool decodeStrictAffineSourceRGBA = false;
-    bool decodeStrictAffineOBJColor = false;
-    bool decodeStrictAffineOBJCoverage = false;
-    int sandwichProbeMode = 0;
-    bool useTextureLevelSize = false;
-    int logicalWidth = 0;
-    int logicalHeight = 0;
-    int logicalX = 0;
-    int logicalY = 0;
-    int selectedAffineOBJ = -1;
-    int nativeLayerDebugLayer = -1;
-
-    switch (view)
-    {
-    case WholeScene2DDebugView::NativeFinal:
-        texture = NativeOutputTex;
-        width = 256;
-        height = 192;
-        break;
-    case WholeScene2DDebugView::NativeExactFinal:
-        if (!WholeSceneTrace.NativeExactFinalValid)
-        {
-            if (status)
-                *status = "The exact native final texture was not generated by the current whole-scene mode this frame.";
-            return false;
-        }
-        texture = NativeExactFinalTex;
-        width = 256;
-        height = 192;
-        break;
-    case WholeScene2DDebugView::Native3DResolve:
-        if (GPU2D.Num != 0)
-        {
-            if (status)
-                *status = "Native 3D resolve is only available for the main screen (A).";
-            return false;
-        }
-        if (!WholeSceneTrace.Native3DResolveValid)
-        {
-            if (status)
-                *status = "The native 3D resolve texture was not generated this frame. It is only used when high-resolution 3D is resolved before final-native or overlay compositing.";
-            return false;
-        }
-        texture = NativeDirect3DTex;
-        width = 256;
-        height = 192;
-        break;
-    case WholeScene2DDebugView::Native3DSemantics:
-        if (GPU2D.Num != 0)
-        {
-            if (status)
-                *status = "Native 3D semantics are only available for the main screen (A).";
-            return false;
-        }
-        if (!WholeSceneTrace.Native3DSemanticsValid)
-        {
-            if (status)
-                *status = "The native 3D semantics texture was not generated this frame. It is only used when high-resolution 3D is resolved before final-native or overlay compositing.";
-            return false;
-        }
-        texture = NativeDirect3DSemanticsTex;
-        width = 256;
-        height = 192;
-        break;
-    case WholeScene2DDebugView::FinalNative3DInput:
-        if (GPU2D.Num != 0)
-        {
-            if (status)
-                *status = "Final-native 3D input is only available for the main screen (A).";
-            return false;
-        }
-        switch (WholeSceneTrace.Native3DSource)
-        {
-        case WholeSceneNative3DSource::NativeRendered:
-            texture = Parent.OutputTex3D;
-            useTextureLevelSize = true;
-            break;
-        case WholeSceneNative3DSource::HighResResolved:
-            texture = NativeDirect3DCompositorTex;
-            width = 256;
-            height = 192;
-            break;
-        case WholeSceneNative3DSource::None:
-        default:
-            if (status)
-                *status = "No native-stage 3D input was generated by the current whole-scene mode this frame.";
-            return false;
-        }
-        break;
-    case WholeScene2DDebugView::NativeTopColor:
-        texture = NativeTopColorTex;
-        width = 256;
-        height = 192;
-        break;
-    case WholeScene2DDebugView::NativeSecondColor:
-        texture = NativeSecondColorTex;
-        width = 256;
-        height = 192;
-        break;
-    case WholeScene2DDebugView::NativeMeta:
-        texture = NativeMetaTex;
-        width = 256;
-        height = 192;
-        decodeMeta = true;
-        break;
-    case WholeScene2DDebugView::NativeBG0Color:
-    case WholeScene2DDebugView::NativeBG1Color:
-    case WholeScene2DDebugView::NativeBG2Color:
-    case WholeScene2DDebugView::NativeBG3Color:
-    case WholeScene2DDebugView::NativeOBJColor:
-    case WholeScene2DDebugView::NativeOBJFlags:
-    case WholeScene2DDebugView::NativeOBJCoverage:
-    {
-        nativeLayerDebugLayer = NativeLayerDebugIndex(view);
-        texture = NativeLayerDebugTex;
-        width = 256;
-        height = 192;
-        decodeOBJFlags = view == WholeScene2DDebugView::NativeOBJFlags;
-        break;
-    }
-    case WholeScene2DDebugView::Native3DStackRole:
-        if (GPU2D.Num != 0)
-        {
-            if (status)
-                *status = "Native 3D stack role is only meaningful for the main screen (A).";
-            return false;
-        }
-        texture = NativeMetaTex;
-        if (WholeSceneTrace.Native3DSemanticsValid)
-        {
-            stackRole3DTexture = NativeDirect3DSemanticsTex;
-            stackRole3DColorTexture = NativeDirect3DCompositorTex;
-            stackRole3DUsesSemantics = true;
-        }
-        else if (WholeSceneTrace.Native3DResolveValid)
-        {
-            stackRole3DTexture = NativeDirect3DTex;
-            stackRole3DColorTexture = NativeDirect3DCompositorTex;
-        }
-        else
-        {
-            stackRole3DTexture = Parent.OutputTex3D;
-            stackRole3DColorTexture = Parent.OutputTex3D;
-        }
-        stackRoleTopColorTexture = NativeTopColorTex;
-        width = 256;
-        height = 192;
-        decode3DStackRole = true;
-        break;
-    case WholeScene2DDebugView::Upscaled3DStackRole:
-        if (GPU2D.Num != 0)
-        {
-            if (status)
-                *status = "Upscaled 3D stack role is only meaningful for the main screen (A).";
-            return false;
-        }
-        texture = UpscaledMetaTex;
-        stackRoleMetaTexture = NativeMetaTex;
-        stackRole3DTexture = Parent.OutputTex3D;
-        stackRole3DColorTexture = Parent.OutputTex3D;
-        stackRoleTopColorTexture = NativeTopColorTex;
-        width = ScreenW;
-        height = ScreenH;
-        decode3DStackRole = true;
-        stackRoleUpscaled = true;
-        break;
-    case WholeScene2DDebugView::UpscaledTopColor:
-        texture = UpscaledTopColorTex;
-        width = ScreenW;
-        height = ScreenH;
-        break;
-    case WholeScene2DDebugView::UpscaledSecondColor:
-        texture = UpscaledSecondColorTex;
-        width = ScreenW;
-        height = ScreenH;
-        break;
-    case WholeScene2DDebugView::UpscaledMeta:
-        texture = UpscaledMetaTex;
-        width = ScreenW;
-        height = ScreenH;
-        decodeMeta = true;
-        break;
-    case WholeScene2DDebugView::UpscaledCoverage:
-        texture = UpscaledCoverageTex;
-        width = ScreenW;
-        height = ScreenH;
-        decodeCoverage = true;
-        break;
-    case WholeScene2DDebugView::HighResBG0Color:
-    case WholeScene2DDebugView::HighResBG1Color:
-    case WholeScene2DDebugView::HighResBG2Color:
-    case WholeScene2DDebugView::HighResBG3Color:
-    {
-        int bg = HighResDebugBGIndex(view);
-        texture = BGLayerTex[bg];
-        useTextureLevelSize = true;
-        logicalWidth = LayerConfig.uBGConfig[bg].Size[0];
-        logicalHeight = LayerConfig.uBGConfig[bg].Size[1];
-        break;
-    }
-    case WholeScene2DDebugView::HighResBG0Meta:
-    case WholeScene2DDebugView::HighResBG1Meta:
-    case WholeScene2DDebugView::HighResBG2Meta:
-    case WholeScene2DDebugView::HighResBG3Meta:
-    {
-        int bg = HighResDebugBGIndex(view);
-        texture = BGLayerMetaTex[bg];
-        useTextureLevelSize = true;
-        logicalWidth = LayerConfig.uBGConfig[bg].Size[0];
-        logicalHeight = LayerConfig.uBGConfig[bg].Size[1];
-        decodeBGMeta = true;
-        break;
-    }
-    case WholeScene2DDebugView::HighResOBJColor:
-        texture = NativeOBJLayerTex;
-        textureTarget = GL_TEXTURE_2D_ARRAY;
-        textureLayer = 0;
-        width = 256;
-        height = 192;
-        break;
-    case WholeScene2DDebugView::HighResOBJFlags:
-        texture = NativeOBJLayerTex;
-        textureTarget = GL_TEXTURE_2D_ARRAY;
-        textureLayer = 1;
-        width = 256;
-        height = 192;
-        decodeOBJFlags = true;
-        break;
-    case WholeScene2DDebugView::HighResOBJCoverage:
-        texture = NativeOBJLayerTex;
-        textureTarget = GL_TEXTURE_2D_ARRAY;
-        textureLayer = 0;
-        width = 256;
-        height = 192;
-        decodeAlphaCoverage = true;
-        break;
-    case WholeScene2DDebugView::StrictAffineCandidate:
-        if (!WholeSceneTrace.StrictAffineCandidateValid)
-        {
-            if (status)
-                *status = "The strict affine candidate was not generated for this frame.";
-            return false;
-        }
-        texture = StrictAffineCandidateTex;
-        width = ScreenW;
-        height = ScreenH;
-        break;
-    case WholeScene2DDebugView::StrictAffineNativeReference:
-        if (!WholeSceneTrace.StrictAffineNativeReferenceValid)
-        {
-            if (status)
-                *status = "The independent native reference was not generated for this frame.";
-            return false;
-        }
-        texture = NativeOutputTex;
-        width = 256;
-        height = 192;
-        break;
-    case WholeScene2DDebugView::StrictAffineDownsampleDifference:
-        if (!WholeSceneTrace.StrictAffineCandidateValid ||
-            !WholeSceneTrace.StrictAffineNativeReferenceValid)
-        {
-            if (status)
-                *status = "The strict affine candidate and independent native reference were not both generated for this frame.";
-            return false;
-        }
-        texture = StrictAffineCandidateTex;
-        width = ScreenW;
-        height = ScreenH;
-        decodeStrictAffineDownsampleDifference = true;
-        break;
-    case WholeScene2DDebugView::StrictAffineEnhancedBG2Source:
-    case WholeScene2DDebugView::StrictAffineEnhancedBG3Source:
-    {
-        const int bg = view == WholeScene2DDebugView::StrictAffineEnhancedBG2Source
-            ? 2
-            : 3;
-        const auto& source = LayerConfig.uBGConfig[bg];
-        // Display the mode that produced this source. Companion text BGs can
-        // use ordinary scaling independently of the affine-source setting.
-        const StrictAffineSourceEnhancementDecision sourceEnhancement =
-            static_cast<StrictAffineSourceEnhancementDecision>(EnhancedBGLayerSourceEnhancement[bg]);
-        const int sourceScale = sourceEnhancement ==
-                StrictAffineSourceEnhancementDecision::Spline36Inline
-            ? (ScaleFactor >= 4 ? 4 : 2)
-            : StrictAffineCachedSourceScale(sourceEnhancement, ScaleFactor);
-        const bool backdropPrecomposed =
-            (WholeSceneTrace.StrictAffineConstantBackdropCompositeBGMask &
-             (1u << bg)) != 0;
-        const u32 backdropColor = backdropPrecomposed
-            ? (bg == 2
-                ? WholeSceneTrace.StrictAffineBG2UnderlayBackdropColor
-                : WholeSceneTrace.StrictAffineBG3UnderlayBackdropColor)
-            : 0;
-        const bool valid =
-            WholeSceneTrace.StrictAffineCandidateValid &&
-            (LayerEnable & (1u << bg)) != 0 &&
-            source.Type <= 3 &&
-            sourceScale > 1 &&
-            IsEnhancedBGLayerCurrent(bg, sourceScale,
-                static_cast<u32>(WholeSceneScaleAlgorithm),
-                backdropPrecomposed, backdropColor, sourceEnhancement);
-        if (!valid)
-        {
-            if (status)
-                *status = "The current frame has no valid enhanced source product for this BG. The view requires the strict affine path, source enhancement, and Spline36, ArtCNN, CuNNy, NNEDI3 or xBRZ. Spline36's debug reconstruction is generated only while auxiliary debug views are active.";
-            return false;
-        }
-        texture = EnhancedBGLayerTex[bg];
-        useTextureLevelSize = true;
-        decodeStrictAffineSourceRGBA = true;
-        break;
-    }
-    case WholeScene2DDebugView::StrictAffineAssembledOBJSourceAtlas:
-        if (!OpaqueOBJAssemblyTex || !WholeSceneExecutionTrace.OrderedOpaqueAssemblyCount)
-        {
-            if (status) *status = "No current compatible normal-source assembly.";
-            return false;
-        }
-        texture = OpaqueOBJAssemblyTex;
-        useTextureLevelSize = true;
-        decodeStrictAffineSourceRGBA = true;
-        break;
-    case WholeScene2DDebugView::NativeOBJSourceAtlas:
-        texture = SpriteTex;
-        useTextureLevelSize = true;
-        decodeStrictAffineSourceRGBA = true;
-        break;
-    case WholeScene2DDebugView::StrictAffineEnhancedOBJSourceAtlas:
-        if (!WholeSceneTrace.StrictAffineCandidateValid || !EnhancedSpriteTex ||
-            (EnhancedOBJSourceValidMask[0] == 0 && EnhancedOBJSourceValidMask[1] == 0))
-        {
-            if (status) *status = "No current enhanced affine sprite source atlas is available.";
-            return false;
-        }
-        texture = EnhancedSpriteTex;
-        useTextureLevelSize = true;
-        decodeStrictAffineSourceRGBA = true;
-        break;
-    case WholeScene2DDebugView::StrictAffineEnhancedOBJSource:
-    {
-        if (!WholeSceneTrace.StrictAffineCandidateValid)
-        {
-            if (status)
-                *status = "No cached enhanced affine-OBJ source was generated for the current strict-affine frame.";
-            return false;
-        }
-
-        for (int sprite = 0; sprite < NumSprites; sprite++)
-        {
-            const auto& source = SpriteConfig.uOAM[sprite];
-            if (source.Rotscale == static_cast<u32>(-1) ||
-                source.Type >= 3 ||
-                IsOrdinaryEquivalentAffineSprite(sprite))
-                continue;
-            if (!IsEnhancedOBJSourceValid(sprite,
-                                          BuildEnhancedOBJSourceKey(sprite)))
-                continue;
-            selectedAffineOBJ = sprite;
-            break;
-        }
-        if (selectedAffineOBJ < 0)
-        {
-            if (status)
-                *status = "No active strict-path affine OBJ has a valid cached source product. This view requires ArtCNN, CuNNy, NNEDI3 or xBRZ affine source enhancement.";
-            return false;
-        }
-
-        const auto& source = SpriteConfig.uOAM[selectedAffineOBJ];
-        const int sourceScale = static_cast<int>(EnhancedSpriteSourceScale);
-        texture = EnhancedSpriteTex;
-        useTextureLevelSize = true;
-        logicalX = (selectedAffineOBJ & 0xF) * 64 * sourceScale;
-        logicalY = (selectedAffineOBJ >> 4) * 64 * sourceScale;
-        logicalX += EnhancedOBJSourceRegions[selectedAffineOBJ][0] * sourceScale;
-        logicalY += EnhancedOBJSourceRegions[selectedAffineOBJ][1] * sourceScale;
-        logicalWidth = source.Size[0] * sourceScale;
-        logicalHeight = source.Size[1] * sourceScale;
-        decodeStrictAffineSourceRGBA = true;
-        break;
-    }
-    case WholeScene2DDebugView::StrictAffineTransformedOBJColor:
-        if (!WholeSceneTrace.StrictAffineCandidateValid ||
-            (!WholeSceneTrace.StrictAffineOrdinaryOBJNativeStack &&
-             !WholeSceneTrace.StrictAffineResolvedOBJMergeExecuted))
-        {
-            if (status)
-                *status = "The separated transformed affine-OBJ layer was not generated for the current frame.";
-            return false;
-        }
-        texture = StrictAffineOBJLayerTex;
-        textureTarget = GL_TEXTURE_2D_ARRAY;
-        textureLayer = 0;
-        width = ScreenW;
-        height = ScreenH;
-        decodeStrictAffineOBJColor = true;
-        break;
-    case WholeScene2DDebugView::StrictAffineTransformedOBJCoverage:
-        if (!WholeSceneTrace.StrictAffineCandidateValid ||
-            (!WholeSceneTrace.StrictAffineOrdinaryOBJNativeStack &&
-             !WholeSceneTrace.StrictAffineResolvedOBJMergeExecuted))
-        {
-            if (status)
-                *status = "The separated transformed affine-OBJ layer was not generated for the current frame.";
-            return false;
-        }
-        texture = StrictAffineOBJLayerTex;
-        textureTarget = GL_TEXTURE_2D_ARRAY;
-        textureLayer = 2;
-        width = ScreenW;
-        height = ScreenH;
-        decodeStrictAffineOBJCoverage = true;
-        break;
-    case WholeScene2DDebugView::StrictAffineOrdinaryOBJBand0Color:
-    case WholeScene2DDebugView::StrictAffineOrdinaryOBJBand0Coverage:
-        if (!OrdinaryOBJBandProductsValid ||
-            OrdinaryOBJBandProducts.Summary.BandCount <= 0)
-        {
-            if (status)
-                *status = "No full-frame, normal-mode ordered ordinary-OBJ band product was generated for the current frame.";
-            return false;
-        }
-        texture = OrdinaryOBJBandLayerTex;
-        textureTarget = GL_TEXTURE_2D_ARRAY;
-        textureLayer =
-            view == WholeScene2DDebugView::StrictAffineOrdinaryOBJBand0Color
-                ? 0 : 2;
-        width = 256;
-        height = 192;
-        decodeOBJCoverage =
-            view == WholeScene2DDebugView::StrictAffineOrdinaryOBJBand0Coverage;
-        break;
-    case WholeScene2DDebugView::StrictAffineOrdinaryOBJBand0Scaled:
-        if (!OrdinaryOBJBandScaledProductsValid ||
-            OrdinaryOBJBandProducts.Summary.BandCount <= 0)
-        {
-            if (status)
-                *status = "No selected-scaler ordered ordinary-OBJ band product was generated for the current frame.";
-            return false;
-        }
-        texture = OrdinaryOBJBandScaledTex;
-        textureTarget = GL_TEXTURE_2D_ARRAY;
-        textureLayer = 0;
-        width = static_cast<int>(OrdinaryOBJBandScaledWidth);
-        height = static_cast<int>(OrdinaryOBJBandScaledHeight);
-        break;
-    case WholeScene2DDebugView::StrictAffineOverlapSemantic:
-    case WholeScene2DDebugView::StrictAffineOverlapUnderlay:
-    case WholeScene2DDebugView::StrictAffineOverlapDecisions:
-    case WholeScene2DDebugView::StrictAffineOverlapSubpixelColor:
-    case WholeScene2DDebugView::StrictAffineOverlapSubpixelFlags:
-    case WholeScene2DDebugView::StrictAffineOverlapSubpixelCoverage:
-    {
-        if (!WholeSceneDebugProducts.AffineOverlap)
-        {
-            if (status)
-                *status = "No full-frame immediate-compositor localized 2x overlap snapshot was produced this frame. Ordered/native-stack paths and partial passes are not represented.";
-            return false;
-        }
-        const int index = static_cast<int>(view) -
-            static_cast<int>(WholeScene2DDebugView::StrictAffineOverlapSemantic);
-        texture = index < 3 ? AffineOverlapDebugTex : AffineOverlapInputDebugTex;
-        textureTarget = GL_TEXTURE_2D_ARRAY;
-        textureLayer = index % 3;
-        width = AffineOverlapDebugWidth * (index < 3 ? 1 : 2);
-        height = AffineOverlapDebugHeight * (index < 3 ? 1 : 2);
-        break;
-    }
-    case WholeScene2DDebugView::StrictAffineResolvedOrdinaryOBJ:
-        if (!ResolvedOrdinaryOBJValid ||
-            !WholeSceneTrace.StrictAffineResolvedOBJOrdinaryProductReady)
-        {
-            if (status)
-                *status = "No unified ordinary-OBJ reconstruction was generated for the current frame.";
-            return false;
-        }
-        texture = ResolvedOrdinaryOBJTex;
-        width = static_cast<int>(ResolvedOrdinaryOBJWidth);
-        height = static_cast<int>(ResolvedOrdinaryOBJHeight);
-        break;
-    case WholeScene2DDebugView::Direct3D:
-        if (GPU2D.Num != 0)
-        {
-            if (status)
-                *status = "Direct 3D is only composited through the main screen (A).";
-            return false;
-        }
-        texture = Parent.OutputTex3D;
-        useTextureLevelSize = true;
-        break;
-    case WholeScene2DDebugView::OverlayOperatorColor:
-        texture = UpscaledExactFinalTex;
-        width = ScreenW;
-        height = ScreenH;
-        break;
-    case WholeScene2DDebugView::OverlayUnderlayWeight:
-        texture = UpscaledOverlayUnderlayWeightTex;
-        width = ScreenW;
-        height = ScreenH;
-        break;
-    case WholeScene2DDebugView::OverlayReconstructedNative:
-        texture = NativeOverlayReconstructedTex;
-        width = 256;
-        height = 192;
-        break;
-    case WholeScene2DDebugView::OverlayReconstructionError:
-        texture = NativeOverlayErrorTex;
-        width = 256;
-        height = 192;
-        break;
-    case WholeScene2DDebugView::OverlayValidityConfidence:
-        texture = NativeOverlayConfidenceTex;
-        width = 256;
-        height = 192;
-        break;
-    case WholeScene2DDebugView::OverlayOwnershipReason:
-        texture = UpscaledOverlayOwnershipTex;
-        width = ScreenW;
-        height = ScreenH;
-        break;
-    case WholeScene2DDebugView::HybridSelector:
-        if ((WholeSceneTrace.Path != WholeSceneRenderPath::ConservativeHybridUpscale ||
-             !WholeScenePlan.Selector.EffectiveConservativeHybrid) &&
-            WholeSceneTrace.Path != WholeSceneRenderPath::StrictAffineHighRes)
-        {
-            if (status)
-                *status = "Selector debug requires an active conservative hybrid selector or strict high-resolution affine mode.";
-            return false;
-        }
-        texture = HybridSelectorTex;
-        width = ScreenW;
-        height = ScreenH;
-        break;
-    case WholeScene2DDebugView::HybridCoverageMiss:
-        if (WholeSceneTrace.Path != WholeSceneRenderPath::ConservativeHybridUpscale ||
-            !WholeScenePlan.Selector.EffectiveConservativeHybrid)
-        {
-            if (status)
-                *status = "Hybrid coverage miss debug requires an active conservative hybrid selector.";
-            return false;
-        }
-        texture = HybridCoverageMissTex;
-        width = ScreenW;
-        height = ScreenH;
-        break;
-    case WholeScene2DDebugView::HybridForegroundAlpha:
-        if ((WholeSceneTrace.Path != WholeSceneRenderPath::ConservativeHybridUpscale ||
-             !WholeScenePlan.Selector.EffectiveConservativeHybrid) &&
-            WholeSceneTrace.Path != WholeSceneRenderPath::StrictAffineHighRes)
-        {
-            if (status)
-                *status = "Foreground/coverage debug requires an active conservative hybrid selector or strict high-resolution affine mode.";
-            return false;
-        }
-        texture = HybridForegroundAlphaTex;
-        width = ScreenW;
-        height = ScreenH;
-        break;
-    case WholeScene2DDebugView::HybridFinalSource:
-        if (WholeSceneTrace.Path != WholeSceneRenderPath::ConservativeHybridUpscale ||
-            !WholeScenePlan.Selector.EffectiveConservativeHybrid)
-        {
-            if (status)
-                *status = "Hybrid final source debug requires an active conservative hybrid selector.";
-            return false;
-        }
-        texture = HybridFinalSourceTex;
-        width = ScreenW;
-        height = ScreenH;
-        break;
-    case WholeScene2DDebugView::SandwichLower2D:
-    case WholeScene2DDebugView::SandwichUpper2D:
-    case WholeScene2DDebugView::SandwichEligibility:
-        if (GPU2D.Num != 0)
-        {
-            if (status)
-                *status = "Sandwich probe debug is only meaningful for the main screen (A).";
-            return false;
-        }
-        texture = UpscaledMetaTex;
-        width = ScreenW;
-        height = ScreenH;
-        decodeSandwichProbe = true;
-        sandwichProbeMode = (view == WholeScene2DDebugView::SandwichUpper2D) ? 1 :
-                            (view == WholeScene2DDebugView::SandwichEligibility) ? 2 : 0;
-        break;
-    case WholeScene2DDebugView::OverlayEnhancedUnderlay:
-        if (GPU2D.Num != 0)
-        {
-            if (status)
-                *status = "The enhanced underlay is only available for the main screen (A).";
-            return false;
-        }
-        texture = Parent.OutputTex3D;
-        useTextureLevelSize = true;
-        break;
-    case WholeScene2DDebugView::OverlayTrueNativeFinal:
-        if (!WholeSceneTrace.OverlayTrueFinalValid)
-        {
-            if (status)
-                *status = "The overlay true native final texture was not generated this frame.";
-            return false;
-        }
-        texture = NativeOverlayTrueFinalTex;
-        width = 256;
-        height = 192;
-        break;
-    case WholeScene2DDebugView::OverlayFinalResult:
-        texture = OutputTex;
-        width = ScreenW;
-        height = ScreenH;
-        break;
-    case WholeScene2DDebugView::FinalTop:
-    case WholeScene2DDebugView::FinalBottom:
-    case WholeScene2DDebugView::MainVRAMDisplayRaw:
-        if (status)
-            *status = "Final physical and main VRAM display views are read after the GL final pass.";
-        return false;
-    }
-
-    const bool requiresWholeScene = view != WholeScene2DDebugView::Direct3D;
-    const bool highResDebugView = IsHighResDebugView(view);
-    const bool nativeLayerDebugView = IsNativeLayerDebugView(view);
-    const bool overlayDebugView = IsOverlayDebugView(view);
-    if (requiresWholeScene && !CanUseWholeSceneScalePath())
-    {
-        if (status)
-            *status = DescribeWholeSceneScaleState(context);
-        return false;
-    }
-
-    if (highResDebugView && !CanUseWholeSceneHighResPath())
-    {
-        if (status)
-            *status = "High-resolution compositor debug views require high-resolution compositor mode.";
-        return false;
-    }
-
-    if (overlayDebugView && !CanUseWholeSceneOverlayOperatorPath())
-    {
-        if (status)
-            *status = "Overlay operator debug views require presentation overlay upscale mode.";
-        return false;
-    }
-
-    if (IsAuxiliaryWholeSceneDebugView(view) &&
-        !WholeSceneDebugViewsActive.load(std::memory_order_relaxed))
-    {
-        if (status)
-            *status = "This auxiliary debug view is generated only while the whole-scene debug dialog is active.";
-        return false;
-    }
-
-    bool diagnosticProduced = true;
-    switch (view)
-    {
-    case WholeScene2DDebugView::OverlayReconstructedNative:
-    case WholeScene2DDebugView::OverlayReconstructionError:
-    case WholeScene2DDebugView::OverlayValidityConfidence:
-        diagnosticProduced = WholeSceneDebugProducts.OverlayNative;
-        break;
-    case WholeScene2DDebugView::OverlayUnderlayWeight:
-    case WholeScene2DDebugView::OverlayOwnershipReason:
-        diagnosticProduced = WholeSceneDebugProducts.OverlayScaled;
-        break;
-    case WholeScene2DDebugView::HybridSelector:
-        diagnosticProduced = WholeSceneDebugProducts.HybridSelector;
-        break;
-    case WholeScene2DDebugView::HybridCoverageMiss:
-        diagnosticProduced = WholeSceneDebugProducts.HybridCoverageMiss;
-        break;
-    case WholeScene2DDebugView::HybridForegroundAlpha:
-        diagnosticProduced = WholeSceneDebugProducts.HybridForegroundAlpha;
-        break;
-    case WholeScene2DDebugView::HybridFinalSource:
-        diagnosticProduced = WholeSceneDebugProducts.HybridFinalSource;
-        break;
-    default:
-        break;
-    }
-    if (!diagnosticProduced)
-    {
-        if (status)
-            *status = "This diagnostic was not generated in full for the current frame; "
-                      "the selected rendering path may not produce it, or capture/settings "
-                      "changed since the last frame.";
-        return false;
-    }
-
-    if (!highResDebugView && requiresWholeScene && CanUseWholeSceneHighResPath())
-    {
-        if (status)
-            *status = "High-resolution compositor mode does not generate native-stack/upscaled debug textures.";
-        return false;
-    }
-
-    if (nativeLayerDebugLayer >= 0)
-        RenderNativeLayerDebugView(nativeLayerDebugLayer);
-
-    if (!texture)
-    {
-        if (status)
-            *status = "The selected debug texture is not currently available.";
-        return false;
-    }
-
-    GLint prevActiveTexture = GL_TEXTURE0;
-    GLint prevTextureBinding2D = 0;
-    GLint prevTextureBinding2DArray = 0;
-    GLint prevPackAlignment = 4;
-    glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTexture);
-    glActiveTexture(GL_TEXTURE0);
-    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTextureBinding2D);
-    glGetIntegerv(GL_TEXTURE_BINDING_2D_ARRAY, &prevTextureBinding2DArray);
-    glGetIntegerv(GL_PACK_ALIGNMENT, &prevPackAlignment);
-
-    glBindTexture(textureTarget, texture);
-
-    auto restoreReadbackState = [&]()
-    {
-        glPixelStorei(GL_PACK_ALIGNMENT, prevPackAlignment);
-        glBindTexture(GL_TEXTURE_2D, prevTextureBinding2D);
-        glBindTexture(GL_TEXTURE_2D_ARRAY, prevTextureBinding2DArray);
-        glActiveTexture(prevActiveTexture);
-    };
-
-    GLint textureWidth = 0;
-    GLint textureHeight = 0;
-    GLint textureDepth = 1;
-    glGetTexLevelParameteriv(textureTarget, 0, GL_TEXTURE_WIDTH, &textureWidth);
-    glGetTexLevelParameteriv(textureTarget, 0, GL_TEXTURE_HEIGHT, &textureHeight);
-    if (textureTarget == GL_TEXTURE_2D_ARRAY)
-        glGetTexLevelParameteriv(textureTarget, 0, GL_TEXTURE_DEPTH, &textureDepth);
-    if (textureWidth <= 0 || textureHeight <= 0)
-    {
-        restoreReadbackState();
-
-        if (status)
-            *status = "The selected debug texture is not readable in the current GL context.";
-        return false;
-    }
-
-    if (useTextureLevelSize)
-    {
-        width = textureWidth;
-        height = textureHeight;
-    }
-    else if (width > textureWidth || height > textureHeight)
-    {
-        restoreReadbackState();
-
-        if (status)
-            *status = "The selected debug texture is smaller than the expected debug view.";
-        return false;
-    }
-
-    if (width <= 0 || height <= 0)
-    {
-        restoreReadbackState();
-
-        if (status)
-            *status = "The selected debug texture has no readable image.";
-        return false;
-    }
-
-    if (textureTarget == GL_TEXTURE_2D_ARRAY &&
-        (textureDepth <= 0 || textureLayer < 0 || textureLayer >= textureDepth))
-    {
-        restoreReadbackState();
-
-        if (status)
-            *status = "The selected debug array layer is outside the readable texture depth.";
-        return false;
-    }
-
-    rgba.resize(width * height);
-
-    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    if (!OpenGL::ClearErrors())
-    {
-        restoreReadbackState();
-
-        if (status)
-            *status = "Failed to clear stale OpenGL errors before debug readback.";
-        return false;
-    }
-    if (textureTarget == GL_TEXTURE_2D_ARRAY)
-    {
-        // A view consumes one layer. Reading the entire array for every view
-        // multiplied transfers and temporary memory by the array depth.
-        GLint previousReadFB = 0;
-        GLuint readFB = 0;
-        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previousReadFB);
-        glGenFramebuffers(1, &readFB);
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, readFB);
-        glFramebufferTextureLayer(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-                                  texture, 0, textureLayer);
-        glReadBuffer(GL_COLOR_ATTACHMENT0);
-        const bool complete = glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
-        if (complete)
-            glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, previousReadFB);
-        glDeleteFramebuffers(1, &readFB);
-        if (!complete)
-        {
-            restoreReadbackState();
-            if (status) *status = "The selected debug array layer is not framebuffer-readable.";
-            return false;
-        }
-    }
-    else
-        glGetTexImage(textureTarget, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
-    const GLenum readbackError = glGetError();
-    if (readbackError != GL_NO_ERROR)
-    {
-        restoreReadbackState();
-
-        if (status)
-        {
-            char buffer[96];
-            std::snprintf(buffer, sizeof(buffer),
-                          "Failed to read the selected debug texture (GL error 0x%04X).",
-                          static_cast<unsigned int>(readbackError));
-            *status = buffer;
-        }
-        return false;
-    }
-
-    std::vector<u32> stackRole3DRGBA;
-    int stackRole3DWidth = 0;
-    int stackRole3DHeight = 0;
-    std::vector<u32> stackRole3DColorRGBA;
-    int stackRole3DColorWidth = 0;
-    int stackRole3DColorHeight = 0;
-    std::vector<u32> stackRoleTopColorRGBA;
-    int stackRoleTopColorWidth = 0;
-    int stackRoleTopColorHeight = 0;
-    std::vector<u32> stackRoleMetaRGBA;
-    int stackRoleMetaWidth = 0;
-    int stackRoleMetaHeight = 0;
-    std::vector<u32> sandwichTopRGBA;
-    std::vector<u32> sandwich2DBaseRGBA;
-    std::vector<u32> sandwichNativeMetaRGBA;
-    std::vector<u32> sandwichDirect3DRGBA;
-    std::vector<u32> strictAffineNativeRGBA;
-    int sandwich2DBaseWidth = 0;
-    int sandwich2DBaseHeight = 0;
-    int sandwichNativeMetaWidth = 0;
-    int sandwichNativeMetaHeight = 0;
-    int sandwichDirect3DWidth = 0;
-    int sandwichDirect3DHeight = 0;
-    int strictAffineNativeWidth = 0;
-    int strictAffineNativeHeight = 0;
-
-    auto readTexture2D = [](GLuint sourceTexture,
-                            std::vector<u32>& outRGBA,
-                            int& outWidth,
-                            int& outHeight) -> bool
-    {
-        outRGBA.clear();
-        outWidth = 0;
-        outHeight = 0;
-        if (!sourceTexture)
-            return false;
-
-        glBindTexture(GL_TEXTURE_2D, sourceTexture);
-        glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &outWidth);
-        glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &outHeight);
-        if (outWidth <= 0 || outHeight <= 0)
-            return false;
-
-        outRGBA.resize(outWidth * outHeight);
-        glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, outRGBA.data());
-        return true;
-    };
-
-    if (decodeSandwichProbe)
-    {
-        int sandwichTopWidth = 0;
-        int sandwichTopHeight = 0;
-        readTexture2D(UpscaledTopColorTex, sandwichTopRGBA, sandwichTopWidth, sandwichTopHeight);
-        readTexture2D(Hybrid2DBaseTex, sandwich2DBaseRGBA, sandwich2DBaseWidth, sandwich2DBaseHeight);
-        readTexture2D(NativeMetaTex, sandwichNativeMetaRGBA, sandwichNativeMetaWidth, sandwichNativeMetaHeight);
-        readTexture2D(Parent.OutputTex3D, sandwichDirect3DRGBA, sandwichDirect3DWidth, sandwichDirect3DHeight);
-
-        if (sandwichTopWidth != width || sandwichTopHeight != height)
-            sandwichTopRGBA.clear();
-        if (sandwich2DBaseWidth != width || sandwich2DBaseHeight != height)
-            sandwich2DBaseRGBA.clear();
-    }
-
-    if (decodeStrictAffineDownsampleDifference)
-        readTexture2D(NativeOutputTex,
-                      strictAffineNativeRGBA,
-                      strictAffineNativeWidth,
-                      strictAffineNativeHeight);
-
-    if (decode3DStackRole && stackRoleMetaTexture)
-    {
-        glBindTexture(GL_TEXTURE_2D, stackRoleMetaTexture);
-        glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &stackRoleMetaWidth);
-        glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &stackRoleMetaHeight);
-        if (stackRoleMetaWidth > 0 && stackRoleMetaHeight > 0)
-        {
-            stackRoleMetaRGBA.resize(stackRoleMetaWidth * stackRoleMetaHeight);
-            glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, stackRoleMetaRGBA.data());
-        }
-    }
-    if (decode3DStackRole && stackRole3DColorTexture)
-    {
-        glBindTexture(GL_TEXTURE_2D, stackRole3DColorTexture);
-        glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &stackRole3DColorWidth);
-        glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &stackRole3DColorHeight);
-        if (stackRole3DColorWidth > 0 && stackRole3DColorHeight > 0)
-        {
-            stackRole3DColorRGBA.resize(stackRole3DColorWidth * stackRole3DColorHeight);
-            glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, stackRole3DColorRGBA.data());
-        }
-    }
-    if (decode3DStackRole && stackRoleTopColorTexture)
-    {
-        glBindTexture(GL_TEXTURE_2D, stackRoleTopColorTexture);
-        glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &stackRoleTopColorWidth);
-        glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &stackRoleTopColorHeight);
-        if (stackRoleTopColorWidth > 0 && stackRoleTopColorHeight > 0)
-        {
-            stackRoleTopColorRGBA.resize(stackRoleTopColorWidth * stackRoleTopColorHeight);
-            glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, stackRoleTopColorRGBA.data());
-        }
-    }
-    if (decode3DStackRole && stackRole3DTexture)
-    {
-        glBindTexture(GL_TEXTURE_2D, stackRole3DTexture);
-        glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &stackRole3DWidth);
-        glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &stackRole3DHeight);
-        if (stackRole3DWidth > 0 && stackRole3DHeight > 0)
-        {
-            stackRole3DRGBA.resize(stackRole3DWidth * stackRole3DHeight);
-            glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, stackRole3DRGBA.data());
-        }
-    }
-
-    restoreReadbackState();
-
-    if (decodeStrictAffineDownsampleDifference)
-    {
-        if (strictAffineNativeWidth != 256 || strictAffineNativeHeight != 192 ||
-            width % 256 != 0 || height % 192 != 0 ||
-            width / 256 != height / 192)
-        {
-            if (status)
-                *status = "Strict affine paired comparison requires integer, equal-axis scaling and a 256x192 native reference.";
-            return false;
-        }
-
-        const int comparisonScale = width / 256;
-        std::vector<u32> difference(256 * 192);
-        for (int nativeY = 0; nativeY < 192; nativeY++)
-        {
-            for (int nativeX = 0; nativeX < 256; nativeX++)
-            {
-                unsigned int sums[3] = {};
-                for (int dy = 0; dy < comparisonScale; dy++)
-                {
-                    for (int dx = 0; dx < comparisonScale; dx++)
-                    {
-                        const u32 pixel = rgba[
-                            (nativeY * comparisonScale + dy) * width +
-                            nativeX * comparisonScale + dx];
-                        const u8* channel = reinterpret_cast<const u8*>(&pixel);
-                        sums[0] += channel[0];
-                        sums[1] += channel[1];
-                        sums[2] += channel[2];
-                    }
-                }
-
-                const unsigned int samples =
-                    static_cast<unsigned int>(comparisonScale * comparisonScale);
-                const u8* native = reinterpret_cast<const u8*>(
-                    &strictAffineNativeRGBA[nativeY * 256 + nativeX]);
-                u8* out = reinterpret_cast<u8*>(
-                    &difference[nativeY * 256 + nativeX]);
-                for (int channel = 0; channel < 3; channel++)
-                {
-                    const int downsampled =
-                        static_cast<int>((sums[channel] + samples / 2) / samples);
-                    out[channel] = static_cast<u8>(
-                        std::abs(downsampled - native[channel]));
-                }
-                out[3] = 255;
-            }
-        }
-        rgba = std::move(difference);
-        width = 256;
-        height = 192;
-    }
-
-    if (logicalWidth > 0 && logicalHeight > 0 &&
-        logicalX >= 0 && logicalY >= 0 &&
-        logicalX + logicalWidth <= width &&
-        logicalY + logicalHeight <= height &&
-        (logicalX != 0 || logicalY != 0 ||
-         logicalWidth != width || logicalHeight != height))
-    {
-        std::vector<u32> cropped(logicalWidth * logicalHeight);
-        for (int y = 0; y < logicalHeight; y++)
-            std::copy_n(rgba.begin() + (logicalY + y) * width + logicalX,
-                        logicalWidth,
-                        cropped.begin() + y * logicalWidth);
-
-        rgba = std::move(cropped);
-        width = logicalWidth;
-        height = logicalHeight;
-    }
-
-    if (decodeStrictAffineSourceRGBA)
-    {
-        if (view == WholeScene2DDebugView::NativeOBJSourceAtlas ||
-            view == WholeScene2DDebugView::StrictAffineEnhancedOBJSourceAtlas)
-        {
-            // The GPU atlas retains unused storage. Hide it only in the debug
-            // readback so stale slots cannot be mistaken for current sources.
-            const bool enhanced =
-                view == WholeScene2DDebugView::StrictAffineEnhancedOBJSourceAtlas;
-            const int sourceScale = enhanced ? static_cast<int>(EnhancedSpriteSourceScale) : 1;
-            const int slotSize = 64 * sourceScale;
-            for (int slot = 0; slot < 128; slot++)
-            {
-                int sourceWidth = 0, sourceHeight = 0;
-                if (slot < NumSprites && SpriteConfig.uOAM[slot].Type < 3 &&
-                    (!enhanced || IsEnhancedOBJSourceValid(slot, BuildEnhancedOBJSourceKey(slot))))
-                {
-                    sourceWidth = SpriteConfig.uOAM[slot].Size[0];
-                    sourceHeight = SpriteConfig.uOAM[slot].Size[1];
-                    // Connected members each store the complete joined source,
-                    // including the neighboring member's reconstruction context.
-                    if (enhanced && EnhancedOBJSourceRegions[slot][2] > 0)
-                    {
-                        sourceWidth = EnhancedOBJSourceRegions[slot][2];
-                        sourceHeight = EnhancedOBJSourceRegions[slot][3];
-                    }
-                }
-                sourceWidth = std::clamp(sourceWidth, 0, 64) * sourceScale;
-                sourceHeight = std::clamp(sourceHeight, 0, 64) * sourceScale;
-                const int x0 = (slot & 15) * slotSize;
-                const int y0 = (slot >> 4) * slotSize;
-                for (int y = y0; y < std::min(y0 + slotSize, height); y++)
-                {
-                    const int firstUnusedX = x0 + (y - y0 < sourceHeight ? sourceWidth : 0);
-                    const int endX = std::min(x0 + slotSize, width);
-                    if (firstUnusedX < endX)
-                        std::fill(rgba.begin() + y * width + firstUnusedX,
-                                  rgba.begin() + y * width + endX, 0u);
-                }
-            }
-        }
-        std::vector<u32> rgbAndAlpha(width * 2 * height);
-        for (int y = 0; y < height; y++)
-        {
-            for (int x = 0; x < width; x++)
-            {
-                const u32 sourcePixel = rgba[y * width + x];
-                const u8* source = reinterpret_cast<const u8*>(&sourcePixel);
-
-                u32& rgbPixel = rgbAndAlpha[y * width * 2 + x];
-                u8* rgb = reinterpret_cast<u8*>(&rgbPixel);
-                rgb[0] = source[0];
-                rgb[1] = source[1];
-                rgb[2] = source[2];
-                rgb[3] = 255;
-
-                u32& alphaPixel = rgbAndAlpha[y * width * 2 + width + x];
-                u8* alpha = reinterpret_cast<u8*>(&alphaPixel);
-                alpha[0] = source[3];
-                alpha[1] = source[3];
-                alpha[2] = source[3];
-                alpha[3] = 255;
-            }
-        }
-        rgba = std::move(rgbAndAlpha);
-        width *= 2;
-    }
-
-    if (decodeStrictAffineOBJColor)
-    {
-        for (u32& pixel : rgba)
-            reinterpret_cast<u8*>(&pixel)[3] = 255;
-    }
-
-    if (decodeAlphaCoverage)
-    {
-        for (u32& pixel : rgba)
-        {
-            u8* chan = reinterpret_cast<u8*>(&pixel);
-            const u8 coverage = chan[3];
-            chan[0] = coverage;
-            chan[1] = coverage;
-            chan[2] = coverage;
-            chan[3] = 255;
-        }
-    }
-    else if (decodeOBJCoverage)
-    {
-        for (u32& pixel : rgba)
-        {
-            u8* chan = reinterpret_cast<u8*>(&pixel);
-            const u8 coverage = chan[0];
-            chan[0] = coverage;
-            chan[1] = coverage;
-            chan[2] = coverage;
-            chan[3] = 255;
-        }
-    }
-    else if (decodeStrictAffineOBJCoverage)
-    {
-        for (u32& pixel : rgba)
-        {
-            u8* chan = reinterpret_cast<u8*>(&pixel);
-            const u8 sourceCoverage = chan[0];
-            const u8 affinePresence = chan[1] ? 255 : 0;
-            chan[0] = sourceCoverage;
-            chan[1] = affinePresence;
-            chan[2] = 0;
-            chan[3] = 255;
-        }
-    }
-    else if (decodeOBJFlags)
-    {
-        for (u32& pixel : rgba)
-        {
-            u8* chan = reinterpret_cast<u8*>(&pixel);
-            const u8 mode = chan[0];
-            const u8 mosaic = chan[1];
-            const u8 objWindow = chan[2];
-            const u8 priority = chan[3];
-            chan[0] = mode == 1 ? 255 : (mode == 2 ? 180 : 0);
-            chan[1] = mosaic ? 255 : static_cast<u8>(priority * 64);
-            chan[2] = objWindow ? 255 : static_cast<u8>((3 - std::min<int>(priority, 3)) * 64);
-            chan[3] = 255;
-        }
-    }
-    else if (decodeBGMeta)
-    {
-        for (u32& pixel : rgba)
-        {
-            u8* chan = reinterpret_cast<u8*>(&pixel);
-            const int sourceType = chan[0];
-            const int sourceID = chan[1] | (chan[2] << 8) | (chan[3] << 16);
-            const DebugRGB color = BGMetaDebugColorCPU(sourceType, sourceID);
-            chan[0] = color.r;
-            chan[1] = color.g;
-            chan[2] = color.b;
-            chan[3] = 255;
-        }
-    }
-    else if (decodeCoverage)
-    {
-        for (u32& pixel : rgba)
-        {
-            u8* chan = reinterpret_cast<u8*>(&pixel);
-            const u8 topCoverage = chan[0];
-            const u8 secondCoverage = chan[1];
-            chan[0] = topCoverage;
-            chan[1] = secondCoverage;
-            chan[2] = 0;
-            chan[3] = 255;
-        }
-    }
-    else if (decodeSandwichProbe)
-    {
-        if (sandwichNativeMetaRGBA.empty() || sandwichDirect3DRGBA.empty())
-        {
-            if (status)
-                *status = "Sandwich probe inputs were not available for this frame.";
-            return false;
-        }
-
-        if (sandwichProbeMode == 0 && sandwich2DBaseRGBA.empty())
-        {
-            if (status)
-                *status = "Sandwich lower 2D candidate requires the hybrid foreground-boundary 2D base texture.";
-            return false;
-        }
-
-        if (sandwichProbeMode == 1 && sandwichTopRGBA.empty())
-        {
-            if (status)
-                *status = "Sandwich upper 2D candidate requires the upscaled top 2D texture.";
-            return false;
-        }
-
-        const int direct3DPrio = (LayerEnable & (1 << 0)) ? (BGCnt[0] & 0x3) : -1;
-        const bool direct3DDisplayEnabled = !GPU2D.Num && ((DispCnt & (1u << 3)) != 0) && (direct3DPrio >= 0);
-        const int direct3DMask = 1 << 0;
-        const int blendEffect = (BlendCnt >> 6) & 0x3;
-
-        int countEligibleForeground = 0;
-        int countEligibleUpper2D = 0;
-        int countNoDirect3D = 0;
-        int countDirect3DAbsent = 0;
-        int countHidden = 0;
-        int countNativeEffect = 0;
-        int countEffectBlocked = 0;
-
-        auto nativeMetaAt = [&](int x, int y) -> u32
-        {
-            const int sampleX = std::min<int>(
-                sandwichNativeMetaWidth - 1,
-                std::max<int>(0, (x * sandwichNativeMetaWidth) / std::max<int>(width, 1)));
-            const int sampleY = std::min<int>(
-                sandwichNativeMetaHeight - 1,
-                std::max<int>(0, (y * sandwichNativeMetaHeight) / std::max<int>(height, 1)));
-            return sandwichNativeMetaRGBA[sampleY * sandwichNativeMetaWidth + sampleX];
-        };
-
-        auto direct3DPresentAt = [&](int x, int y) -> bool
-        {
-            const int line = std::min<int>(191, std::max<int>(0, (y * 192) / std::max<int>(height, 1)));
-            const int direct3DScale = std::max<int>(1, width / 256);
-            const int directX = x + (ScanlineConfig.uScanline[line].BGOffset[0][0] * direct3DScale);
-            const int directY = y;
-            if (directX < 0 || directX >= width || directY < 0 || directY >= height)
-                return false;
-
-            const int sampleX = std::min<int>(
-                sandwichDirect3DWidth - 1,
-                std::max<int>(0, ((directX * 2 + 1) * sandwichDirect3DWidth) / std::max<int>(width * 2, 1)));
-            const int sampleY = std::min<int>(
-                sandwichDirect3DHeight - 1,
-                std::max<int>(0, ((directY * 2 + 1) * sandwichDirect3DHeight) / std::max<int>(height * 2, 1)));
-            const u32 directPixel = sandwichDirect3DRGBA[sampleY * sandwichDirect3DWidth + sampleX];
-            const u8* directChan = reinterpret_cast<const u8*>(&directPixel);
-            return directChan[3] != 0;
-        };
-
-        auto writeDebugColor = [](u32& pixel, DebugRGB color)
-        {
-            u8* chan = reinterpret_cast<u8*>(&pixel);
-            chan[0] = color.r;
-            chan[1] = color.g;
-            chan[2] = color.b;
-            chan[3] = 255;
-        };
-
-        auto clearPixel = [](u32& pixel)
-        {
-            u8* chan = reinterpret_cast<u8*>(&pixel);
-            chan[0] = 0;
-            chan[1] = 0;
-            chan[2] = 0;
-            chan[3] = 255;
-        };
-
-        for (int y = 0; y < height; y++)
-        {
-            for (int x = 0; x < width; x++)
-            {
-                u32& pixel = rgba[y * width + x];
-                const u32 metaPixel = nativeMetaAt(x, y);
-                const u8* metaChan = reinterpret_cast<const u8*>(&metaPixel);
-                const int sourceMask1 = metaChan[0];
-                const int sourceMask2 = metaChan[1];
-                const int packedInfo = metaChan[2];
-                const int packedFlags = metaChan[3];
-                const int sourcePrio1 = (packedInfo >> 2) & 0x7;
-                const int sourcePrio2 = (packedInfo >> 5) & 0x7;
-                const int nativeEffect = (packedFlags >> 2) & 0x7;
-                const bool bg0Allowed = (packedFlags & 0x1) != 0;
-                const bool blendAllowed = (packedFlags & 0x2) != 0;
-                const bool direct3DEnabled = direct3DDisplayEnabled && bg0Allowed;
-                const bool direct3DPresent = direct3DEnabled && direct3DPresentAt(x, y);
-                const bool direct3DTop = direct3DPresent &&
-                    IsInFrontCPU(direct3DPrio, direct3DMask, sourcePrio1, sourceMask1);
-                const bool direct3DSecond = direct3DPresent && !direct3DTop &&
-                    IsInFrontCPU(direct3DPrio, direct3DMask, sourcePrio2, sourceMask2);
-
-                int stackMask1 = sourceMask1;
-                int stackMask2 = sourceMask2;
-                int stackSpecialType = packedInfo & 0x3;
-                if (direct3DTop)
-                {
-                    stackMask2 = stackMask1;
-                    stackMask1 = direct3DMask;
-                    stackSpecialType = 1;
-                }
-                else if (direct3DSecond)
-                {
-                    stackMask2 = direct3DMask;
-                }
-
-                const DebugStackEffectInfo effectInfo = ResolveStackEffectInfoCPU(
-                    BlendCnt,
-                    blendEffect,
-                    blendAllowed,
-                    stackSpecialType,
-                    stackMask1,
-                    stackMask2,
-                    {0, 0, 0, 0x1F},
-                    EVA,
-                    EVB,
-                    EVY);
-                const bool direct3DEffectAllowed =
-                    effectInfo.effect == 0 ||
-                    (direct3DTop && (effectInfo.effect == 2 ||
-                                     effectInfo.effect == 3 ||
-                                     effectInfo.effect == 4));
-                const bool eligible =
-                    direct3DPresent &&
-                    (direct3DTop || direct3DSecond) &&
-                    nativeEffect == 0 &&
-                    direct3DEffectAllowed;
-
-                if (sandwichProbeMode == 0)
-                {
-                    if (eligible && direct3DTop)
-                        pixel = sandwich2DBaseRGBA[y * width + x];
-                    else
-                        clearPixel(pixel);
-                    continue;
-                }
-
-                if (sandwichProbeMode == 1)
-                {
-                    if (eligible && direct3DSecond)
-                        pixel = sandwichTopRGBA[y * width + x];
-                    else
-                        clearPixel(pixel);
-                    continue;
-                }
-
-                if (!direct3DEnabled)
-                {
-                    writeDebugColor(pixel, {70, 70, 70});
-                    countNoDirect3D++;
-                }
-                else if (!direct3DPresent)
-                {
-                    writeDebugColor(pixel, {24, 64, 160});
-                    countDirect3DAbsent++;
-                }
-                else if (nativeEffect != 0)
-                {
-                    writeDebugColor(pixel, {255, 220, 0});
-                    countNativeEffect++;
-                }
-                else if (!direct3DEffectAllowed)
-                {
-                    writeDebugColor(pixel, {255, 128, 0});
-                    countEffectBlocked++;
-                }
-                else if (direct3DTop)
-                {
-                    writeDebugColor(pixel, {0, 220, 80});
-                    countEligibleForeground++;
-                }
-                else if (direct3DSecond)
-                {
-                    writeDebugColor(pixel, {0, 220, 255});
-                    countEligibleUpper2D++;
-                }
-                else
-                {
-                    writeDebugColor(pixel, {120, 0, 200});
-                    countHidden++;
-                }
-            }
-        }
-
-        if (status)
-        {
-            if (sandwichProbeMode == 0)
-                *status = "Sandwich lower 2D candidate. Shows the hybrid high-resolution 2D base below foreground Direct3D where the stack looks sandwich-eligible; black means ineligible or no lower candidate.\n";
-            else if (sandwichProbeMode == 1)
-                *status = "Sandwich upper 2D candidate. Shows the high-resolution 2D color above Direct3D where the stack looks sandwich-eligible; black means no upper 2D candidate or ineligible.\n";
-            else
-                *status = "Sandwich eligibility mask. Green = Direct3D over lower 2D, cyan = upper 2D over Direct3D, blue = Direct3D absent, purple = hidden/unknown, yellow/orange = native/effect hazard, gray = no Direct3D/window-excluded.\n";
-
-            *status += "Eligibility counts: foreground ";
-            *status += std::to_string(countEligibleForeground);
-            *status += ", upper-2D-over-3D ";
-            *status += std::to_string(countEligibleUpper2D);
-            *status += ", Direct3D absent ";
-            *status += std::to_string(countDirect3DAbsent);
-            *status += ", hidden/unknown ";
-            *status += std::to_string(countHidden);
-            *status += ", no Direct3D/window-excluded ";
-            *status += std::to_string(countNoDirect3D);
-            *status += ", native-effect ";
-            *status += std::to_string(countNativeEffect);
-            *status += ", effect-blocked ";
-            *status += std::to_string(countEffectBlocked);
-            *status += ".\n";
-        }
-    }
-    else if (decode3DStackRole)
-    {
-        int countNoDirect3D = 0;
-        int countDirect3DFront = 0;
-        int count2DAbove3D = 0;
-        int countDirect3DHidden = 0;
-        int countNativeEffect = 0;
-        int countDirect3DEffect = 0;
-        int countDirect3DEffectActive = 0;
-        int countDirect3DEffectNeutral = 0;
-        int countDirect3DEffectUnknown = 0;
-        const int direct3DPrio = (LayerEnable & (1 << 0)) ? (BGCnt[0] & 0x3) : -1;
-        const bool direct3DDisplayEnabled = !GPU2D.Num && ((DispCnt & (1u << 3)) != 0) && (direct3DPrio >= 0);
-        const int direct3DMask = 1 << 0;
-        const int blendEffect = (BlendCnt >> 6) & 0x3;
-        const int blendTarget1 = BlendCnt & 0x3F;
-        const int blendTarget2 = (BlendCnt >> 8) & 0x3F;
-        const bool nativeEffectStateActive = (blendEffect == 1)
-            ? ((blendTarget1 != 0) && (blendTarget2 != 0))
-            : (((blendEffect == 2) || (blendEffect == 3)) && (blendTarget1 != 0));
-
-        auto direct3DTexturePixelAt = [&](const std::vector<u32>& texRGBA,
-                                          int texWidth,
-                                          int texHeight,
-                                          int x,
-                                          int y,
-                                          u32& sample) -> bool
-        {
-            if (texRGBA.empty() || texWidth <= 0 || texHeight <= 0)
-                return false;
-
-            const int line = std::min<int>(191, std::max<int>(0, (y * 192) / std::max<int>(height, 1)));
-            const int direct3DScale = stackRoleUpscaled ? std::max<int>(1, width / 256) : 1;
-            const int directX = x + (ScanlineConfig.uScanline[line].BGOffset[0][0] * direct3DScale);
-            const int directY = y;
-            if (directX < 0 || directX >= width || directY < 0 || directY >= height)
-                return false;
-
-            const int sampleX = std::min<int>(texWidth - 1, std::max<int>(0, ((directX * 2 + 1) * texWidth) / std::max<int>(width * 2, 1)));
-            const int sampleY = std::min<int>(texHeight - 1, std::max<int>(0, ((directY * 2 + 1) * texHeight) / std::max<int>(height * 2, 1)));
-            sample = texRGBA[sampleY * texWidth + sampleX];
-            return true;
-        };
-
-        auto direct3DPresentAt = [&](int x, int y) -> bool
-        {
-            if (stackRole3DRGBA.empty() || stackRole3DWidth <= 0 || stackRole3DHeight <= 0)
-                return false;
-
-            const int line = std::min<int>(191, std::max<int>(0, (y * 192) / std::max<int>(height, 1)));
-            const int direct3DScale = stackRoleUpscaled ? std::max<int>(1, width / 256) : 1;
-            const int directX = x + (ScanlineConfig.uScanline[line].BGOffset[0][0] * direct3DScale);
-            const int directY = y;
-            if (directX < 0 || directX >= width || directY < 0 || directY >= height)
-                return false;
-
-            const int x0 = std::min<int>(stackRole3DWidth - 1, std::max<int>(0, (directX * stackRole3DWidth) / width));
-            const int y0 = std::min<int>(stackRole3DHeight - 1, std::max<int>(0, (directY * stackRole3DHeight) / height));
-            const int x1 = std::min<int>(stackRole3DWidth, std::max<int>(x0 + 1, ((directX + 1) * stackRole3DWidth + width - 1) / width));
-            const int y1 = std::min<int>(stackRole3DHeight, std::max<int>(y0 + 1, ((directY + 1) * stackRole3DHeight + height - 1) / height));
-
-            for (int sampleY = y0; sampleY < y1; sampleY++)
-            {
-                for (int sampleX = x0; sampleX < x1; sampleX++)
-                {
-                    const u32 sample = stackRole3DRGBA[sampleY * stackRole3DWidth + sampleX];
-                    const u8* sampleChan = reinterpret_cast<const u8*>(&sample);
-                    const u8 presence = stackRole3DUsesSemantics
-                        ? std::max(sampleChan[0], sampleChan[2])
-                        : sampleChan[3];
-                    if (presence != 0)
-                        return true;
-                }
-            }
-
-            return false;
-        };
-
-        auto nativeRoleTexturePixelAt = [&](const std::vector<u32>& texRGBA,
-                                            int texWidth,
-                                            int texHeight,
-                                            int x,
-                                            int y,
-                                            u32& sample) -> bool
-        {
-            if (texRGBA.empty() || texWidth <= 0 || texHeight <= 0)
-                return false;
-
-            const int sampleX = std::min<int>(
-                texWidth - 1,
-                std::max<int>(0, (x * texWidth) / std::max<int>(width, 1)));
-            const int sampleY = std::min<int>(
-                texHeight - 1,
-                std::max<int>(0, (y * texHeight) / std::max<int>(height, 1)));
-            sample = texRGBA[sampleY * texWidth + sampleX];
-            return true;
-        };
-
-        auto stackRoleMetaAt = [&](int x, int y) -> u32
-        {
-            if (!stackRoleUpscaled || stackRoleMetaRGBA.empty() || stackRoleMetaWidth <= 0 || stackRoleMetaHeight <= 0)
-                return rgba[y * width + x];
-
-            const int metaX = std::min<int>(
-                stackRoleMetaWidth - 1,
-                std::max<int>(0, (x * stackRoleMetaWidth) / std::max<int>(width, 1)));
-            const int metaY = std::min<int>(
-                stackRoleMetaHeight - 1,
-                std::max<int>(0, (y * stackRoleMetaHeight) / std::max<int>(height, 1)));
-            return stackRoleMetaRGBA[metaY * stackRoleMetaWidth + metaX];
-        };
-
-        for (int y = 0; y < height; y++)
-        {
-            for (int x = 0; x < width; x++)
-            {
-                u32& pixel = rgba[y * width + x];
-                const u32 metaPixel = stackRoleMetaAt(x, y);
-                const u8* metaChan = reinterpret_cast<const u8*>(&metaPixel);
-                const int sourceMask1 = metaChan[0];
-                const int sourceMask2 = metaChan[1];
-                const int packedInfo = metaChan[2];
-                const int packedFlags = metaChan[3];
-                const int sourcePrio1 = (packedInfo >> 2) & 0x7;
-                const int sourcePrio2 = (packedInfo >> 5) & 0x7;
-                const int nativeEffect = (packedFlags >> 2) & 0x7;
-                const bool bg0Allowed = (packedFlags & 0x1) != 0;
-                const bool blendAllowed = (packedFlags & 0x2) != 0;
-                const bool direct3DEnabled = direct3DDisplayEnabled && bg0Allowed;
-                const bool direct3DPresent = direct3DEnabled && direct3DPresentAt(x, y);
-                const bool direct3DTop = direct3DPresent &&
-                    IsInFrontCPU(direct3DPrio, direct3DMask, sourcePrio1, sourceMask1);
-                const bool direct3DSecond = direct3DPresent && !direct3DTop &&
-                    IsInFrontCPU(direct3DPrio, direct3DMask, sourcePrio2, sourceMask2);
-
-                if (!direct3DEnabled)
-                    countNoDirect3D++;
-                else if (direct3DTop)
-                    countDirect3DFront++;
-                else if (direct3DSecond)
-                    count2DAbove3D++;
-                else
-                    countDirect3DHidden++;
-
-                int stackMask1 = sourceMask1;
-                int stackMask2 = sourceMask2;
-                int stackSpecialType = packedInfo & 0x3;
-                if (direct3DTop)
-                {
-                    stackMask2 = stackMask1;
-                    stackMask1 = direct3DMask;
-                    stackSpecialType = 1;
-                }
-                else if (direct3DSecond)
-                {
-                    stackMask2 = direct3DMask;
-                }
-
-                const DebugStackEffectClass stackEffect = ClassifyStackEffectCPU(
-                    BlendCnt,
-                    blendEffect,
-                    blendAllowed,
-                    stackSpecialType,
-                    stackMask1,
-                    stackMask2,
-                    EVY);
-                const bool native2DEffect = nativeEffect != 0 || stackEffect == DebugStackEffectClass::Native2D;
-                const bool direct3DEffect = stackEffect == DebugStackEffectClass::Direct3D;
-                bool direct3DEffectKnown = false;
-                bool direct3DEffectNeutral = false;
-                if (direct3DEffect)
-                {
-                    u32 topPixel = 0;
-                    u32 secondPixel = 0;
-                    u32 direct3DPixel = 0;
-                    const bool hasDirect3DColor = direct3DTexturePixelAt(
-                        stackRole3DColorRGBA,
-                        stackRole3DColorWidth,
-                        stackRole3DColorHeight,
-                        x,
-                        y,
-                        direct3DPixel);
-
-                    if (direct3DTop && hasDirect3DColor)
-                    {
-                        topPixel = direct3DPixel;
-                        direct3DEffectKnown = nativeRoleTexturePixelAt(
-                            stackRoleTopColorRGBA,
-                            stackRoleTopColorWidth,
-                            stackRoleTopColorHeight,
-                            x,
-                            y,
-                            secondPixel);
-                    }
-                    else if (direct3DSecond && hasDirect3DColor)
-                    {
-                        secondPixel = direct3DPixel;
-                        direct3DEffectKnown = nativeRoleTexturePixelAt(
-                            stackRoleTopColorRGBA,
-                            stackRoleTopColorWidth,
-                            stackRoleTopColorHeight,
-                            x,
-                            y,
-                            topPixel);
-                    }
-
-                    if (direct3DEffectKnown)
-                    {
-                        const DebugQuantizedColor topColor = QuantizeDebugColorCPU(topPixel);
-                        const DebugQuantizedColor secondColor = QuantizeDebugColorCPU(secondPixel);
-                        const DebugStackEffectInfo effectInfo = ResolveStackEffectInfoCPU(
-                            BlendCnt,
-                            blendEffect,
-                            blendAllowed,
-                            stackSpecialType,
-                            stackMask1,
-                            stackMask2,
-                            topColor,
-                            EVA,
-                            EVB,
-                            EVY);
-                        if (effectInfo.effect != 0)
-                        {
-                            const DebugQuantizedColor effectColor = ApplyStackEffectCPU(topColor, secondColor, effectInfo);
-                            direct3DEffectNeutral = MaxDebugRGBDeltaCPU(effectColor, topColor) <= 1;
-                        }
-                        else
-                        {
-                            direct3DEffectKnown = false;
-                        }
-                    }
-                }
-
-                DebugRGB color = {48, 48, 48};
-                if (!direct3DEnabled)
-                {
-                    color = {48, 48, 48};
-                }
-                else if (direct3DEffect)
-                {
-                    color = direct3DEffectNeutral ? DebugRGB{160, 80, 0} : DebugRGB{255, 128, 0};
-                    countDirect3DEffect++;
-                    if (!direct3DEffectKnown)
-                        countDirect3DEffectUnknown++;
-                    else if (direct3DEffectNeutral)
-                        countDirect3DEffectNeutral++;
-                    else
-                        countDirect3DEffectActive++;
-                }
-                else if (native2DEffect)
-                {
-                    color = {255, 220, 0};
-                    countNativeEffect++;
-                }
-                else if (direct3DTop)
-                {
-                    color = {255, 0, 255};
-                }
-                else if (direct3DSecond)
-                {
-                    color = {0, 220, 255};
-                }
-                else
-                {
-                    color = {48, 96, 255};
-                }
-
-                u8* outChan = reinterpret_cast<u8*>(&pixel);
-                outChan[0] = color.r;
-                outChan[1] = color.g;
-                outChan[2] = color.b;
-                outChan[3] = 255;
-            }
-        }
-
-        if (status)
-        {
-            *status = stackRoleUpscaled
-                ? "Upscaled 3D stack role classification.\n"
-                : "Native 3D stack role classification.\n";
-            *status += "  magenta: Direct3D foreground\n";
-            *status += "  cyan: non-3D 2D above Direct3D\n";
-            *status += stackRoleUpscaled
-                ? "  blue: Direct3D enabled but absent from this upscaled pixel, hidden below the top two layers, or unknown\n"
-                : "  blue: Direct3D enabled but absent from this native pixel, hidden below the top two layers, or unknown\n";
-            *status += "  yellow: native 2D special blend/effect region\n";
-            *status += "  orange: Direct3D is targeted by a native blend/brightness/special effect and appears active or unknown\n";
-            *status += "  dark orange: Direct3D is targeted, but native blend math appears visually neutral\n";
-            *status += "  gray: BG0/Direct3D disabled or window-excluded for that native pixel\n";
-            if (stackRoleUpscaled)
-                *status += "Upscaled view uses native stack metadata per native cell plus high-resolution Direct3D coverage per upscaled pixel.\n";
-            *status += "BLDCNT ownership: effect ";
-            *status += BlendEffectName(blendEffect);
-            *status += "; target1 ";
-            *status += FormatHex(blendTarget1, 2);
-            *status += "; target2 ";
-            *status += FormatHex(blendTarget2, 2);
-            *status += "; BG0 target1 ";
-            *status += (blendTarget1 & direct3DMask) ? "yes" : "no";
-            *status += "; BG0 target2 ";
-            *status += (blendTarget2 & direct3DMask) ? "yes" : "no";
-            *status += ".\n";
-            if (!direct3DDisplayEnabled && nativeEffectStateActive)
-            {
-                *status += "Pure/non-3D native effect state is active; Direct3D is disabled for this role view, so pixels remain gray.\n";
-            }
-            *status += "Base role counts before effect coloring: foreground ";
-            *status += std::to_string(countDirect3DFront);
-            *status += ", 2D-over-3D ";
-            *status += std::to_string(count2DAbove3D);
-            *status += ", hidden/unknown ";
-            *status += std::to_string(countDirect3DHidden);
-            *status += ", no Direct3D/window-excluded ";
-            *status += std::to_string(countNoDirect3D);
-            *status += ".\n";
-            *status += "Effect overlay counts: native-effect ";
-            *status += std::to_string(countNativeEffect);
-            *status += ", Direct3D-effect ";
-            *status += std::to_string(countDirect3DEffect);
-            *status += " (active/non-neutral ";
-            *status += std::to_string(countDirect3DEffectActive);
-            *status += ", neutral/no-op ";
-            *status += std::to_string(countDirect3DEffectNeutral);
-            *status += ", unknown ";
-            *status += std::to_string(countDirect3DEffectUnknown);
-            *status += ")";
-            *status += ".\n";
-        }
-    }
-    else if (decodeMeta)
-    {
-        for (u32& pixel : rgba)
-        {
-            u8* chan = reinterpret_cast<u8*>(&pixel);
-            const int sourceMask1 = chan[0];
-            const int sourceMask2 = chan[1];
-            const int packedInfo = chan[2];
-            const int specialType = packedInfo & 0x3;
-            const DebugRGB topTint = DebugTintColorCPU(sourceMask1, specialType);
-            const DebugRGB secondTint = DebugTintColorCPU(sourceMask2, 0);
-
-            chan[0] = static_cast<u8>((topTint.r * 3 + secondTint.r) / 4);
-            chan[1] = static_cast<u8>((topTint.g * 3 + secondTint.g) / 4);
-            chan[2] = static_cast<u8>((topTint.b * 3 + secondTint.b) / 4);
-            chan[3] = 255;
-        }
-    }
-
-    if (status)
-    {
-        if (view == WholeScene2DDebugView::Direct3D)
-            *status = "Direct 3D texture.";
-        else if (view == WholeScene2DDebugView::StrictAffineCandidate)
-        {
-            switch (WholeSceneTrace.StrictAffineSourceEnhancement)
-            {
-            case StrictAffineSourceEnhancementDecision::Spline36Inline:
-                *status = "Strict output-resolution affine candidate with Spline36-filtered affine source reconstruction.";
-                break;
-            case StrictAffineSourceEnhancementDecision::ArtCNNCachedAffineSources:
-                *status = "Strict output-resolution affine candidate sampling an ArtCNN-reconstructed affine source.";
-                break;
-            case StrictAffineSourceEnhancementDecision::CuNNyCachedAffineSources:
-                *status = "Strict output-resolution affine candidate sampling a CuNNy-reconstructed affine source.";
-                break;
-            case StrictAffineSourceEnhancementDecision::NNEDI3CachedAffineSources:
-                *status = "Strict output-resolution affine candidate sampling an NNEDI3-reconstructed affine source.";
-                break;
-            case StrictAffineSourceEnhancementDecision::XBRZCachedAffineSources:
-                *status = "Strict output-resolution affine candidate sampling an xBRZ-reconstructed affine source.";
-                break;
-            default:
-                *status = "Strict output-resolution affine candidate with nearest source-layer sampling.";
-                break;
-            }
-            if (WholeSceneTrace.StrictAffineConstantBackdropCompositeBGMask != 0)
-                *status += " Proven constant-backdrop layers were precomposed before reconstruction and retain separate logical-map domain coverage.";
-            *status += "\n";
-            *status += DescribeWholeSceneScaleState(context);
-        }
-        else if (view == WholeScene2DDebugView::StrictAffineNativeReference)
-        {
-            *status = "Independent native compositor reference for the strict affine paired evaluator.";
-            *status += "\n";
-            *status += DescribeWholeSceneScaleState(context);
-        }
-        else if (view == WholeScene2DDebugView::StrictAffineDownsampleDifference)
-        {
-            *status = "Absolute RGB difference between the box-downsampled strict affine candidate and the independent native reference. Black is exact; channel brightness is the unamplified byte difference.";
-            *status += "\n";
-            *status += DescribeWholeSceneScaleState(context);
-        }
-        else if (view == WholeScene2DDebugView::StrictAffineEnhancedBG2Source ||
-                 view == WholeScene2DDebugView::StrictAffineEnhancedBG3Source)
-        {
-            const int bg = view == WholeScene2DDebugView::StrictAffineEnhancedBG2Source
-                ? 2
-                : 3;
-            const auto& source = LayerConfig.uBGConfig[bg];
-            const int sourceScale = source.Size[0] > 0
-                ? static_cast<int>(EnhancedBGLayerWidth[bg]) / source.Size[0]
-                : 0;
-            const bool spline36 =
-                WholeSceneTrace.StrictAffineSourceEnhancement ==
-                StrictAffineSourceEnhancementDecision::Spline36Inline;
-            *status = (spline36 ? "Spline36 BG" : "Enhanced BG") +
-                std::to_string(bg) +
-                (spline36
-                    ? " logical source debug reconstruction before screen-space sampling ("
-                    : " logical source cache before screen-space sampling (") +
-                std::to_string(sourceScale) + "x, " +
-                std::to_string(width) + "x" + std::to_string(height) + ").";
-            *status += " RGB forced opaque is shown on the left; reconstructed alpha is shown on the right.";
-            if (spline36)
-                *status += " Production evaluates the same kernel inline at affine sample positions; this regular-grid texture is generated only for inspection.";
-            if (EnhancedBGLayerBackdropPrecomposed[bg])
-                *status += " The proven constant backdrop was precomposed before source reconstruction.";
-            *status += "\n";
-            *status += DescribeWholeSceneScaleState(context);
-        }
-        else if (view == WholeScene2DDebugView::StrictAffineAssembledOBJSourceAtlas)
-        {
-            *status = "Assembled normal sources: RGB left, alpha right. Each slot is 64 native texels times the cache scale; up to 16 slots per row.\n" +
-                OpaqueOBJAssemblyDescription;
-        }
-        else if (view == WholeScene2DDebugView::NativeOBJSourceAtlas ||
-                 view == WholeScene2DDebugView::StrictAffineEnhancedOBJSourceAtlas)
-        {
-            const int sourceScale = view == WholeScene2DDebugView::NativeOBJSourceAtlas
-                ? 1 : static_cast<int>(EnhancedSpriteSourceScale);
-            *status = "Current source atlas: RGB left, alpha right; 16 compact slots per row, 64 native texels per slot. Source scale=" +
-                std::to_string(sourceScale) + ". Inactive/invalid slots and unused slot areas are shown black; connected enhanced sources retain their full joined context.\n";
-            *status += "slot,oam,x,y,width,height,bound_width,bound_height,matrix,pa,pb,pc,pd,mode,type,palette,tile,stride,priority,cache_valid\n";
-            for (int sprite = 0; sprite < NumSprites; sprite++)
-            {
-                const auto& s = SpriteConfig.uOAM[sprite];
-                *status += std::to_string(sprite) + "," + std::to_string(SpriteOAMIndex[sprite]);
-                auto add = [&](s64 v) { *status += "," + std::to_string(v); };
-                add(s.Position[0]); add(s.Position[1]); add(s.Size[0]); add(s.Size[1]);
-                add(s.BoundSize[0]); add(s.BoundSize[1]); add(int(s.Rotscale));
-                for (int c = 0; c < 4; c++) add(s.Rotscale < 32 ? SpriteConfig.uRotscale[s.Rotscale][c] : 0);
-                add(s.OBJMode); add(s.Type); add(s.PalOffset); add(s.TileOffset); add(s.TileStride); add(s.BGPrio);
-                add(IsEnhancedOBJSourceValid(sprite, BuildEnhancedOBJSourceKey(sprite)));
-                *status += "\n";
-            }
-        }
-        else if (view == WholeScene2DDebugView::StrictAffineEnhancedOBJSource)
-        {
-            const auto& source = SpriteConfig.uOAM[selectedAffineOBJ];
-            *status = "Enhanced affine OBJ source cache before OAM sampling (RGB forced opaque on the left; source alpha on the right): compact slot " +
-                std::to_string(selectedAffineOBJ) + ", native size " +
-                std::to_string(source.Size[0]) + "x" +
-                std::to_string(source.Size[1]) + ", cache scale " +
-                std::to_string(EnhancedSpriteSourceScale) + "x, exported size " +
-                std::to_string(width) + "x" + std::to_string(height) +
-                ". Selection is the first active strict-path affine OBJ in OAM order with a valid cache product.";
-            *status += "\n";
-            *status += DescribeWholeSceneScaleState(context);
-        }
-        else if (view >= WholeScene2DDebugView::StrictAffineOverlapSemantic &&
-                 view <= WholeScene2DDebugView::StrictAffineOverlapSubpixelCoverage)
-        {
-            *status += "\nImmediate compositor overlap snapshot; input color premultiplied: ";
-            *status += WholeSceneDebugProducts.AffineOverlapPremultiplied ? "yes" : "no";
-            *status += ". Raw RGBA bytes, including alpha, are preserved. Decision R/G/B/A correspond to GL taps (0,0)/(1,0)/(0,1)/(1,1).";
-        }
-        else if (view == WholeScene2DDebugView::StrictAffineTransformedOBJColor)
-        {
-            *status = WholeSceneTrace.StrictAffineResolvedOBJMergeExecuted
-                ? "Unified output-resolution OBJ RGB after authoritative all-OBJ winner selection. Ordinary winners use the reconstructed ordinary surface; affine winners retain enhanced affine sampling. Debug alpha is forced opaque so fringe RGB remains visible; use Transformed OBJ coverage for support."
-                : "Genuinely transformed affine OBJ RGB after output-resolution OAM sampling, before scene priority composition and masked edge AA. Debug alpha is forced opaque so fringe RGB remains visible; use Transformed OBJ coverage for support.";
-            *status += "\n";
-            *status += DescribeWholeSceneScaleState(context);
-        }
-        else if (view == WholeScene2DDebugView::StrictAffineTransformedOBJCoverage)
-        {
-            *status = WholeSceneTrace.StrictAffineResolvedOBJMergeExecuted
-                ? "Unified OBJ support before final composition: red is presentation coverage, green identifies an affine semantic winner, and blue carries normalized OAM identity. Ordinary winners are therefore red/blue; affine winners add green."
-                : "Transformed affine OBJ support before final composition: red is reconstructed source coverage and green is semantic affine presence. Yellow agreement means both are present; red-only or green-only contours expose the exact coverage mismatch.";
-            *status += "\n";
-            *status += DescribeWholeSceneScaleState(context);
-        }
-        else if (view == WholeScene2DDebugView::StrictAffineOrdinaryOBJBand0Color ||
-                 view == WholeScene2DDebugView::StrictAffineOrdinaryOBJBand0Coverage)
-        {
-            const auto& summary = OrdinaryOBJBandProducts.Summary;
-            const auto& band = OrdinaryOBJBandProducts.Bands.front();
-            *status = view == WholeScene2DDebugView::StrictAffineOrdinaryOBJBand0Color
-                ? "Diagnostic native color for assembled ordinary-OBJ band 0."
-                : "Diagnostic native source coverage for assembled ordinary-OBJ band 0.";
-            *status += " Members: " + std::to_string(band.MemberCount) +
-                "; total-priority range " +
-                std::to_string(band.MinTotalPriority) + "-" +
-                std::to_string(band.MaxTotalPriority) +
-                "; recipe bands " + std::to_string(summary.BandCount) +
-                "; affine BG mask " + FormatHex(summary.AffineBGMask, 1) +
-                "; preserved special OBJ behind " +
-                std::to_string(band.PreservedBehindOAMMask[0]) + ":" +
-                std::to_string(band.PreservedBehindOAMMask[1]) +
-                "; classification hash " +
-                std::to_string(summary.ClassificationHash) +
-                ". This product is rendered from its member OAM set and " +
-                (OrdinaryOBJBandPresentationConsumed
-                    ? "is consumed by the bounded ordinary-OBJ-over-affine-BG presentation path."
-                    : "is not consumed by final output.");
-            *status += "\n";
-            *status += DescribeWholeSceneScaleState(context);
-        }
-        else if (view == WholeScene2DDebugView::StrictAffineOrdinaryOBJBand0Scaled)
-        {
-            const auto& summary = OrdinaryOBJBandProducts.Summary;
-            const auto& band = OrdinaryOBJBandProducts.Bands.front();
-            *status = "Diagnostic selected-scaler reconstruction of assembled ordinary-OBJ band 0. Members: " +
-                std::to_string(band.MemberCount) +
-                "; total-priority range " +
-                std::to_string(band.MinTotalPriority) + "-" +
-                std::to_string(band.MaxTotalPriority) +
-                "; reconstructed size " + std::to_string(width) + "x" +
-                std::to_string(height) +
-                "; recipe bands " + std::to_string(summary.BandCount) +
-                "; affine BG mask " + FormatHex(summary.AffineBGMask, 1) +
-                "; preserved special OBJ behind " +
-                std::to_string(band.PreservedBehindOAMMask[0]) + ":" +
-                std::to_string(band.PreservedBehindOAMMask[1]) +
-                "; classification hash " +
-                std::to_string(summary.ClassificationHash) +
-                ". Every band member was scaled together; this product " +
-                (OrdinaryOBJBandPresentationConsumed
-                    ? "is consumed by the bounded ordinary-OBJ-over-affine-BG presentation path."
-                    : "is not consumed by final output.");
-            *status += "\n";
-            *status += DescribeWholeSceneScaleState(context);
-        }
-        else if (view == WholeScene2DDebugView::StrictAffineResolvedOrdinaryOBJ)
-        {
-            *status = "Selected-scaler reconstruction of the complete native OAM-resolved ordinary-OBJ surface used by the unified OBJ merge (" +
-                std::to_string(width) + "x" + std::to_string(height) +
-                "). All ordinary sprites are resolved together before scaling; authored material/effect metadata remains authoritative in the separate merged OBJ surface.";
-            *status += "\n";
-            *status += DescribeWholeSceneScaleState(context);
-        }
-        else if (view == WholeScene2DDebugView::NativeExactFinal)
-        {
-            *status = (WholeSceneScaleMode == RendererSettings::WholeScene2DScaleMode::OverlayOperatorUpscale)
-                ? "Native exact final texture. In presentation overlay upscale mode this is the black-underlay endpoint used as overlay contribution."
-                : "Native exact final texture used as the source for postprocessing upscale.";
-            *status += "\n";
-            *status += DescribeWholeSceneScaleState(context);
-        }
-        else if (view == WholeScene2DDebugView::Native3DResolve)
-        {
-            *status = "Native 3D visual resolve texture generated from high-resolution Direct3D before native final compositing. Alpha carries visual coverage.";
-            *status += "\n";
-            *status += DescribeWholeSceneScaleState(context);
-        }
-        else if (view == WholeScene2DDebugView::Native3DSemantics)
-        {
-            *status = "Native 3D semantics texture. Red is visual coverage, green is native material alpha, and blue is native presence.";
-            *status += "\n";
-            *status += DescribeWholeSceneScaleState(context);
-        }
-        else if (view == WholeScene2DDebugView::FinalNative3DInput)
-        {
-            *status = "3D texture used by the native-stage final-native/overlay compositor. In high-res resolved mode, RGB comes from the visual resolve and alpha comes from native 3D semantics.";
-            *status += "\n";
-            *status += DescribeWholeSceneScaleState(context);
-        }
-        else if (view == WholeScene2DDebugView::Native3DStackRole ||
-                 view == WholeScene2DDebugView::Upscaled3DStackRole)
-        {
-            if (!status->empty())
-                *status += "\n";
-            *status += DescribeWholeSceneScaleState(context);
-        }
-        else if (view == WholeScene2DDebugView::OverlayTrueNativeFinal)
-        {
-            *status = "Overlay true native final texture: the native final result with the selected native-stage 3D underlay.";
-            *status += "\n";
-            *status += DescribeWholeSceneScaleState(context);
-        }
-        else if (view == WholeScene2DDebugView::HybridSelector)
-        {
-            if (WholeSceneTrace.Path == WholeSceneRenderPath::StrictAffineHighRes)
-            {
-                *status = "Strict high-resolution affine semantic selector before later ordered operands and masked output AA. Orange = BG3, blue = BG2, green = BG1, red/orange = BG0, magenta = Direct3D, yellow = OBJ, gray = backdrop. Intermediate colors are the compositor's actual fractional presentation coverage between the selected semantic owner and its immediate underlay.";
-                *status += "\n";
-                *status += DescribeWholeSceneScaleState(context);
-                return true;
-            }
-            *status = "Hybrid selector debug. Magenta = high-resolution foreground compositor, cyan = overlay assist. Fallback pixels are bright when the overlay operator is visible and dim otherwise: gray = no Direct3D, blue = Direct3D absent from the native cell, yellow = native 2D effect, purple = Direct3D hidden below the top two layers, orange = Direct3D effect-blocked, teal = safe window-excluded 3D fallback, red = unknown fallback.";
-            *status += "\n";
-            *status += WholeSceneScaleHybridWindowEdgeAssist
-                ? "Hybrid window-edge assist is enabled, so teal fallback can become cyan overlay assist when selected by the shader.\n"
-                : "Hybrid window-edge assist is disabled, so teal fallback remains true native presentation.\n";
-            *status += WholeSceneScaleHybridTarget2AlphaBlendAssist
-                ? "Hybrid target2 alpha-blend assist is enabled, so modeled Direct3D-under-2D alpha blends can become cyan overlay assist.\n"
-                : "Hybrid target2 alpha-blend assist is disabled, so Direct3D-targeted alpha blends remain native fallback.\n";
-            *status += WholeSceneScaleHybridNativeEffectGuard
-                ? "Hybrid native-effect guard is enabled, so foreground Direct3D replacement falls back near native 2D special-effect cells.\n"
-                : "Hybrid native-effect guard is disabled, so native 2D special-effect neighbors do not block foreground replacement.\n";
-            *status += WholeSceneScaleHybridForeground2DBase
-                ? "Hybrid foreground boundary 2D base is enabled, so narrow Direct3D-absent fallback halos beside safe foreground Direct3D can use a BG0/Direct3D-excluded high-resolution 2D base.\n"
-                : "Hybrid foreground boundary 2D base is disabled, so Direct3D-absent fallback pixels use true native presentation.\n";
-            *status += DescribeWholeSceneScaleState(context);
-        }
-        else if (view == WholeScene2DDebugView::HybridCoverageMiss)
-        {
-            *status = "Hybrid coverage miss debug. Red = high-resolution Direct3D coverage exists but the hybrid selector falls back to native presentation. Magenta = selected high-resolution foreground, cyan = overlay assist, and dim fallback colors identify fallback reasons with no high-resolution coverage at that pixel.";
-            *status += "\n";
-            *status += DescribeWholeSceneScaleState(context);
-        }
-        else if (view == WholeScene2DDebugView::HybridForegroundAlpha)
-        {
-            if (WholeSceneTrace.Path == WholeSceneRenderPath::StrictAffineHighRes)
-            {
-                *status = "Strict high-resolution affine post-MLAA selector coverage for the enhanced text-BG union. White = selected text BG, black = its completed underlay, gray = the actual directional blend weight written across the semantic boundary. Compare with Hybrid selector to distinguish source coverage from post-AA repair.";
-                *status += "\n";
-                *status += DescribeWholeSceneScaleState(context);
-                return true;
-            }
-            *status = "Hybrid foreground alpha debug. Magenta = selected high-resolution foreground with full Direct3D alpha, yellow/orange = selected foreground with fractional Direct3D alpha, red = selected foreground with zero Direct3D alpha, cyan = overlay assist, and dim blue = non-selected fallback.";
-            *status += "\n";
-            *status += DescribeWholeSceneScaleState(context);
-        }
-        else if (view == WholeScene2DDebugView::HybridFinalSource)
-        {
-            *status = "Hybrid final source debug. Cyan = overlay operator result, pink = hybrid foreground compositor texture, blue = high-resolution foreground-boundary 2D base, gray = native fallback.";
-            *status += "\n";
-            *status += DescribeWholeSceneScaleState(context);
-        }
-        else if (view == WholeScene2DDebugView::SandwichLower2D ||
-                 view == WholeScene2DDebugView::SandwichUpper2D ||
-                 view == WholeScene2DDebugView::SandwichEligibility)
-        {
-            if (!status->empty())
-                *status += "\n";
-            *status += DescribeWholeSceneScaleState(context);
-        }
-        else if (nativeLayerDebugView)
-        {
-            *status = "Native screen-space layer debug view after scroll/affine, mosaic, window selection, and layer enable checks.";
-            *status += "\n";
-            *status += DescribeWholeSceneScaleState(context);
-        }
-        else if (highResDebugView)
-            *status = "High-resolution compositor debug texture.";
-        else
-            *status = DescribeWholeSceneScaleState(context);
-    }
-
-    return true;
-}
-
-
 bool GLRenderer2D::IsScreenOn() const
 {
     if (!GPU.ScreensEnabled) return false;
@@ -10888,7 +4971,7 @@ GLRenderer2D::WholeSceneScaleEligibility GLRenderer2D::ClassifyWholeSceneScalePa
         return WholeSceneScaleEligibility::ScreenUnavailable;
 
     const bool finalImageUpscale =
-        WholeSceneScaleMode == RendererSettings::WholeScene2DScaleMode::FinalNativeUpscale;
+        CompositionMode() == RendererSettings::WholeScene2DScaleMode::FinalNativeUpscale;
     const bool scaleMainVRAMCaptureSourceA = CanScaleMainEngineVRAMDisplayCaptureSourceA(dispmode);
     const bool finalUpscaleMainVRAMDisplay =
         !GPU2D.Num &&
@@ -10915,7 +4998,7 @@ GLRenderer2D::WholeSceneScaleEligibility GLRenderer2D::ClassifyWholeSceneScalePa
 
     if (!GPU2D.Num &&
         WholeSceneScaleCaptureBacked &&
-        WholeSceneScaleMode == RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale)
+        CompositionMode() == RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale)
     {
         auto hasVisibleFullScreenBitmapBG = [](u32 dispCnt, const u16* bgCnt, u32 layerEnable)
         {
@@ -10990,6 +5073,8 @@ GLRenderer2D::WholeSceneScaleEligibility GLRenderer2D::ClassifyWholeSceneScalePa
         {
             const bool cachedLayerVisible = (LayerEnable & (1 << layer)) != 0;
             const bool liveLayerVisible = (GPU2D.LayerEnable & (1 << layer)) != 0;
+            if (!cachedLayerVisible && !liveLayerVisible)
+                continue;
             if (!WholeSceneScaleCaptureBacked ||
                 (cachedLayerVisible && !liveLayerVisible) ||
                 (Parent.IsCurrentSourceAOnlyFullDisplayCaptureBG(cfg.Type, cfg.TileOffset) &&
@@ -10997,6 +5082,11 @@ GLRenderer2D::WholeSceneScaleEligibility GLRenderer2D::ClassifyWholeSceneScalePa
                 return WholeSceneScaleEligibility::CaptureBackedBG;
         }
     }
+
+    const bool cachedOBJVisible = OBJEnable && ((LayerEnable & 16u) || (DispCnt & 0x8000u));
+    const bool liveOBJVisible = GPU2D.OBJEnable && ((GPU2D.LayerEnable & 16u) || (GPU2D.DispCnt & 0x8000u));
+    if (!cachedOBJVisible && !liveOBJVisible)
+        return WholeSceneScaleEligibility::Eligible;
 
     const bool mixedCaptureBackedOBJOverlayPath =
         CanUseWholeSceneMixedCaptureBackedOBJOverlayPath();
@@ -11089,7 +5179,7 @@ bool GLRenderer2D::CanScaleMainEngineVRAMDisplayCaptureSourceA(u32 dispmode) con
     inputs.MainEngine = !GPU2D.Num;
     inputs.DisplayMode = dispmode;
     inputs.ConservativeHybridMode =
-        WholeSceneScaleMode == RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale;
+        CompositionMode() == RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale;
     inputs.CaptureBackedScalingEnabled = WholeSceneScaleCaptureBacked;
     inputs.CaptureEnabled = GPU.CaptureEnable;
     inputs.CaptureCnt = GPU.CaptureCnt;
@@ -11162,7 +5252,7 @@ bool GLRenderer2D::CanUseWholeSceneMixedSourceACaptureBGPath() const
 bool GLRenderer2D::CanUseWholeSceneMixedCaptureBackedOBJOverlayPath() const
 {
     if (!WholeSceneScaleRequested ||
-        WholeSceneScaleMode != RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale ||
+        CompositionMode() != RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale ||
         !WholeSceneScaleCaptureBacked ||
         GPU.CaptureEnable)
     {
@@ -11215,7 +5305,7 @@ bool GLRenderer2D::CanUseWholeSceneMixedCaptureBackedOBJOverlayPath() const
 
 bool GLRenderer2D::CanUseSourceABackgroundCurrentOverlayPath() const
 {
-    if (WholeSceneScaleMode != RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale ||
+    if (CompositionMode() != RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale ||
         !WholeSceneScaleCaptureBacked ||
         GPU.CaptureEnable)
     {
@@ -11254,7 +5344,7 @@ bool GLRenderer2D::CanUseSourceABackgroundCurrentOverlayPath() const
 
 bool GLRenderer2D::CanUseSourceAExactFullProductBridgePath(int ystart, int yend) const
 {
-    if (WholeSceneScaleMode != RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale ||
+    if (CompositionMode() != RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale ||
         !WholeSceneScaleCaptureBacked ||
         GPU.CaptureEnable)
     {
@@ -11301,26 +5391,46 @@ bool GLRenderer2D::CanUseWholeSceneScalePath() const
 bool GLRenderer2D::CanUseWholeSceneLegacyPath() const
 {
     return CanUseWholeSceneScalePath() &&
-           WholeSceneScaleMode == RendererSettings::WholeScene2DScaleMode::LegacyNativeUpscale;
+           CompositionMode() == RendererSettings::WholeScene2DScaleMode::LegacyNativeUpscale;
 }
 
 bool GLRenderer2D::CanUseWholeSceneHighResPath() const
 {
     return CanUseWholeSceneScalePath() &&
-           WholeSceneScaleMode == RendererSettings::WholeScene2DScaleMode::HighResCompositor;
+           CompositionMode() == RendererSettings::WholeScene2DScaleMode::HighResCompositor;
 }
 
 bool GLRenderer2D::CanUseWholeSceneOverlayOperatorPath() const
 {
     return CanUseWholeSceneScalePath() &&
-           (WholeSceneScaleMode == RendererSettings::WholeScene2DScaleMode::OverlayOperatorUpscale ||
-            WholeSceneScaleMode == RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale);
+           (CompositionMode() == RendererSettings::WholeScene2DScaleMode::OverlayOperatorUpscale ||
+            CompositionMode() == RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale);
+}
+
+bool GLRenderer2D::CanBatchWholeSceneBlendChanges() const
+{
+    // The windowed path already batches all blend state. Without windows,
+    // only vary EVA/EVB within the same alpha equation. A new target, effect
+    // or brightness coefficient still ends the current range.
+    if (!(DispCnt & 0x6000u) &&
+        ((BlendCnt & 0xC0u) != 0x40u || GPU2D.BlendCnt != BlendCnt || GPU2D.EVY != EVY))
+        return false;
+
+    if (CompositionMode() != RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale ||
+        WholeSceneScaleFragmentationFallback != RendererSettings::WholeScene2DFragmentationFallback::Off ||
+        (DispCnt & 0x8008u) || !CanUseWholeSceneOverlayOperatorPath() ||
+        ((DispCnt >> 16) & (GPU2D.Num ? 1u : 3u)) != 1u ||
+        GPU.CaptureEnable || ((GPU.CaptureCnt | Parent.CaptureCnt) & 0x80000000u) ||
+        WholeSceneScaleDebugTint || WholeSceneDebugViewsActive.load(std::memory_order_relaxed))
+        return false;
+
+    return VisibleBitmapBGLayerMask() == 0;
 }
 
 bool GLRenderer2D::CanUseWholeSceneFinalUpscalePath() const
 {
     return CanUseWholeSceneScalePath() &&
-           WholeSceneScaleMode == RendererSettings::WholeScene2DScaleMode::FinalNativeUpscale;
+           CompositionMode() == RendererSettings::WholeScene2DScaleMode::FinalNativeUpscale;
 }
 
 bool GLRenderer2D::CanUseWholeSceneNativeExactFloorPath() const
@@ -11340,7 +5450,7 @@ bool GLRenderer2D::CanUsePhysicalFinalPostprocessNativeInputPath() const
 {
     if (!Parent.PhysicalFinalUpscale ||
         !WholeSceneScaleRequested ||
-        WholeSceneScaleMode != RendererSettings::WholeScene2DScaleMode::FinalNativeUpscale)
+        CompositionMode() != RendererSettings::WholeScene2DScaleMode::FinalNativeUpscale)
         return false;
 
     if (!GPU.ScreensEnabled || !UnitEnabled || ForcedBlank)
@@ -11348,6 +5458,11 @@ bool GLRenderer2D::CanUsePhysicalFinalPostprocessNativeInputPath() const
 
     const u32 dispmode = (DispCnt >> 16) & (GPU2D.Num ? 0x1u : 0x3u);
     return dispmode == 1;
+}
+
+bool GLRenderer2D::ForceHybridOverlayAssist() const
+{
+    return WholeSceneScaleCaptureBacked && !GPU2D.Num && ((DispCnt >> 16) & 3u) == 2;
 }
 
 bool GLRenderer2D::CanUseWholeSceneHybridCleanLegacyCandidatePath() const
@@ -11371,14 +5486,14 @@ HybridCleanLegacyEligibilityInputs GLRenderer2D::BuildHybridCleanLegacyEligibili
     HybridCleanLegacyEligibilityInputs inputs = {};
     inputs.ScalePathAvailable = CanUseWholeSceneScalePath();
     inputs.ConservativeHybridMode =
-        WholeSceneScaleMode == RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale;
+        CompositionMode() == RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale;
     inputs.CandidateEnabled = WholeSceneScaleHybridCleanLegacyCandidate;
     inputs.MainEngine = GPU2D.Num == 0;
     inputs.DispCnt = DispCnt;
     inputs.LayerEnable = LayerEnable;
     inputs.HasRenderedPolygons = GPU.GPU3D.RenderNumPolygons != 0;
     inputs.FinalUpscaleRender3DNative = WholeSceneScaleFinalUpscaleRender3DNative;
-    inputs.CaptureTransportActive = GPU.CaptureEnable;
+    inputs.CaptureTransportBlocksCandidate = GPU.CaptureEnable;
     inputs.BlendCnt = BlendCnt;
     inputs.EVA = EVA;
     inputs.EVB = EVB;
@@ -11406,7 +5521,7 @@ bool GLRenderer2D::CanUseWholeSceneFullFrameFinalizerPath() const
     if (!CanUseWholeSceneOverlayOperatorPath())
         return false;
 
-    if (WholeSceneScaleMode == RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale &&
+    if (CompositionMode() == RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale &&
         IsWholeSceneHybridFragmentationGuardActive())
         return true;
 
@@ -11446,79 +5561,22 @@ bool GLRenderer2D::CanUseWholeSceneForegroundOverlayPath() const
     if (GPU.CaptureEnable)
         return false;
 
-    const u32 direct3DMask = 1u << 0;
-    const u32 twoDLayerMask = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4);
-    const u32 blendEffect = (BlendCnt >> 6) & 0x3u;
-    const u32 blendTarget1 = BlendCnt & 0x3Fu;
-    const u32 blendTarget2 = (BlendCnt >> 8) & 0x3Fu;
-
-    // The foreground overlay carries exact 2D color plus binary coverage. It
-    // cannot preserve DS alpha blending between BG0/direct-3D and 2D layers.
-    if (blendEffect == 1 &&
-        (((blendTarget1 & direct3DMask) && (blendTarget2 & twoDLayerMask)) ||
-         ((blendTarget2 & direct3DMask) && (blendTarget1 & twoDLayerMask))))
-        return false;
-    if ((blendEffect == 2 || blendEffect == 3) && (blendTarget1 & direct3DMask))
-        return false;
-
     for (int layer = 0; layer < 4; layer++)
     {
         if (LayerConfig.uBGConfig[layer].Type >= 7)
             return false;
     }
 
+    bool specialOBJ = false;
     for (int i = 0; i < NumSprites; i++)
     {
         if (SpriteConfig.uOAM[i].Type >= 3)
             return false;
 
-        if ((blendTarget2 & direct3DMask) &&
-            ((SpriteConfig.uOAM[i].OBJMode == 1) ||
-             (SpriteConfig.uOAM[i].OBJMode == 3)))
-            return false;
+        specialOBJ |= SpriteConfig.uOAM[i].OBJMode == 1 || SpriteConfig.uOAM[i].OBJMode == 3;
     }
 
-    return true;
-}
-
-bool GLRenderer2D::CanUseWholeSceneArtCNNPath() const
-{
-    return (CanUseWholeSceneLegacyPath() ||
-            CanUseWholeSceneHybridCleanLegacyCandidatePath() ||
-            CanUseWholeSceneIdentityEquivalentAffineFallbackPath() ||
-            CanUseWholeSceneSplitLegacyFallbackPath()) &&
-           RendererSettings::IsGLArtCNNAlgorithm(WholeSceneScaleAlgorithm) &&
-           (ScaleFactor >= 2);
-}
-
-bool GLRenderer2D::CanUseWholeSceneNNEDI3Path() const
-{
-    return (CanUseWholeSceneLegacyPath() ||
-            CanUseWholeSceneHybridCleanLegacyCandidatePath() ||
-            CanUseWholeSceneIdentityEquivalentAffineFallbackPath() ||
-            CanUseWholeSceneSplitLegacyFallbackPath()) &&
-           RendererSettings::IsGLNNEDI3Algorithm(WholeSceneScaleAlgorithm) &&
-           (ScaleFactor >= 2);
-}
-
-bool GLRenderer2D::CanUseWholeSceneXBRZPath() const
-{
-    return (CanUseWholeSceneLegacyPath() ||
-            CanUseWholeSceneHybridCleanLegacyCandidatePath() ||
-            CanUseWholeSceneIdentityEquivalentAffineFallbackPath() ||
-            CanUseWholeSceneSplitLegacyFallbackPath()) &&
-           WholeSceneScaleAlgorithm == RendererSettings::GLScaleAlgorithm::XBRZ &&
-           (ScaleFactor > 1);
-}
-
-bool GLRenderer2D::CanUseWholeSceneCuNNyPath() const
-{
-    return (CanUseWholeSceneLegacyPath() ||
-            CanUseWholeSceneHybridCleanLegacyCandidatePath() ||
-            CanUseWholeSceneIdentityEquivalentAffineFallbackPath() ||
-            CanUseWholeSceneSplitLegacyFallbackPath()) &&
-           RendererSettings::IsGLCuNNyAlgorithm(WholeSceneScaleAlgorithm) &&
-           (ScaleFactor >= 2);
+    return AllowsNativeForegroundOverlayBlend(BlendCnt, specialOBJ);
 }
 
 int GLRenderer2D::WholeSceneHighResLayerFilterMode() const
@@ -11546,24 +5604,9 @@ StrictAffineSourceEnhancementDecision
 GLRenderer2D::CurrentStrictAffineSourceEnhancementDecision(
     bool strictPathSelectedOverride) const
 {
-    if ((strictPathSelectedOverride ||
-        WholeScenePlan.SelectedPath == WholeSceneRenderPath::StrictAffineHighRes))
-    {
-        if (!WholeSceneScaleHybridStrictAffineSourceEnhancement)
-            return StrictAffineSourceEnhancementDecision::NativeCachedAffineSources;
-        if (WholeSceneScaleAlgorithm == RendererSettings::GLScaleAlgorithm::Spline36)
-            return StrictAffineSourceEnhancementDecision::Spline36CachedAffineSources;
-    }
-    return ChooseStrictAffineSourceEnhancement({
-        WholeSceneScaleHybridStrictAffineSourceEnhancement,
-        strictPathSelectedOverride ||
-            WholeScenePlan.SelectedPath == WholeSceneRenderPath::StrictAffineHighRes,
-        WholeSceneScaleAlgorithm == RendererSettings::GLScaleAlgorithm::Spline36,
-        RendererSettings::IsGLArtCNNAlgorithm(WholeSceneScaleAlgorithm),
-        RendererSettings::IsGLCuNNyAlgorithm(WholeSceneScaleAlgorithm),
-        RendererSettings::IsGLNNEDI3Algorithm(WholeSceneScaleAlgorithm),
-        WholeSceneScaleAlgorithm == RendererSettings::GLScaleAlgorithm::XBRZ,
-    });
+    return ChooseStrictAffineSourceEnhancement(WholeSceneScaleHybridStrictAffineSourceEnhancement,
+        strictPathSelectedOverride || WholeScenePlan.SelectedPath == WholeSceneRenderPath::StrictAffineHighRes,
+        WholeSceneScaleAlgorithm);
 }
 
 StrictAffineSourceEnhancementDecision
@@ -11595,8 +5638,16 @@ int GLRenderer2D::WholeSceneArtCNNModelIndex() const
 void GLRenderer2D::UpdateAndRender(int line)
 {
     FlushBitmapRowsBeforeGap(line);
+    // DrawSprites latches OBJ memory before this scanline's layer enables
+    // are known. Rebuild the latest upload at the first possible consumer,
+    // including OBJ windows, before deciding whether to batch this row.
+    if (SpriteVRAMPending && ((GPU2D.LayerEnable & 16u) || (GPU2D.DispCnt & 0x8000u)))
+        SpriteDirty = true;
+
     if (line == 0)
     {
+        WholeSceneBatchedBlend = false;
+        JoinedTextBGRows = false;
         BitmapRowCandidate = BitmapRowDeferred = BitmapRowRendering = false;
         BitmapRowLayer = -1;
         BitmapRowEnd = 0;
@@ -11650,7 +5701,7 @@ void GLRenderer2D::UpdateAndRender(int line)
         state_dirty_reason_mask |= kWholeSceneDirtyDispCntLayer;
     }
 
-    if (dispcnt_diff & 0x0000E008)
+    if (dispcnt_diff & (kDisplayWindowMask | 0x8u))
     {
         comp_dirty = true;
         state_dirty_reason_mask |= kWholeSceneDirtyDispCntCompositor;
@@ -11758,7 +5809,22 @@ void GLRenderer2D::UpdateAndRender(int line)
     // Compare after flattening/remapping, before invalidating layer products.
     // Register, palette and deferred dirtiness remain independent of VRAM.
     if (screenon)
+    {
+        // Flattening consumes the GPU dirty bits. Recheck deferred blocks
+        // against the last upload even on lines without a new VRAM write.
+        bgDirty |= PendingTextBGWrites;
+        PendingTextBGWrites.Clear();
         BGVRAMUploadCache.FilterUnchanged(bgvram, bgvrammask + 1, bgDirty);
+        if (bgDirty && !layer_pre_dirty && !layer_diff && !dispcnt_diff &&
+            !(DeferredLayerPrerenderDirty & LayerEnable) &&
+            !(GPU.PaletteDirty & palmask) && !bgExtPalDirty &&
+            CanDeferTextBGWrites(line, bgvram, bgvrammask + 1))
+        {
+            JoinedTextBGRows = true;
+            PendingTextBGWrites = bgDirty;
+            bgDirty.Clear();
+        }
+    }
 
     const u8 covered_layers = CoveredByOpaqueBitmapBGLayerMask(LastLine, line, bgvram, bgvrammask);
     const u8 register_layer_pre_dirty = layer_pre_dirty;
@@ -11927,6 +5993,14 @@ void GLRenderer2D::UpdateAndRender(int line)
         auto& stateTrace = WholeSceneCurrentUpdateDebugTrace;
         stateTrace.StateDirtyEvents++;
         stateTrace.StateDirtyReasonMask |= state_dirty_reason_mask;
+        if (dispcnt_diff & kDisplayWindowMask)
+        {
+            // Any further transition revokes the exception, even if the
+            // same bits toggle back and disappear in the final register.
+            stateTrace.WindowsDisabledAtFrameStart = line == 0 &&
+                !(GPU2D.DispCnt & kDisplayWindowMask) &&
+                !(stateTrace.StateDirtyDispCntDiff & kDisplayWindowMask);
+        }
         stateTrace.StateDirtyDispCntDiff |= dispcnt_diff;
         stateTrace.StateDirtyLayerEnableDiff |= layer_diff;
         for (int layer = 0; layer < 4; layer++)
@@ -11938,7 +6012,9 @@ void GLRenderer2D::UpdateAndRender(int line)
 
     phaseStart = std::chrono::steady_clock::now();
     WholeSceneScaleState = ClassifyWholeSceneScalePath();
-    RecordWholeSceneNativeProductEligibility(WholeSceneScaleState);
+    // The cached registers and OAM describe rows preceding this boundary.
+    if (line > 0)
+        RecordWholeSceneNativeProductEligibility(WholeSceneScaleState);
     UpdateWholeSceneCaptureBackedHandoffGuard();
     const u16 previousMasterBrightness =
         GPU2D.Num ? Parent.FrameStartMasterBrightnessB
@@ -11965,9 +6041,7 @@ void GLRenderer2D::UpdateAndRender(int line)
     if (line > 0 && register_layer_pre_dirty && CanUseWholeSceneFullFrameFinalizerPath())
     {
         WholeSceneFullFrameFinalizerUnsafeFrame = true;
-        WholeSceneNativeProductEpochValid = false;
-        WholeSceneNativeProductEpochInvalidReason |=
-            WholeSceneNativeProductEpochInvalidMidFrameState;
+        NativeProducts.InvalidateEpoch(WholeSceneNativeProductEpochInvalidMidFrameState);
         auto& unsafeTrace = WholeSceneCurrentUpdateDebugTrace;
         unsafeTrace.FullFrameUnsafeEvents++;
         unsafeTrace.FullFrameUnsafeReasonMask |= state_dirty_reason_mask;
@@ -12011,17 +6085,21 @@ void GLRenderer2D::UpdateAndRender(int line)
         }
     }
 
+    // Blend coefficients and targets already live in the scanline UBO.
+    // Any texture, palette, sprite or route change still closes the range.
+    if (line > 0 && GPU.VCount == line && state_dirty_reason_mask == kWholeSceneDirtyBlend && !layer_pre_dirty &&
+        !SpriteDirty && !SpriteConfigDirty && !LayerConfigDirty && CanBatchWholeSceneBlendChanges())
+    {
+        WholeSceneBatchedBlend = true;
+        comp_dirty = false;
+    }
+
     // if needed, render sprites
 
     if ((comp_dirty || SpriteDirty) && (line > 0))
     {
         phaseStart = std::chrono::steady_clock::now();
         DoRenderSprites(line);
-
-        if (CanUseWholeSceneLegacyPath() || CanUseWholeSceneHighResPath() ||
-            CanUseWholeSceneOverlayOperatorPath() || CanUseWholeSceneFinalUpscalePath() ||
-            CanUsePhysicalFinalPostprocessNativeInputPath())
-            DoRenderSpritesNative(line);
         AddWholeSceneUpdateTiming(WholeSceneUpdateTiming.SpriteRender, ElapsedUS(phaseStart));
     }
 
@@ -12090,6 +6168,7 @@ void GLRenderer2D::UpdateAndRender(int line)
             // from its immutable row atlas at the next real composition barrier.
             ++BGLayerSourceGeneration[BitmapRowLayer];
             ++BGLayerArtworkGeneration[BitmapRowLayer];
+            BitmapArtworkCache[BitmapRowLayer - 2].Reset();
             NativeBGPrerenderTexture[BitmapRowLayer] = 0;
             renderDirty &= ~(1u << BitmapRowLayer);
         }
@@ -12117,9 +6196,7 @@ void GLRenderer2D::UpdateAndRender(int line)
         // palette needs to be updated here though
 
         // TODO make this only do it over the required subsection?
-        NumSprites = 0;
-        SpriteUseMosaic = false;
-        UpdateOAM(0, 192);
+        UpdateOAM(OAM);
 
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, VRAMTex_OBJ);
@@ -12137,15 +6214,38 @@ void GLRenderer2D::UpdateAndRender(int line)
 
         PrerenderSprites();
 
+        SpriteVRAMPending = false;
         LastSpriteLine = line;
         GPU.PaletteDirty &= ~objPaletteMask;
         AddWholeSceneUpdateTiming(WholeSceneUpdateTiming.OBJPrerender, ElapsedUS(phaseStart));
+    }
+
+    if (line == 0) FirstSpriteGeneration = SpriteSourceGeneration;
+
+    // Use the OAM decoded for this scanline, including mid-frame updates.
+    // Only a one-pixel letterbox can use this two-column coverage proof.
+    const auto& row = ScanlineConfig.uScanline[line];
+    LetterboxEdgeOBJ[line] = 3;
+    if (!GPU2D.Num && row.Enable3D && row.EnableOBJ && WideMelon::ExtendWindows &&
+        WideMelon::Width()>256 && (row.WinRegs&17)==16 && WideLetterboxInset(row)==1)
+    {
+        u8 edges = 0;
+        for (int i=0; i<NumSprites && edges!=3; ++i)
+        {
+            const auto& sprite = SpriteConfig.uOAM[i];
+            edges |= WideCoverSpriteEdges(sprite.Position[0],sprite.Position[1],
+                                          sprite.BoundSize[0],sprite.BoundSize[1],line);
+        }
+        LetterboxEdgeOBJ[line] = edges;
     }
 
     LayerConfigDirty = false;
     SpriteDirty = false;
     CaptureBitmapRow(line, bgvram, bgvrammask);
     ObserveCopiedCaptureRow(line, bgvram, bgvrammask);
+    // Row zero establishes this frame's eligibility after its inputs are latched.
+    if (line == 0)
+        RecordWholeSceneNativeProductEligibility(ClassifyWholeSceneScalePath());
 }
 
 
@@ -12207,7 +6307,7 @@ bool GLRenderer2D::RenderCopiedCaptureOverlay()
 {
     if (!CopiedBitmapProof.Consume() || CopiedBitmapLayer < 0 || Parent.LastLine != 0 ||
         !GPU.ScreensEnabled || !IsScreenOn()) return false;
-    const auto presentation = CopiedBitmapPresentationFor(WholeSceneTrace.Path);
+    const auto presentation = CopiedBitmapPresentationFor(PreparedPresentation.Path);
     if (presentation == CopiedBitmapPresentation::Unsupported) return false;
     const bool compositor = presentation == CopiedBitmapPresentation::Compositor;
     const bool physicalNative = presentation == CopiedBitmapPresentation::PhysicalNative;
@@ -12295,7 +6395,7 @@ bool GLRenderer2D::RenderCopiedCaptureOverlay()
     RenderOverlayComposite(black, white, product.Texture,
                             false, 0, 0, 0, 0, false, 0,
                             physicalNative ? CopiedBitmapNativePresentationTex : OutputTex, false,
-                            0, 0, 192, true, false, 0, 0, 0, false,
+                            0, 0, 192, true, false, 0, 0, 0, OverlayOperator::BlackWhite,
                             physicalNative ? 1 : ScaleFactor, WholeSceneScaleRequested);
     CopiedBitmapNativePresentationValid = physicalNative;
     glBindBuffer(GL_UNIFORM_BUFFER, LayerConfigUBO);
@@ -12362,7 +6462,10 @@ bool GLRenderer2D::CanContinueBitmapRows(const u8* vram, u32 mask) const
     const u32* mapping = GPU2D.Num ? GPU.VRAMMap_BBG : GPU.VRAMMap_ABG;
     const size_t mappingSize = GPU2D.Num ? sizeof(GPU.VRAMMap_BBG) : sizeof(GPU.VRAMMap_ABG);
     if (!vram || sourceAddress < 0 || static_cast<u32>(sourceAddress) + stride > mask + 1 ||
-        std::memcmp(BitmapRowMapping, mapping, mappingSize) || Parent.NeedPartialRender ||
+        std::memcmp(BitmapRowMapping, mapping, mappingSize) ||
+        // A change since the previous frame has no earlier rows to flush.
+        // Preserve the barrier once this frame's stream has started.
+        (BitmapRowEnd != 0 && Parent.NeedPartialRender) ||
         (GPU2D.Num == 0 && GPU.CaptureEnable)) return false;
     for (int layer = 0; layer < 4; ++layer)
     {
@@ -12471,7 +6574,6 @@ void GLRenderer2D::FlushBitmapRowsBeforeGap(int nextLine)
     {
         PrepareBitmapRowRender(BitmapRowEnd);
         DoRenderSprites(BitmapRowEnd);
-        DoRenderSpritesNative(BitmapRowEnd);
         CountWholeScenePartialComposite(LastLine, BitmapRowEnd);
         RenderScreen(LastLine, BitmapRowEnd);
         LastLine = BitmapRowEnd;
@@ -12507,8 +6609,27 @@ void GLRenderer2D::DrawScanline(u32 line)
     UpdateAndRender(line);
 }
 
+bool GLRenderer2D::HasCaptureOnlyBlend() const
+{
+    // A partial render may already have displayed or captured part of this engine output.
+    if (GPU2D.Num != 0 || !Parent.PhysicalFinalUpscale || !WholeSceneScaleCaptureBacked ||
+        !GPU.CaptureEnable || WideMelon::Enabled() ||
+        LastLine != 0 || Parent.LastLine != 0 || Parent.LastCapLine != 0)
+        return false;
+
+    const u32 display = Parent.DispCntA;
+    const u32 capture = Parent.CaptureCnt;
+    const auto layout = DisplayCaptureLayout::Decode(capture);
+    // The physical LCD reads VRAM. Only capture consumes the composed Engine A image.
+    return ((display >> 16) & 3u) == 2 && layout.Height() == 192 &&
+           !(capture & ((1u << 24) | (1u << 25))) && DisplayCaptureLayout::BlendsBothSources(capture) &&
+           (GPU.VRAMMap_LCDC & (1u << layout.Bank)) &&
+           (GPU.VRAMMap_LCDC & (1u << ((display >> 18) & 3u)));
+}
+
 void GLRenderer2D::VBlank()
 {
+    ComposingBlendedCapture = !LegacyFilteredCapture && HasCaptureOnlyBlend();
     FlushBitmapRowsBeforeGap(192);
     if (BitmapRowCandidate) PrepareBitmapRowRender(192);
     BitmapRowCandidate = false;
@@ -12518,15 +6639,13 @@ void GLRenderer2D::VBlank()
 
     auto phaseStart = std::chrono::steady_clock::now();
     DoRenderSprites(192);
-    if (CanUseWholeSceneLegacyPath() || CanUseWholeSceneHighResPath() ||
-        CanUseWholeSceneOverlayOperatorPath() || CanUseWholeSceneFinalUpscalePath() ||
-        CanUsePhysicalFinalPostprocessNativeInputPath())
-        DoRenderSpritesNative(192);
     AddWholeSceneUpdateTiming(WholeSceneUpdateTiming.VBlankSpriteRender, ElapsedUS(phaseStart));
 
     phaseStart = std::chrono::steady_clock::now();
-    RenderScreen(LastLine, 192);
-    if (CanUseWholeSceneScalePath() &&
+    const bool opaqueMovie = Parent.Movies && !LastLine && !BitmapRowRendering &&
+        Parent.PrepareOpaqueMovie(*this);
+    if (!opaqueMovie) RenderScreen(LastLine, 192, true);
+    if (!opaqueMovie && CanUseWholeSceneScalePath() &&
         !WholeSceneOutputExecutionSuppressesDeferredFinalizer(WholeScenePlan))
     {
         RenderScreenWholeSceneFinalizeFullFrame();
@@ -12536,11 +6655,12 @@ void GLRenderer2D::VBlank()
         BitmapRowRendering = false;
         UploadCompositorScanlines(0, 192);
     }
-    RenderCopiedCaptureOverlay();
+    if (!opaqueMovie) RenderCopiedCaptureOverlay();
     AddWholeSceneUpdateTiming(WholeSceneUpdateTiming.VBlankComposite, ElapsedUS(phaseStart));
 
     LastSpriteLine = 0;
     LastLine = 0;
+    ComposingBlendedCapture = false;
 }
 
 void GLRenderer2D::VBlankEnd()
@@ -12658,90 +6778,19 @@ void GLRenderer2D::UpdateScanlineConfig(int line)
 
     // windows
 
-    //cfg.WinRegs = GPU2D.WinCnt[2] | (GPU2D.WinCnt[3] << 8) | (GPU2D.WinCnt[1] << 16) | (GPU2D.WinCnt[0] << 24);
-    if (GPU2D.DispCnt & 0xE000)
-        cfg.WinRegs = GPU2D.WinCnt[2];
-    else
-        cfg.WinRegs = 0xFF;
-
-    if (GPU2D.DispCnt & (1<<15))
-        cfg.WinRegs |= (GPU2D.WinCnt[3] << 8);
-    else
-        cfg.WinRegs |= 0xFF00;
-
-    if (GPU2D.DispCnt & (1<<14))
-        cfg.WinRegs |= (GPU2D.WinCnt[1] << 16);
-    else
-        cfg.WinRegs |= 0xFF0000;
-
-    if (GPU2D.DispCnt & (1<<13))
-        cfg.WinRegs |= (GPU2D.WinCnt[0] << 24);
-    else
-        cfg.WinRegs |= 0xFF000000;
-
-    cfg.OBJWindowEnabled = (GPU2D.DispCnt & (1 << 15)) != 0;
-    if (cfg.OBJWindowEnabled)
-        cfg.OBJWindowEnabled |= WideOBJWindowProofBits;
-    cfg.WinMask = 0;
-
-    if ((GPU2D.DispCnt & (1<<13)) && (GPU2D.Win0Active & 0x1))
+    const auto windowLatch = LatchWindowScanline(cfg,GPU2D,WideOBJWindowProofBits);
+    GPU2D.Win0Active=windowLatch[0];GPU2D.Win1Active=windowLatch[1];
+    if (!GPU2D.Num && (DispCnt&8) && WideMelon::ExtendWindows && WideMelon::Width()>256)
     {
-        int x0 = GPU2D.Win0Coords[0];
-        int x1 = GPU2D.Win0Coords[1];
-
-        if (x0 <= x1)
-        {
-            cfg.WinPos[0] = x0;
-            cfg.WinPos[1] = x1;
-            if (GPU2D.Win0Active == 0x3)
-                cfg.WinMask |= (1<<0);
-            cfg.WinMask |= (1<<1);
-            GPU2D.Win0Active &= ~0x2;
-        }
-        else
-        {
-            cfg.WinPos[0] = x1;
-            cfg.WinPos[1] = x0;
-            if (GPU2D.Win0Active == 0x3)
-                cfg.WinMask |= (1<<0);
-            cfg.WinMask |= (1<<2);
-            GPU2D.Win0Active |= 0x2;
-        }
-    }
-    else
-    {
-        cfg.WinPos[0] = 256;
-        cfg.WinPos[1] = 256;
-    }
-
-    if ((GPU2D.DispCnt & (1<<14)) && (GPU2D.Win1Active & 0x1))
-    {
-        int x0 = GPU2D.Win1Coords[0];
-        int x1 = GPU2D.Win1Coords[1];
-
-        if (x0 <= x1)
-        {
-            cfg.WinPos[2] = x0;
-            cfg.WinPos[3] = x1;
-            if (GPU2D.Win1Active == 0x3)
-                cfg.WinMask |= (1<<3);
-            cfg.WinMask |= (1<<4);
-            GPU2D.Win1Active &= ~0x2;
-        }
-        else
-        {
-            cfg.WinPos[2] = x1;
-            cfg.WinPos[3] = x0;
-            if (GPU2D.Win1Active == 0x3)
-                cfg.WinMask |= (1<<3);
-            cfg.WinMask |= (1<<5);
-            GPU2D.Win1Active |= 0x2;
-        }
-    }
-    else
-    {
-        cfg.WinPos[2] = 256;
-        cfg.WinPos[3] = 256;
+        // The sprite texture upload follows this latch. Use current guest OAM
+        // when it changed before this line, including its geometry proof.
+        const auto* oam=reinterpret_cast<const u16*>(GPU.OAM);
+        auto window=cfg;
+        if ((cfg.OBJWindowEnabled&1) && (GPU.OAMDirty&1))
+            window.OBJWindowEnabled=1u|WideOBJWindowProof(oam);
+        BannerPermissions[line]=WideBannerPermissions(window,line,[&](int x,int y){
+            return WideOBJWindowAtPixel(GPU,GPU2D,oam,x,y);
+        });
     }
 
     for (int layer = 0; layer < 4; layer++)
@@ -12758,16 +6807,83 @@ void GLRenderer2D::UpdateScanlineConfig(int line)
     cfg.BlendCoef[1] = EVB;
     cfg.BlendCoef[2] = EVY;
     cfg.BlendCoef[3] = 0;
+    LatchAffineScanlinePresentation(line);
 };
 
+void GLRenderer2D::LatchAffineScanlinePresentation(int line)
+{
+    auto& current = ScanlineConfig.uScanline[line];
+    for (int layer = 2; layer < 4; ++layer)
+    {
+        current.BGOffset[layer][2] = 0;
+        current.BGOffset[layer][3] = 0;
+    }
+
+    const auto previous = PreviousAffineScanline;
+    PreviousAffineScanline.Line = -2;
+    const u32 displayMode = (DispCnt >> 16) & (GPU2D.Num ? 1u : 3u);
+    const bool windowed = (DispCnt & 0xe000u) != 0;
+    if (ScaleFactor <= 1 || !WholeSceneScaleHybridStrictAffineHighRes ||
+        CompositionMode() != RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale ||
+        GPU.VCount != line || !UnitEnabled || ForcedBlank || !GPU.ScreensEnabled ||
+        displayMode != 1 || GPU.CaptureEnable ||
+        (windowed && (DispCnt & 8u)))
+        return;
+
+    const u16 brightness = GPU2D.Num ? GPU.MasterBrightnessB : GPU.MasterBrightnessA;
+    PreviousAffineScanline = {line, DispCnt, {BGCnt[2], BGCnt[3]}, GPU.ScreenSwap, brightness};
+    if (line == 0 || previous.Line != line - 1 || previous.Display != DispCnt ||
+        previous.ScreenSwap != GPU.ScreenSwap)
+        return;
+
+    auto& before = ScanlineConfig.uScanline[line - 1];
+    if (before.BlendCnt != current.BlendCnt || before.EnableOBJ != current.EnableOBJ ||
+        !std::equal(std::begin(before.BGPrio), std::end(before.BGPrio), std::begin(current.BGPrio)))
+        return;
+    if (windowed && (before.WinRegs != current.WinRegs || before.WinMask != current.WinMask ||
+        previous.MasterBrightness != brightness ||
+        !std::equal(std::begin(before.BlendCoef), std::end(before.BlendCoef), std::begin(current.BlendCoef))))
+        return;
+    const bool changedWindow = windowed &&
+        !std::equal(std::begin(before.WinPos), std::end(before.WinPos), std::begin(current.WinPos));
+
+    for (int layer = 2; layer < 4; ++layer)
+    {
+        const int affine = layer - 2;
+        const int type = LayerConfig.uBGConfig[layer].Type;
+        if (type < 2 || type > (windowed ? 5u : 3u) || current.BGPrio[layer] >= 4 ||
+            (BGCnt[layer] & (1u << 6)) || previous.Control[affine] != BGCnt[layer])
+            continue;
+
+        const auto& a = before.BGRotscale[affine];
+        const auto& b = current.BGRotscale[affine];
+        auto& from = before.BGOffset[layer];
+        const auto& to = current.BGOffset[layer];
+        // Only the coordinates come from the following row. This row keeps
+        // its own source, palette and blend factors in the compositor.
+        const auto steps = ChooseAffineScanlinePresentation(
+            {from[0], from[1], a[0], a[2], a[1], a[3]},
+            {to[0], to[1], b[0], b[2], b[1], b[3]});
+        if (steps)
+        {
+            // Both paths can use the coordinate step. Only the native
+            // filter input requires identical window state across the pair.
+            from[2] = windowed && !changedWindow ? s32(u32(steps->X) | 0x80000000u) : steps->X;
+            from[3] = steps->Y;
+        }
+    }
+}
+
 void GLRenderer2D::BuildWideCoverPolicies(int ystart, int yend, u32 (&policies)[192][2],
-                                         u32 (*verticalPolicies)[2]) const
+                                         u32 (*verticalPolicies)[2], WidePatternRows* patterns) const
 {
     u8* vram;
     u32 mask;
     GPU2D.GetBGVRAM(vram, mask);
     int captureInfo[32];
     GPU2D.GetCaptureInfo_BG(captureInfo);
+    WideTextCoverSource sources[4]{};
+    u32 multicolor=0;
     for (int layer = 1; layer < 4; ++layer)
     {
         const auto& cfg = LayerConfig.uBGConfig[layer];
@@ -12786,61 +6902,26 @@ void GLRenderer2D::BuildWideCoverPolicies(int ystart, int yend, u32 (&policies)[
         const WideTextCoverSource source {vram, mask, &GPU.Palette[GPU2D.Num ? 0x400 : 0],
             cfg.Size[0], cfg.Size[1], cfg.MapOffset, cfg.TileOffset, cfg.Type == 1};
         u32 color = 0;
-        if (!source.UniformColor(color)) continue;
-        auto policyAt = [&](int x, int y, u32 verticalOBJProof = 0) -> u32
-        {
-            const auto& row = ScanlineConfig.uScanline[y];
-            if (row.BGMosaicEnable[layer] || row.BGPrio[layer] == 0xFFFFFFFFu) return 0;
-            const u32 permissions = WideWindowPermissions(row, x, row.OBJWindowEnabled != 0, verticalOBJProof);
-            if (permissions == 0x100 || !(permissions & (1u << layer))) return 0;
-            for (int other = 0; other < 4; ++other)
-                if (other != layer && (permissions & (1u << other)) &&
-                    (row.BGPrio[other] < row.BGPrio[layer] ||
-                     (row.BGPrio[other] == row.BGPrio[layer] && other < layer))) return 0;
-            // Sprite bounds are conservative, including transparent texels.
-            if (row.EnableOBJ && (permissions & (1u << 4)))
+        if (!source.UniformColor(color)) color = WideTextCoverSource::Transparent;
+        sources[layer]=source;
+        if (color==WideTextCoverSource::Transparent) multicolor |= 1u<<layer;
+        BuildWideTextCoverPolicies(source,ScanlineConfig.uScanline,layer,color,ystart,yend,policies,verticalPolicies,
+            [&](int x,int y,bool nativePixel)
+            {
                 for (int i = 0; i < NumSprites; ++i)
                 {
                     const auto& sprite = SpriteConfig.uOAM[i];
-                    int sx = sprite.Position[0] & 511;
-                    if (sx >= 256) sx -= 512;
-                    const int sy = (y - sprite.Position[1]) & 255;
-                    if (x >= sx && x < sx + sprite.BoundSize[0] && sy < sprite.BoundSize[1]) return 0;
+                    if (WideCoverSpriteOverlaps(sprite.Position[0],sprite.Position[1],
+                        sprite.BoundSize[0],sprite.BoundSize[1],x,y))
+                        return !nativePixel || WideCoverOBJAtPixel(GPU,GPU2D,OAM,x,y);
                 }
-            return MakeWideWindowPolicy(row, 0, x, row.OBJWindowEnabled != 0, false, layer, color,
-                verticalOBJProof ? static_cast<int>(permissions) : -1);
-        };
-        for (int y = ystart; y < yend; ++y)
-        {
-            const auto& row = ScanlineConfig.uScanline[y];
-            if (row.BGMosaicEnable[layer] || row.BGPrio[layer] == 0xFFFFFFFFu) continue;
-            // Require opaque coverage at both native edges on this row;
-            // a one-sided panel is insufficient. Interior holes are allowed.
-            if (!source.OpaqueAt(row.BGOffset[layer][0], row.BGOffset[layer][1]) ||
-                !source.OpaqueAt(row.BGOffset[layer][0] + 255, row.BGOffset[layer][1])) continue;
-            for (int side = 0; side < 2; ++side)
-            {
-                if (const u32 policy = policyAt(side ? 255 : 0, y)) policies[y][side] = policy;
-            }
-        }
-        if (!verticalPolicies) continue;
-        for (int x = 0; x < 256; ++x)
-        {
-            const auto& top = ScanlineConfig.uScanline[0];
-            const auto& bottom = ScanlineConfig.uScanline[191];
-            // A uniform source can contain transparent holes. Prove this
-            // column at both ends independently of the left/right row proof.
-            if (!source.OpaqueAt(top.BGOffset[layer][0] + x, top.BGOffset[layer][1]) ||
-                !source.OpaqueAt(bottom.BGOffset[layer][0] + x, bottom.BGOffset[layer][1])) continue;
-            for (int side = 0; side < 2; ++side)
-            {
-                const int y = side ? 191 : 0;
-                if (y < ystart || y >= yend) continue;
-                if (const u32 policy = policyAt(x, y, side ? WideOBJClearBottom : WideOBJClearTop))
-                    verticalPolicies[x][side] = policy;
-            }
-        }
+                return false;
+            });
     }
+    if (patterns)
+        for (int bg=1;bg<4;++bg)
+            if (multicolor&(1u<<bg))
+                BuildWidePatternBands(sources,ScanlineConfig.uScanline,bg,BannerPermissions,ystart,yend,*patterns);
 }
 
 void GLRenderer2D::UpdateLayerConfig()
@@ -12998,7 +7079,6 @@ void GLRenderer2D::UpdateLayerConfig()
                 BGVRAMRange[layer][0] = 0xFFFFFFFF;
                 BGVRAMRange[layer][1] = 0xFFFFFFFF;
                 BGVRAMRange[layer][2] = mapoffset;
-                BGVRAMRange[layer][3] = mapsz;
 
                 if (bgcnt & (1<<2))
                 {
@@ -13045,6 +7125,8 @@ void GLRenderer2D::UpdateLayerConfig()
                 else
                     cfg.Type = 4;
 
+                // Dirty tracking uses the byte length after accounting for the pixel format.
+                BGVRAMRange[layer][3] = mapsz;
                 cfg.TileOffset = tileoffset;
                 cfg.MapOffset = mapoffset;
 
@@ -13121,10 +7203,11 @@ void GLRenderer2D::UpdateLayerConfig()
     glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(LayerConfig), &LayerConfig);
 }
 
-void GLRenderer2D::UpdateOAM(int ystart, int yend)
+void GLRenderer2D::UpdateOAM(const u16* oam)
 {
+    NumSprites = 0;
+    SpriteUseMosaic = false;
     auto& cfg = SpriteConfig;
-    u16* oam = OAM;
 
     // determine which parts of VRAM were used for captures
     int capturemask = GPU2D.Num ? 0x7 : 0xF;
@@ -13133,33 +7216,18 @@ void GLRenderer2D::UpdateOAM(int ystart, int yend)
 
     for (int i = 0; i < 32; i++)
     {
-        s16* rotscale = (s16*)&oam[(i * 16) + 3];
+        const auto* rotscale = &oam[(i * 16) + 3];
         auto& rotdst = cfg.uRotscale[i];
 
-        rotdst[0] = rotscale[0];
-        rotdst[1] = rotscale[4];
-        rotdst[2] = rotscale[8];
-        rotdst[3] = rotscale[12];
+        rotdst[0] = s16(rotscale[0]);
+        rotdst[1] = s16(rotscale[4]);
+        rotdst[2] = s16(rotscale[8]);
+        rotdst[3] = s16(rotscale[12]);
     }
-
-    const u8 spritewidth[16] =
-    {
-        8, 16, 8, 8,
-        16, 32, 8, 8,
-        32, 32, 16, 8,
-        64, 64, 32, 8
-    };
-    const u8 spriteheight[16] =
-    {
-        8, 8, 16, 8,
-        16, 8, 32, 8,
-        32, 16, 32, 8,
-        64, 32, 64, 8
-    };
 
     for (int sprnum = 0; sprnum < 128; sprnum++)
     {
-        u16* attrib = &oam[sprnum * 4];
+        const u16* attrib = &oam[sprnum * 4];
 
         u32 sprtype = (attrib[0] >> 8) & 0x3;
         if (sprtype == 2) // sprite disabled
@@ -13172,25 +7240,14 @@ void GLRenderer2D::UpdateOAM(int ystart, int yend)
         s32 xpos = (s32)(attrib[1] << 23) >> 23;
         s32 ypos = (s32)(attrib[0] << 24) >> 24;
 
-        u32 sizeparam = (attrib[0] >> 14) | ((attrib[1] & 0xC000) >> 12);
-        s32 width = spritewidth[sizeparam];
-        s32 height = spriteheight[sizeparam];
-        s32 boundwidth = width;
-        s32 boundheight = height;
-
-        if (sprtype == 3)
-        {
-            // double-size rotscale sprite
-            boundwidth <<= 1;
-            boundheight <<= 1;
-        }
+        const auto geometry = OBJGeometry::Decode(attrib[0], attrib[1]);
+        s32 width = geometry.Width, height = geometry.Height;
+        s32 boundwidth = geometry.BoundWidth, boundheight = geometry.BoundHeight;
 
         if (xpos <= -boundwidth)
             continue;
 
-        bool yc0 = ((ypos + boundheight) > ystart) && (ypos < yend);
-        bool yc1 = (((ypos&0xFF) + boundheight) > ystart) && ((ypos&0xFF) < yend);
-        if (!(yc0 || yc1))
+        if (ypos + boundheight <= 0 && (ypos & 255) >= 192)
             continue;
 
         u32 sprmode = (attrib[0] >> 10) & 0x3;
@@ -13238,6 +7295,7 @@ void GLRenderer2D::UpdateOAM(int ystart, int yend)
         sprcfg.BGPrio = (attrib[2] >> 10) & 0x3;
 
         u32 tilenum = attrib[2] & 0x3FF;
+        const auto source = OBJSourceLayout::Decode(attrib[0], attrib[1], attrib[2], GPU2D.DispCnt);
 
         if (sprmode == 3)
         {
@@ -13247,28 +7305,14 @@ void GLRenderer2D::UpdateOAM(int ystart, int yend)
 
             if (GPU2D.DispCnt & (1<<6))
             {
-                // 1D mapping
-                sprcfg.TileOffset = tilenum << (7 + ((GPU2D.DispCnt >> 22) & 0x1));
-                sprcfg.TileStride = width * 2;
+                sprcfg.TileOffset = source.Base;
+                sprcfg.TileStride = source.Stride;
             }
             else
             {
                 bool is256 = !!(GPU2D.DispCnt & (1<<5));
                 int capblock = -1;
-
-                u32 tileoffset, tilestride;
-                if (is256)
-                {
-                    // 2D mapping, 256 pixels
-                    tileoffset = ((tilenum & 0x01F) << 4) + ((tilenum & 0x3E0) << 7);
-                    tilestride = 256 * 2;
-                }
-                else
-                {
-                    // 2D mapping, 128 pixels
-                    tileoffset = ((tilenum & 0x00F) << 4) + ((tilenum & 0x3F0) << 7);
-                    tilestride = 128 * 2;
-                }
+                u32 tileoffset = source.Base, tilestride = source.Stride;
 
                 // if this is a direct color bitmap, and the width is 128 or 256
                 // then it might be a display capture
@@ -13310,20 +7354,8 @@ void GLRenderer2D::UpdateOAM(int ystart, int yend)
         }
         else
         {
-            if (GPU2D.DispCnt & (1<<4))
-            {
-                // 1D mapping
-                sprcfg.TileOffset = tilenum << (5 + ((GPU2D.DispCnt >> 20) & 0x3));
-                sprcfg.TileStride = (width >> 3) * 32;
-                if (attrib[0] & (1<<13))
-                    sprcfg.TileStride <<= 1;
-            }
-            else
-            {
-                // 2D mapping
-                sprcfg.TileOffset = tilenum << 5;
-                sprcfg.TileStride = 32 * 32;
-            }
+            sprcfg.TileOffset = source.Base;
+            sprcfg.TileStride = source.Stride;
 
             if (attrib[0] & (1<<13))
             {
@@ -13718,27 +7750,7 @@ bool GLRenderer2D::RebuildEnhancedOBJSource(
     // Bound hidden-RGB extension to the selected scaler's actual native input
     // footprint. This conditions otherwise meaningless transparent palette
     // RGB before reconstruction; it does not alter semantic source alpha.
-    int padRadius = 1;
-    switch (sourceEnhancement)
-    {
-    case StrictAffineSourceEnhancementDecision::Spline36CachedAffineSources:
-        padRadius = 3;
-        break;
-    case StrictAffineSourceEnhancementDecision::ArtCNNCachedAffineSources:
-        padRadius = 7;
-        break;
-    case StrictAffineSourceEnhancementDecision::CuNNyCachedAffineSources:
-        padRadius = 6;
-        break;
-    case StrictAffineSourceEnhancementDecision::NNEDI3CachedAffineSources:
-        padRadius = 8;
-        break;
-    case StrictAffineSourceEnhancementDecision::XBRZCachedAffineSources:
-        padRadius = 2;
-        break;
-    default:
-        break;
-    }
+    const int padRadius = StrictAffineCachedSourcePaddingRadius(sourceEnhancement);
     GLint padRadiusLoc =
         glGetUniformLocation(TransparentRGBPadShader, "uPadRadius");
     if (padRadiusLoc >= 0)
@@ -13814,7 +7826,7 @@ bool GLRenderer2D::RebuildEnhancedOBJSource(
 
 bool GLRenderer2D::PrepareStrictAffineEnhancedOBJSources(
     StrictAffineSourceEnhancementDecision sourceEnhancement,
-    int sourceModelIndex)
+    int sourceModelIndex, int ordinaryMarker)
 {
     const int sourceScale = StrictAffineCachedSourceScale(sourceEnhancement,
                                                           ScaleFactor);
@@ -13828,7 +7840,7 @@ bool GLRenderer2D::PrepareStrictAffineEnhancedOBJSources(
     std::fill(std::begin(ConnectedOBJSourcePartnerPlusOne), std::end(ConnectedOBJSourcePartnerPlusOne), 0);
     std::memset(EnhancedOBJSourceRegions, 0, sizeof(EnhancedOBJSourceRegions));
     std::vector<ConnectedOBJSourcePair> pairs;
-    int pairIndex[128], degree[128] {};
+    int pairIndex[128];
     std::fill(pairIndex, pairIndex + 128, -1);
     if (WholeSceneScaleHybridStrictAffineConnectedSources)
     {
@@ -13846,21 +7858,12 @@ bool GLRenderer2D::PrepareStrictAffineEnhancedOBJSources(
             out.Priority = s.BGPrio; out.Mosaic = s.Mosaic;
             return out;
         };
-        for (int i = 0; i + 1 < NumSprites; i++)
-        {
-            ConnectedOBJSourcePair pair;
-            // Count larger neighbors too, so a three-piece object cannot be
-            // partially grouped merely because one adjacent pair exceeds 64.
-            if (!PlanConnectedOBJSourcePair(input(i), input(i + 1), pair, 128)) continue;
-            pair.Members[0] = i; pair.Members[1] = i + 1;
-            pairs.push_back(pair);
-            degree[i]++; degree[i + 1]++;
-        }
+        std::array<ConnectedOBJSourceInput,128> sources;
+        for (int i = 0; i < NumSprites; ++i) sources[i] = input(i);
+        pairs = PlanConnectedOBJSourcePairs(sources.data(), NumSprites);
         for (size_t p = 0; p < pairs.size(); p++)
         {
             const auto& pair = pairs[p];
-            if (degree[pair.Members[0]] != 1 || degree[pair.Members[1]] != 1) continue;
-            if (pair.Width > 64 || pair.Height > 64) continue;
             u64 hash = 1469598103934665603ull;
             auto add = [&](u64 v) { hash ^= v; hash *= 1099511628211ull; };
             add(pair.Width); add(pair.Height);
@@ -13889,7 +7892,7 @@ bool GLRenderer2D::PrepareStrictAffineEnhancedOBJSources(
     for (int sprite = 0; sprite < NumSprites; sprite++)
     {
         const auto& source = SpriteConfig.uOAM[sprite];
-        if (source.Rotscale == static_cast<u32>(-1) || source.Type >= 3)
+        if ((sprite != ordinaryMarker && source.Rotscale == static_cast<u32>(-1)) || source.Type >= 3)
             continue;
 
         hasActiveAffineOBJ = true;
@@ -13926,7 +7929,7 @@ bool GLRenderer2D::PrepareStrictAffineEnhancedOBJSources(
     return hasActiveAffineOBJ && allReady;
 }
 
-bool GLRenderer2D::EnsureDeferredStrictAffineHistoricalBGLayerTexture(
+bool GLRenderer2D::CopyHistoricalBGLayer(
     int epoch, int layer, int width, int height)
 {
     if (epoch < 0 ||
@@ -13934,44 +7937,58 @@ bool GLRenderer2D::EnsureDeferredStrictAffineHistoricalBGLayerTexture(
                                       MaxHistoricalSourceEpochs) ||
         layer < 0 || layer >= 4 || width <= 0 || height <= 0)
         return false;
-    if (DeferredStrictAffineHistoricalBGLayerWidth[epoch][layer] ==
-            static_cast<u32>(width) &&
-        DeferredStrictAffineHistoricalBGLayerHeight[epoch][layer] ==
-            static_cast<u32>(height))
-        return true;
+    auto& oldWidth = DeferredStrictAffineHistoricalBGLayerWidth[epoch][layer];
+    auto& oldHeight = DeferredStrictAffineHistoricalBGLayerHeight[epoch][layer];
+    const bool resize = oldWidth != u32(width) || oldHeight != u32(height);
 
-    glBindTexture(GL_TEXTURE_2D,
-                  DeferredStrictAffineHistoricalBGLayerTex[epoch][layer]);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA,
-                 GL_UNSIGNED_BYTE, nullptr);
-    glBindTexture(GL_TEXTURE_2D,
-                  DeferredStrictAffineHistoricalBGLayerMetaTex[epoch][layer]);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA,
-                 GL_UNSIGNED_BYTE, nullptr);
-    DeferredStrictAffineHistoricalBGLayerWidth[epoch][layer] = width;
-    DeferredStrictAffineHistoricalBGLayerHeight[epoch][layer] = height;
-    glBindFramebuffer(GL_FRAMEBUFFER,
-                      DeferredStrictAffineHistoricalBGLayerFB[epoch][layer]);
-    glFramebufferTexture(
-        GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-        DeferredStrictAffineHistoricalBGLayerTex[epoch][layer], 0);
-    glFramebufferTexture(
-        GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1,
-        DeferredStrictAffineHistoricalBGLayerMetaTex[epoch][layer], 0);
-    const GLenum drawBuffers[2] = {
-        GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1
-    };
-    glDrawBuffers(2, drawBuffers);
-    return glCheckFramebufferStatus(GL_FRAMEBUFFER) ==
-        GL_FRAMEBUFFER_COMPLETE;
+    // Save both attachments before the live layer changes. Most snapshots
+    // never become blit sources, so do not build a destination FBO per band.
+    const bool direct = glCopyImageSubData && BGLayerTex[layer] && BGLayerMetaTex[layer];
+    if (!direct)
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, BGLayerFB[layer]);
+    for (int attachment = 0; attachment < 2; ++attachment)
+    {
+        const GLuint target = attachment == 0
+            ? DeferredStrictAffineHistoricalBGLayerTex[epoch][layer]
+            : DeferredStrictAffineHistoricalBGLayerMetaTex[epoch][layer];
+        if (resize || !direct)
+            glBindTexture(GL_TEXTURE_2D, target);
+        if (resize)
+        {
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0,
+                         GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            GLint allocatedWidth = 0, allocatedHeight = 0;
+            glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &allocatedWidth);
+            glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &allocatedHeight);
+            if (allocatedWidth != width || allocatedHeight != height)
+            {
+                // One texture may already have changed. Retry both next time.
+                oldWidth = oldHeight = 0;
+                return false;
+            }
+        }
+        if (direct)
+        {
+            const GLuint source = attachment == 0 ? BGLayerTex[layer] : BGLayerMetaTex[layer];
+            glCopyImageSubData(source, GL_TEXTURE_2D, 0, 0, 0, 0,
+                               target, GL_TEXTURE_2D, 0, 0, 0, 0, width, height, 1);
+        }
+        else
+        {
+            glReadBuffer(GL_COLOR_ATTACHMENT0 + attachment);
+            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
+        }
+    }
+    oldWidth = width;
+    oldHeight = height;
+    return true;
 }
 
 bool GLRenderer2D::EnsureDeferredStrictAffineHistoricalEnhancedBGLayerTexture(
     int epoch, int layer, int width, int height)
 {
     if (epoch < 0 ||
-        epoch >= static_cast<int>(DeferredScanlineStrictAffineInputs::
-                                      MaxHistoricalSourceEpochs) ||
+        epoch >= HistoricalEnhancedSlots ||
         layer < 0 || layer >= 4 || width <= 0 || height <= 0)
         return false;
     if (DeferredStrictAffineHistoricalEnhancedBGLayerWidth[epoch][layer] ==
@@ -13985,8 +8002,8 @@ bool GLRenderer2D::EnsureDeferredStrictAffineHistoricalEnhancedBGLayerTexture(
         DeferredStrictAffineHistoricalEnhancedBGLayerTex[epoch][layer]);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, width, height, 0, GL_RGBA,
                  GL_HALF_FLOAT, nullptr);
-    DeferredStrictAffineHistoricalEnhancedBGLayerWidth[epoch][layer] = width;
-    DeferredStrictAffineHistoricalEnhancedBGLayerHeight[epoch][layer] = height;
+    DeferredStrictAffineHistoricalEnhancedBGLayerWidth[epoch][layer] = 0;
+    DeferredStrictAffineHistoricalEnhancedBGLayerHeight[epoch][layer] = 0;
     glBindFramebuffer(
         GL_FRAMEBUFFER,
         DeferredStrictAffineHistoricalEnhancedBGLayerFB[epoch][layer]);
@@ -13994,8 +8011,11 @@ bool GLRenderer2D::EnsureDeferredStrictAffineHistoricalEnhancedBGLayerTexture(
         GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
         DeferredStrictAffineHistoricalEnhancedBGLayerTex[epoch][layer], 0);
     glDrawBuffer(GL_COLOR_ATTACHMENT0);
-    return glCheckFramebufferStatus(GL_FRAMEBUFFER) ==
-        GL_FRAMEBUFFER_COMPLETE;
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+        return false;
+    DeferredStrictAffineHistoricalEnhancedBGLayerWidth[epoch][layer] = width;
+    DeferredStrictAffineHistoricalEnhancedBGLayerHeight[epoch][layer] = height;
+    return true;
 }
 
 void GLRenderer2D::PreserveDeferredStrictAffineHistoricalSourceEpoch(
@@ -14007,7 +8027,7 @@ void GLRenderer2D::PreserveDeferredStrictAffineHistoricalSourceEpoch(
     u8 deferredLayerPreDirty)
 {
     if (!WholeSceneScaleHybridStrictAffineHighRes ||
-        WholeSceneScaleMode !=
+        CompositionMode() !=
             RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale ||
         ScaleFactor <= 1 || line <= 0 || line >= 192 ||
         registerLayerPreDirty != 0 || deferredLayerPreDirty != 0)
@@ -14055,6 +8075,27 @@ void GLRenderer2D::PreserveDeferredStrictAffineHistoricalSourceEpoch(
     if (dirtyMask == 0)
         return;
 
+    if (epochIndex >= CachedHistoricalEpochs)
+    {
+        if (!HasSupportedDeferredStrictAffineRecordedState())
+        {
+            DeferredStrictAffineHistoricalSourceEpochOverflow = true;
+            return;
+        }
+        // Bound the extra native storage to two RGBA8 surfaces per 256x256
+        // tile layer. Larger or affine backgrounds retain the short history.
+        for (int layer = 0; layer < 4; ++layer)
+        {
+            const auto& source = LayerConfig.uBGConfig[layer];
+            if ((dirtyMask & (1u << layer)) &&
+                (source.Type > 1 || source.Size[0] > 256 || source.Size[1] > 256))
+            {
+                DeferredStrictAffineHistoricalSourceEpochOverflow = true;
+                return;
+            }
+        }
+    }
+
     auto& epoch = DeferredStrictAffineHistoricalSourceEpochs[epochIndex];
     epoch = {};
     epoch.Attempted = true;
@@ -14063,7 +8104,10 @@ void GLRenderer2D::PreserveDeferredStrictAffineHistoricalSourceEpoch(
     epoch.SourceGeneration = BuildWholeSceneRepresentationSourceGeneration();
     epoch.SpriteGeneration = SpriteSourceGeneration;
     for (int layer = 0; layer < 4; layer++)
+    {
         epoch.BGLayerGeneration[layer] = BGLayerSourceGeneration[layer];
+        epoch.ArtworkGeneration[layer] = BGLayerArtworkGeneration[layer];
+    }
     epoch.SourceEnhancement =
         CurrentStrictAffineSourceEnhancementDecision(true);
     epoch.SourceModelIndex = epoch.SourceEnhancement ==
@@ -14084,27 +8128,12 @@ void GLRenderer2D::PreserveDeferredStrictAffineHistoricalSourceEpoch(
             continue;
         const auto& source = LayerConfig.uBGConfig[layer];
         if (source.Type >= 6 || source.Size[0] == 0 || source.Size[1] == 0 ||
-            !EnsureDeferredStrictAffineHistoricalBGLayerTexture(
-                epochIndex, layer, source.Size[0], source.Size[1]))
+            !CopyHistoricalBGLayer(epochIndex, layer, source.Size[0], source.Size[1]))
         {
             nativeReady = false;
             continue;
         }
 
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, BGLayerFB[layer]);
-        glBindFramebuffer(
-            GL_DRAW_FRAMEBUFFER,
-            DeferredStrictAffineHistoricalBGLayerFB[epochIndex][layer]);
-        glReadBuffer(GL_COLOR_ATTACHMENT0);
-        glDrawBuffer(GL_COLOR_ATTACHMENT0);
-        glBlitFramebuffer(0, 0, source.Size[0], source.Size[1],
-                          0, 0, source.Size[0], source.Size[1],
-                          GL_COLOR_BUFFER_BIT, GL_NEAREST);
-        glReadBuffer(GL_COLOR_ATTACHMENT1);
-        glDrawBuffer(GL_COLOR_ATTACHMENT1);
-        glBlitFramebuffer(0, 0, source.Size[0], source.Size[1],
-                          0, 0, source.Size[0], source.Size[1],
-                          GL_COLOR_BUFFER_BIT, GL_NEAREST);
         epoch.NativeBGMask |= layerBit;
         if (source.Clamp) epoch.BGClampMask |= layerBit;
     }
@@ -14121,7 +8150,8 @@ void GLRenderer2D::PreserveDeferredStrictAffineHistoricalSourceEpoch(
     // Native snapshots and their provenance remain intact. Copy existing
     // scaled products at the original boundary only while a consumer remains
     // possible. Cache misses are reconstructed from native snapshots on demand.
-    if (cached && nativeReady && HasSupportedDeferredStrictAffineRecordedState())
+    if (epochIndex < CachedHistoricalEpochs && cached && nativeReady &&
+        HasSupportedDeferredStrictAffineRecordedState())
     {
         const int sourceScale = StrictAffineCachedSourceScale(epoch.SourceEnhancement, ScaleFactor);
         // Affine BGs can own the deferred representation itself. Keep their
@@ -14172,41 +8202,147 @@ void GLRenderer2D::PreserveDeferredStrictAffineHistoricalSourceEpoch(
     epoch.Valid = nativeReady && epoch.NativeBGMask == dirtyMask;
 }
 
-bool GLRenderer2D::PrepareDeferredStrictAffineHistoricalEnhancedBGs(
-    u32 requiredBGMask, StrictAffineSourceEnhancementDecision sourceEnhancement,
-    int sourceModelIndex)
+// Pack adjacent one-line versions into one reconstruction and one compositor
+// draw. Each row keeps its own filter neighbourhood, including the native
+// colour and metadata taps used for coverage. Never splice just the centres.
+bool GLRenderer2D::PrepareHistoricalTextBatch(
+    u32 textMask, int sourceModelIndex, HistoricalTextBatch& batch)
 {
-    if (DeferredStrictAffineHistoricalSourceEpochOverflow ||
-        DeferredStrictAffineHistoricalSourceEpochCount == 0) return false;
-    const int sourceScale = StrictAffineCachedSourceScale(sourceEnhancement, ScaleFactor);
-    for (u32 index = 0; index < DeferredStrictAffineHistoricalSourceEpochCount; ++index)
+    constexpr auto art = StrictAffineSourceEnhancementDecision::ArtCNNCachedAffineSources;
+    constexpr int size = HistoricalTextBatch::Height;
+    constexpr int strip = HistoricalTextBatch::Strip;
+    constexpr int half = strip / 2;
+    const int scale = StrictAffineCachedSourceScale(art, ScaleFactor);
+    const int margin = TextBGFilterMargin(WholeSceneScaleAlgorithm, AffineAlpha, scale);
+    const auto& epochs = DeferredStrictAffineHistoricalSourceEpochs;
+    // The last slot is scratch. Only use it for a run following a fully
+    // cached prefix so no earlier draw can overwrite the packed product.
+    u32 first = 0;
+    while (first < DeferredStrictAffineHistoricalSourceEpochCount &&
+           !(epochs[first].NativeBGMask & textMask & ~epochs[first].EnhancedBGMask))
+        ++first;
+    if (first + 1 >= DeferredStrictAffineHistoricalSourceEpochCount ||
+        scale != 4 || ScaleFactor != 4 || margin <= 0 || margin >= half ||
+        BitmapRowRendering || EndpointScanlinesBound || !glCopyImageSubData)
+        return false;
+
+    batch.First = first;
+    const int start = epochs[first].YStart;
+    for (u32 i = first; i < DeferredStrictAffineHistoricalSourceEpochCount &&
+                        batch.Count < HistoricalTextBatch::Capacity; ++i)
     {
-        auto& epoch = DeferredStrictAffineHistoricalSourceEpochs[index];
-        if (!epoch.Valid || epoch.SpriteGeneration != SpriteSourceGeneration ||
-            epoch.SourceEnhancement != sourceEnhancement ||
-            epoch.SourceModelIndex != sourceModelIndex) return false;
-        const u32 missing = requiredBGMask & epoch.NativeBGMask & ~epoch.EnhancedBGMask;
-        // Keep the same scaler support as the original eager historical
-        // publication. Do not widen eligibility for other source modes.
-        if (missing && sourceEnhancement != StrictAffineSourceEnhancementDecision::ArtCNNCachedAffineSources &&
-            sourceEnhancement != StrictAffineSourceEnhancementDecision::CuNNyCachedAffineSources &&
-            sourceEnhancement != StrictAffineSourceEnhancementDecision::NNEDI3CachedAffineSources &&
-            sourceEnhancement != StrictAffineSourceEnhancementDecision::XBRZCachedAffineSources) return false;
-        for (int layer = 0; layer < 4; ++layer)
+        const auto& epoch = epochs[i];
+        const int y = epoch.YStart;
+        if (y < 0 || y >= 192 || y != start + batch.Count || epoch.YEnd != y + 1)
+            break;
+
+        // Other frozen layers may use the live bindings only if both the
+        // decoded attachments and their enhanced product are still current.
+        u32 changed = epoch.NativeBGMask;
+        for (int k = 0; k < 4; ++k)
         {
-            const u32 bit = 1u << layer;
-            if (!(missing & bit)) continue;
-            const int width = DeferredStrictAffineHistoricalBGLayerWidth[index][layer];
-            const int height = DeferredStrictAffineHistoricalBGLayerHeight[index][layer];
-            if (!EnsureDeferredStrictAffineHistoricalEnhancedBGLayerTexture(
-                    index, layer, width * sourceScale, height * sourceScale) ||
-                !ReconstructEnhancedBGSource(
-                    DeferredStrictAffineHistoricalBGLayerFB[index][layer],
-                    DeferredStrictAffineHistoricalEnhancedBGLayerFB[index][layer],
-                    width, height, (epoch.BGClampMask & bit) != 0,
-                    sourceEnhancement, sourceModelIndex, sourceScale, false, 0)) return false;
-            epoch.EnhancedBGMask |= bit;
+            const u32 bit = 1u << k;
+            if ((changed & textMask & bit) &&
+                epoch.ArtworkGeneration[k] == BGLayerArtworkGeneration[k] &&
+                IsEnhancedBGLayerCurrent(k, scale, static_cast<u32>(WholeSceneScaleAlgorithm),
+                                         false, 0, art))
+                changed &= ~bit;
         }
+        if (!(changed & textMask) || (changed & (changed - 1)) ||
+            (changed & (epoch.EnhancedBGMask | epoch.BGClampMask)))
+            break;
+        int layer = 0;
+        while (!(changed & (1u << layer))) ++layer;
+        const auto& row = ScanlineConfig.uScanline[y];
+        const auto& source = LayerConfig.uBGConfig[layer];
+        const int src = row.BGOffset[layer][1] & (size - 1);
+        if ((batch.Count && batch.Layer != layer) || source.Type > 1 || source.Clamp ||
+            source.Size[0] != size || source.Size[1] != size ||
+            DeferredStrictAffineHistoricalBGLayerWidth[i][layer] != size ||
+            DeferredStrictAffineHistoricalBGLayerHeight[i][layer] != size ||
+            row.BGMosaicEnable[layer] || src < half || src >= size - half)
+            break;
+        batch.Layer = layer;
+        ++batch.Count;
+    }
+    if (batch.Count < 2)
+        return false;
+
+    const int layer = batch.Layer;
+    if (!EnsureDeferredStrictAffineHistoricalEnhancedBGLayerTexture(
+            CachedHistoricalEpochs, layer, size * scale, size * scale))
+        return false;
+    if (!HistoricalTextStripTex[0])
+    {
+        glGenTextures(2, HistoricalTextStripTex);
+        for (GLuint tex : HistoricalTextStripTex)
+        {
+            glBindTexture(GL_TEXTURE_2D, tex);
+            glDefaultTexParams(GL_TEXTURE_2D);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, size, size, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            GLint width = 0;
+            glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
+            if (width != size)
+            {
+                glDeleteTextures(2, HistoricalTextStripTex);
+                HistoricalTextStripTex[0] = HistoricalTextStripTex[1] = 0;
+                return false;
+            }
+        }
+    }
+    // Copy directly between like-format images. Reattaching each version to
+    // a read FBO and copying through it can serialize the entire GL queue.
+    for (int j = 0; j < batch.Count; ++j)
+    {
+        const int src = ScanlineConfig.uScanline[start + j].BGOffset[layer][1] & (size - 1);
+        const GLuint textures[] = {DeferredStrictAffineHistoricalBGLayerTex[first + j][layer],
+                                   DeferredStrictAffineHistoricalBGLayerMetaTex[first + j][layer]};
+        for (int a = 0; a < 2; ++a)
+            glCopyImageSubData(textures[a], GL_TEXTURE_2D, 0, 0, src - half, 0,
+                               HistoricalTextStripTex[a], GL_TEXTURE_2D, 0, 0, j * strip, 0,
+                               size, strip, 1);
+    }
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, HistoricalBGReadFB);
+    glReadBuffer(GL_COLOR_ATTACHMENT0);
+    glFramebufferTexture(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, HistoricalTextStripTex[0], 0);
+    return ReconstructEnhancedBGSource(HistoricalBGReadFB,
+        DeferredStrictAffineHistoricalEnhancedBGLayerFB[CachedHistoricalEpochs][layer],
+        size, size, false, art, sourceModelIndex, scale, false, 0);
+}
+
+bool GLRenderer2D::PrepareDeferredStrictAffineHistoricalEnhancedBGs(
+    int epochIndex, int enhancedSlot, u32& enhancedMask, u32 requiredBGMask,
+    StrictAffineSourceEnhancementDecision sourceEnhancement, int sourceModelIndex)
+{
+    const auto& epoch = DeferredStrictAffineHistoricalSourceEpochs[epochIndex];
+    const int sourceScale = StrictAffineCachedSourceScale(sourceEnhancement, ScaleFactor);
+    const u32 missing = requiredBGMask & epoch.NativeBGMask & ~enhancedMask;
+    // Keep the same scaler support as the original eager historical
+    // publication. Do not widen eligibility for other source modes.
+    if (missing && sourceEnhancement != StrictAffineSourceEnhancementDecision::ArtCNNCachedAffineSources &&
+        sourceEnhancement != StrictAffineSourceEnhancementDecision::CuNNyCachedAffineSources &&
+        sourceEnhancement != StrictAffineSourceEnhancementDecision::NNEDI3CachedAffineSources &&
+        sourceEnhancement != StrictAffineSourceEnhancementDecision::XBRZCachedAffineSources) return false;
+    for (int layer = 0; layer < 4; ++layer)
+    {
+        const u32 bit = 1u << layer;
+        if (!(missing & bit)) continue;
+        const int width = DeferredStrictAffineHistoricalBGLayerWidth[epochIndex][layer];
+        const int height = DeferredStrictAffineHistoricalBGLayerHeight[epochIndex][layer];
+        // Reconstruction only reads colour. The compositor samples the
+        // ownership metadata independently from the frozen texture.
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, HistoricalBGReadFB);
+        glFramebufferTexture(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                             DeferredStrictAffineHistoricalBGLayerTex[epochIndex][layer], 0);
+        if (glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE ||
+            !EnsureDeferredStrictAffineHistoricalEnhancedBGLayerTexture(
+                enhancedSlot, layer, width * sourceScale, height * sourceScale) ||
+            !ReconstructEnhancedBGSource(
+                HistoricalBGReadFB,
+                DeferredStrictAffineHistoricalEnhancedBGLayerFB[enhancedSlot][layer],
+                width, height, (epoch.BGClampMask & bit) != 0,
+                sourceEnhancement, sourceModelIndex, sourceScale, false, 0)) return false;
+        enhancedMask |= bit;
     }
     return true;
 }
@@ -14233,6 +8369,8 @@ bool GLRenderer2D::EnsureEnhancedBGLayerTexture(int layer, int width,
     glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
                          EnhancedBGLayerTex[layer], 0);
     glDrawBuffer(GL_COLOR_ATTACHMENT0);
+    // Allocating storage alone does not publish an enhanced image.
+    EnhancedBGLayerAlgorithm[layer] = ~0u;
     EnhancedBGLayerWidth[layer] = width;
     EnhancedBGLayerHeight[layer] = height;
     return true;
@@ -14297,7 +8435,8 @@ bool GLRenderer2D::RebuildEnhancedBGLayer(
     int sourceModelIndex,
     int sourceScaleOverride,
     u32 affineConstantBackdropPrecomposeMask,
-    bool allowTextBG)
+    bool allowTextBG,
+    u32 backdropOverride)
 {
     if (layer < 0 || layer >= 4)
         return false;
@@ -14308,7 +8447,7 @@ bool GLRenderer2D::RebuildEnhancedBGLayer(
     const int sourceScale = sourceScaleOverride > 0
         ? sourceScaleOverride
         : StrictAffineCachedSourceScale(sourceEnhancement, ScaleFactor);
-    const bool affineBG = source.Type == 2 || source.Type == 3;
+    const bool affineBG = IsAffineBGSource(source.Type);
     const bool textBG = allowTextBG && (source.Type == 0 || source.Type == 1);
     if ((!affineBG && !textBG) || width <= 0 || height <= 0 ||
         !EnsureEnhancedBGLayerTexture(layer,
@@ -14317,19 +8456,22 @@ bool GLRenderer2D::RebuildEnhancedBGLayer(
         return false;
 
     const bool precomposeBackdrop = (affineConstantBackdropPrecomposeMask & (1u << layer)) != 0;
-    const u32 backdropColor = layer == 2 ? WholeSceneTrace.StrictAffineBG2UnderlayBackdropColor
-                                        : WholeSceneTrace.StrictAffineBG3UnderlayBackdropColor;
+    const u32 backdropColor = backdropOverride != ~0u ? backdropOverride :
+        (layer == 2 ? WholeSceneTrace.StrictAffineBG2UnderlayBackdropColor
+                    : WholeSceneTrace.StrictAffineBG3UnderlayBackdropColor);
     return ReconstructEnhancedBGSource(BGLayerFB[layer], EnhancedBGLayerFB[layer],
         width, height, source.Clamp, sourceEnhancement, sourceModelIndex,
         sourceScale, precomposeBackdrop, backdropColor);
 }
+
+static constexpr int EnhancedBGPadding = 8;
 
 bool GLRenderer2D::ReconstructEnhancedBGSource(
     GLuint sourceFB, GLuint targetFB, int width, int height, bool clamp,
     StrictAffineSourceEnhancementDecision sourceEnhancement,
     int sourceModelIndex, int sourceScale, bool precomposeBackdrop, u32 backdropColor)
 {
-    constexpr int padding = 8;
+    constexpr int padding = EnhancedBGPadding;
     const int paddedWidth = width + padding * 2, paddedHeight = height + padding * 2;
     if (!EnsureEnhancedBGScratchTextures(paddedWidth, paddedHeight, sourceScale)) return false;
 
@@ -14402,7 +8544,7 @@ bool GLRenderer2D::ReconstructEnhancedBGSource(
         glGetUniformLocation(TransparentRGBPadShader, "uPadRadius");
     if (padRadiusLoc >= 0)
         glUniform1i(padRadiusLoc,
-            sourceEnhancement == StrictAffineSourceEnhancementDecision::Spline36CachedAffineSources ? 3 : 1);
+            StrictAffineCachedSourcePaddingRadius(sourceEnhancement, true));
     GLint precomposeBackdropLoc =
         glGetUniformLocation(TransparentRGBPadShader,
                              "uPrecomposeBackdrop");
@@ -14449,8 +8591,18 @@ bool GLRenderer2D::IsEnhancedBGLayerCurrent(int layer, int sourceScale, u32 algo
                                           StrictAffineSourceEnhancementDecision sourceEnhancement) const
 {
     const auto& source = LayerConfig.uBGConfig[layer];
-    return EnhancedBGLayerSourceGeneration[layer] == BGLayerArtworkGeneration[layer] &&
-        EnhancedBGLayerSourceEnhancement[layer] == static_cast<u32>(sourceEnhancement) &&
+    if (!EnhancedBGLayerSourceGeneration[layer]) return false;
+    if (source.Type == 4 || source.Type == 5)
+    {
+        if (layer < 2 || !BitmapArtworkCache[layer - 2].Matches(
+                {source.Size[0], source.Size[1], source.Type, source.PalOffset,
+                 source.TileOffset, source.MapOffset, source.Clamp},
+                BGVRAMUploadCache, UploadedBGPaletteValid ? UploadedBGPalette : nullptr))
+            return false;
+    }
+    else if (EnhancedBGLayerSourceGeneration[layer] != BGLayerArtworkGeneration[layer])
+        return false;
+    return EnhancedBGLayerSourceEnhancement[layer] == static_cast<u32>(sourceEnhancement) &&
         EnhancedBGLayerClamp[layer] == source.Clamp &&
         EnhancedBGLayerAlgorithm[layer] == algorithm &&
         EnhancedBGLayerBackdropPrecomposed[layer] == precomposeBackdrop &&
@@ -14466,7 +8618,8 @@ u32 GLRenderer2D::PrepareStrictAffineEnhancedBGSources(
     bool recordTrace,
     u32 affineConstantBackdropPrecomposeMask,
     u32 additionalTextBGMask,
-    u32 enabledBGMaskOverride)
+    u32 enabledBGMaskOverride,
+    u32 backdropOverride)
 {
     const int sourceScale = sourceScaleOverride > 0
         ? sourceScaleOverride
@@ -14475,10 +8628,17 @@ u32 GLRenderer2D::PrepareStrictAffineEnhancedBGSources(
     const u32 enabledBGMask = enabledBGMaskOverride != 0
         ? enabledBGMaskOverride
         : LayerEnable;
+    // IsScreenOn suppresses ordinary VRAM uploads during full darkening.
+    // A new affine request can therefore see the old layer. Only defer a
+    // miss for an unsplit, LCD-only frame. Never mark the stale input ready.
+    const bool hidden = GPU2D.Num && WholeScenePlan.YStart == 0 && WholeScenePlan.YEnd == 192 &&
+        Parent.LastLine == 0 && MasterBrightnessForcesBlack(Parent.MasterBrightnessB) &&
+        !WholeScenePhysicalPresentationBrightnessActive && !WideMelon::Enabled() &&
+        !WholeSceneDebugViewsActive.load(std::memory_order_relaxed);
     for (int layer = 0; layer < 4; layer++)
     {
         const auto& source = LayerConfig.uBGConfig[layer];
-        const bool affineBG = source.Type == 2 || source.Type == 3;
+        const bool affineBG = IsAffineBGSource(source.Type);
         const bool textBG =
             (additionalTextBGMask & (1u << layer)) != 0 &&
             (source.Type == 0 || source.Type == 1);
@@ -14492,9 +8652,9 @@ u32 GLRenderer2D::PrepareStrictAffineEnhancedBGSources(
         const bool precomposeBackdrop =
             (affineConstantBackdropPrecomposeMask & (1u << layer)) != 0;
         const u32 backdropColor = precomposeBackdrop
-            ? (layer == 2
-                ? WholeSceneTrace.StrictAffineBG2UnderlayBackdropColor
-                : WholeSceneTrace.StrictAffineBG3UnderlayBackdropColor)
+            ? (backdropOverride != ~0u ? backdropOverride :
+                (layer == 2 ? WholeSceneTrace.StrictAffineBG2UnderlayBackdropColor
+                            : WholeSceneTrace.StrictAffineBG3UnderlayBackdropColor))
             : 0;
         const bool valid = IsEnhancedBGLayerCurrent(layer, sourceScale, algorithm,
                                                    precomposeBackdrop, backdropColor, sourceEnhancement);
@@ -14506,14 +8666,29 @@ u32 GLRenderer2D::PrepareStrictAffineEnhancedBGSources(
             continue;
         }
 
+        if (hidden)
+        {
+            // Move first-use allocation off the visible fade step. Keep
+            // existing textures intact if the hidden layout is transient.
+            const int w = source.Size[0], h = source.Size[1];
+            if (!EnhancedBGLayerWidth[layer] && w > 0 && h > 0 &&
+                EnsureEnhancedBGLayerTexture(layer, w * sourceScale, h * sourceScale) &&
+                !EnhancedBGScratchWidth)
+                EnsureEnhancedBGScratchTextures(w + 2 * EnhancedBGPadding, h + 2 * EnhancedBGPadding, sourceScale);
+            continue;
+        }
         if (recordTrace)
             WholeSceneTrace.StrictAffineEnhancedBGCacheMisses++;
+        // A failed rebuild can have already resized or overwritten the target.
+        EnhancedBGLayerSourceGeneration[layer] = 0;
+        if (layer >= 2) BitmapArtworkCache[layer - 2].Reset();
         if (!RebuildEnhancedBGLayer(layer,
                                     sourceEnhancement,
                                     sourceModelIndex,
                                     sourceScale,
                                     affineConstantBackdropPrecomposeMask,
-                                    textBG))
+                                    textBG,
+                                    backdropOverride))
         {
             if (recordTrace)
                 WholeSceneTrace.StrictAffineEnhancedBGFallbacks++;
@@ -14522,6 +8697,11 @@ u32 GLRenderer2D::PrepareStrictAffineEnhancedBGSources(
 
         if (recordTrace)
             WholeSceneTrace.StrictAffineEnhancedBGNeuralDispatches++;
+        if (layer >= 2 && (source.Type == 4 || source.Type == 5))
+            BitmapArtworkCache[layer - 2].Record(
+                {source.Size[0], source.Size[1], source.Type, source.PalOffset,
+                 source.TileOffset, source.MapOffset, source.Clamp},
+                BGVRAMUploadCache, UploadedBGPaletteValid ? UploadedBGPalette : nullptr);
         EnhancedBGLayerSourceGeneration[layer] = BGLayerArtworkGeneration[layer];
         EnhancedBGLayerSourceEnhancement[layer] = static_cast<u32>(sourceEnhancement);
         EnhancedBGLayerClamp[layer] = source.Clamp;
@@ -14534,6 +8714,12 @@ u32 GLRenderer2D::PrepareStrictAffineEnhancedBGSources(
 }
 
 
+bool GLRenderer2D::TracksSpriteArtwork() const
+{
+    return WholeSceneScaleRequested && ScaleFactor > 1 && WholeSceneScaleHybridStrictAffineHighRes &&
+           CompositionMode() == RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale;
+}
+
 void GLRenderer2D::UpdateSpriteArtworkGenerations()
 {
     // Mirror 2DSpritePreFS addressing and preserve all palette bits: bit 15
@@ -14543,13 +8729,12 @@ void GLRenderer2D::UpdateSpriteArtworkGenerations()
     // changes can then reuse reconstruction without weakening history checks.
     std::vector<u32> pixels;
     const u32 mask = (SpriteConfig.uVRAMMask << 10) | 0x3FF;
-    const bool trackArtwork = WholeSceneScaleRequested && WholeSceneScaleHybridStrictAffineHighRes && ScaleFactor > 1;
-    if (trackArtwork) pixels.reserve(64 * 64);
+    pixels.reserve(64 * 64);
     for (int i = 0; i < NumSprites; ++i)
     {
         const auto& source = SpriteConfig.uOAM[i];
         const int width = source.Size[0], height = source.Size[1];
-        if (!trackArtwork || source.Rotscale == static_cast<u32>(-1) ||
+        if (source.Rotscale == static_cast<u32>(-1) ||
             source.Type >= 3 || width <= 0 || height <= 0 || width > 64 || height > 64 ||
             UploadedOBJVRAM.size() != static_cast<size_t>(mask) + 1 ||
             (source.Type == 0 && (source.PalOffset > 240 || (source.PalOffset & 15))) ||
@@ -14593,7 +8778,8 @@ void GLRenderer2D::UpdateSpriteArtworkGenerations()
 
 void GLRenderer2D::PrerenderSprites()
 {
-    UpdateSpriteArtworkGenerations();
+    if (TracksSpriteArtwork())
+        UpdateSpriteArtworkGenerations();
     u16* vtxbuf = SpritePreVtxData;
     int vtxnum = 0;
 
@@ -14644,6 +8830,7 @@ void GLRenderer2D::PrerenderLayer(int layer, bool partial, bool advanceGeneratio
     // Preserve native history boundaries even if the exact decoded source is
     // unchanged. The existing dependency snapshot covers color AND metadata.
     if (advanceGeneration) BGLayerSourceGeneration[layer]++;
+    if (partial && layer >= 2) BitmapArtworkCache[layer - 2].Reset();
     const GLBGArtworkCache::Config source{cfg.Size[0], cfg.Size[1], cfg.Type,
         cfg.PalOffset, cfg.TileOffset, cfg.MapOffset, cfg.Clamp};
     bool artworkChanged = true;
@@ -14662,6 +8849,9 @@ void GLRenderer2D::PrerenderLayer(int layer, bool partial, bool advanceGeneratio
         return;
 
     glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    const auto texture = std::find(std::begin(AllBGLayerTex), std::end(AllBGLayerTex), BGLayerTex[layer]);
+    if (texture != std::end(AllBGLayerTex))
+        BGTextureRevisions[texture - AllBGLayerTex] = ++InputSequence;
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, BGLayerFB[layer]);
     glUniform1i(LayerPreCurBGULoc, layer);
     glViewport(0, 0, cfg.Size[0], cfg.Size[1]);
@@ -14705,6 +8895,13 @@ void GLRenderer2D::DoRenderSprites(int line)
                          line,
                          WholeSceneHighResSpriteFilterMode(),
                          false);
+
+    // The output planner can still select NativeExactFloor after scaling
+    // eligibility failed. Preserve the OBJ rows before OAM or VRAM changes.
+    if (BitmapRowRendering || CanUseWholeSceneScalePath() ||
+        CanUsePhysicalFinalPostprocessNativeInputPath() ||
+        (CanUseWholeSceneNativeExactFloorPath() && ((LayerEnable & 16u) || (DispCnt & 0x8000u))))
+        DoRenderSpritesNative(line);
 }
 
 void GLRenderer2D::RenderSpritesToLayer(int ystart,
@@ -14721,7 +8918,8 @@ void GLRenderer2D::RenderSpritesToLayer(int ystart,
                                         int affineOBJPresentationCoverageMode,
                                         const u32* includedSpriteMask,
                                         bool orderedPresentationBand,
-                                        const int* assembledSlots)
+                                        const int* assembledSlots,
+                                        bool localizedCoverage)
 {
     if (xbrzPresentationOnly &&
         useEnhancedSpriteSource)
@@ -14749,7 +8947,18 @@ void GLRenderer2D::RenderSpritesToLayer(int ystart,
     const int renderWidth = 256 * renderScale;
     const int renderHeight = 192 * renderScale;
 
+    if (!targetFB || targetFB == OBJLayerFB)
+        RecordSpriteRows(false, ystart, yend, !affineOnly && !affineSourceEnhancementOnly &&
+            !useEnhancedSpriteSource && !includedSpriteMask && !orderedPresentationBand &&
+            !assembledSlots && !xbrzPresentationOnly && !affineOBJPresentationCoverageMode &&
+            renderScale == ScaleFactor, spriteFilterMode);
+    else if (targetFB == NativeOBJLayerFB)
+        std::fill(SpriteInputRows[0].begin() + ystart, SpriteInputRows[0].begin() + yend, 0);
+
     glUseProgram(SpriteShader);
+    if (localizedCoverage)
+        SetUniform1iIfPresent(SpriteShader, "uLocalizedCoverage", 1);
+    glUniform1i(SpriteOutputScaleULoc, renderScale);
     SetUniform1iIfPresent(SpriteShader, "uExplicitAlphaReconstruction", static_cast<int>(AffineAlpha));
     glUniform1i(SpriteUseAssembledSourceULoc, assembledSlots != nullptr);
     if (assembledSlots)
@@ -14891,9 +9100,28 @@ void GLRenderer2D::RenderSpritesToLayer(int ystart,
     glUniform1i(SpriteRenderTransULoc, 0);
     glColorMaski(1, GL_FALSE, GL_FALSE, GL_TRUE, GL_FALSE);
 
+    // Keep binary membership in flags.b. The red coverage channel is free
+    // until the colour sprite pass. Combine overlapping masks here, without
+    // submitting another full-size sprite framebuffer for presentation.
+    const bool windowCoverage = !targetFB && !affineOnly && !affineSourceEnhancementOnly &&
+        (DispCnt & 0x8000u) && renderScale > 1 && WholeSceneScaleHybridStrictAffineHighRes &&
+        AffineAlpha != RendererSettings::AffineAlphaReconstruction::NativeMask;
+    if (windowCoverage)
+    {
+        glUniform1i(SpriteAffineOBJPresentationCoverageModeULoc, kAffineOBJCoverageWindow);
+        glColorMaski(2, GL_TRUE, GL_FALSE, GL_FALSE, GL_FALSE);
+        glEnable(GL_BLEND);
+        glBlendEquation(GL_MAX);
+    }
     RenderSprites(true, ystart, yend, affineOnly,
                   excludeOrdinaryEquivalentAffine,
                   includedSpriteMask);
+    if (windowCoverage)
+    {
+        glBlendEquation(GL_FUNC_ADD);
+        glDisable(GL_BLEND);
+        glUniform1i(SpriteAffineOBJPresentationCoverageModeULoc, affineOBJPresentationCoverageMode);
+    }
 
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LESS);
@@ -14918,6 +9146,8 @@ void GLRenderer2D::RenderSpritesToLayer(int ystart,
         glUniform1i(SpriteXBRZPresentationOnlyULoc, 0);
     if (affineOBJPresentationCoverageMode != 0)
         glUniform1i(SpriteAffineOBJPresentationCoverageModeULoc, 0);
+    if (localizedCoverage)
+        SetUniform1iIfPresent(SpriteShader, "uLocalizedCoverage", 0);
 
     glDisable(GL_SCISSOR_TEST);
 }
@@ -14926,8 +9156,10 @@ void GLRenderer2D::DoRenderSpritesNative(int line)
 {
     int ystart = LastSpriteLine;
     int yend = line;
+    RecordSpriteRows(true, ystart, yend, true, 0);
 
     glUseProgram(SpriteShader);
+    glUniform1i(SpriteOutputScaleULoc, 1);
     glUniform1i(SpriteUseAssembledSourceULoc,false);
     glUniform1i(SpriteFilterModeULoc, 0);
     glUniform1i(SpriteAffineSourceEnhancementOnlyULoc, 0);
@@ -15037,7 +9269,7 @@ void GLRenderer2D::RenderSprites(bool window, int ystart, int yend,
                                  bool affineOnly,
                                  bool excludeOrdinaryEquivalentAffine,
                                  const u32* includedSpriteMask,
-                                 bool reverseOrder)
+                                 bool backToFront)
 {
     if (window)
     {
@@ -15048,9 +9280,22 @@ void GLRenderer2D::RenderSprites(bool window, int ystart, int yend,
     u16* vtxbuf = SpriteVtxData;
     int vtxnum = 0;
 
+    // The color-only presentation pass uses source-over blending with depth
+    // disabled. Match the depth pass: lower DS priority wins, then lower OAM
+    // index. SpriteConfig stores the visible sprites in ascending OAM order.
+    int drawOrder[128];
+    if (backToFront)
+    {
+        int count = 0;
+        for (int priority = 3; priority >= 0; --priority)
+            for (int i = NumSprites - 1; i >= 0; --i)
+                if (SpriteConfig.uOAM[i].BGPrio == static_cast<u32>(priority))
+                    drawOrder[count++] = i;
+    }
+
     for (int pass = 0; pass < NumSprites; pass++)
     {
-        const int i = reverseOrder ? NumSprites - 1 - pass : pass;
+        const int i = backToFront ? drawOrder[pass] : pass;
         auto& sprite = SpriteConfig.uOAM[i];
 
         if (includedSpriteMask &&
@@ -15147,11 +9392,11 @@ void GLRenderer2D::UpdateSemanticAffineOBJRoleContinuity()
         const int word = oamIndex >> 6;
         const u64 bit = 1ull << (oamIndex & 63);
         const bool sameRole =
-            (SemanticAffineOBJRoleMask[word] & bit) != 0 &&
-            SemanticAffineOBJRoleKeys[oamIndex] == roleKey &&
-            SemanticAffineOBJRoleRotscale[oamIndex] == source.Rotscale;
+            (SemanticAffineOBJRoles.Mask[word] & bit) != 0 &&
+            SemanticAffineOBJRoles.Keys[oamIndex] == roleKey &&
+            SemanticAffineOBJRoles.Rotscale[oamIndex] == source.Rotscale;
         if (!sameRole)
-            SemanticAffineOBJIdentityGrace[oamIndex] = 0;
+            SemanticAffineOBJRoles.IdentityGrace[oamIndex] = 0;
 
         const bool transformed = !IsOrdinaryEquivalentAffineSprite(sprite);
         // Presentation choice: localized 2x uses the same identity membership
@@ -15164,28 +9409,28 @@ void GLRenderer2D::UpdateSemanticAffineOBJRoleContinuity()
             // Bridge a brief exact-identity crossing without permanently
             // forcing a role which has stopped moving through the more
             // expensive isolated-affine presentation path.
-            SemanticAffineOBJIdentityGrace[oamIndex] = 4;
+            SemanticAffineOBJRoles.IdentityGrace[oamIndex] = 4;
         }
         const bool retainAsAffine =
             transformed ||
-            (sameRole && SemanticAffineOBJIdentityGrace[oamIndex] > 0);
+            (sameRole && SemanticAffineOBJRoles.IdentityGrace[oamIndex] > 0);
         if (retainAsAffine)
         {
             nextMask[word] |= bit;
             if (!transformed)
-                SemanticAffineOBJIdentityGrace[oamIndex]--;
+                SemanticAffineOBJRoles.IdentityGrace[oamIndex]--;
         }
-        SemanticAffineOBJRoleKeys[oamIndex] = roleKey;
-        SemanticAffineOBJRoleRotscale[oamIndex] = source.Rotscale;
+        SemanticAffineOBJRoles.Keys[oamIndex] = roleKey;
+        SemanticAffineOBJRoles.Rotscale[oamIndex] = source.Rotscale;
     }
 
     for (int oamIndex = 0; oamIndex < 128; oamIndex++)
     {
         if (!activeOAM[oamIndex])
-            SemanticAffineOBJIdentityGrace[oamIndex] = 0;
+            SemanticAffineOBJRoles.IdentityGrace[oamIndex] = 0;
     }
-    SemanticAffineOBJRoleMask[0] = nextMask[0];
-    SemanticAffineOBJRoleMask[1] = nextMask[1];
+    SemanticAffineOBJRoles.Mask[0] = nextMask[0];
+    SemanticAffineOBJRoles.Mask[1] = nextMask[1];
 }
 
 bool GLRenderer2D::IsSemanticAffineOBJRole(int sprite) const
@@ -15195,8 +9440,50 @@ bool GLRenderer2D::IsSemanticAffineOBJRole(int sprite) const
     const int oamIndex = SpriteOAMIndex[sprite];
     if (oamIndex < 0 || oamIndex >= 128)
         return false;
-    return (SemanticAffineOBJRoleMask[oamIndex >> 6] &
+    return (SemanticAffineOBJRoles.Mask[oamIndex >> 6] &
             (1ull << (oamIndex & 63))) != 0;
+}
+
+namespace
+{
+// Keeping the predicate on the command stream avoids stalling the emulator to
+// read a GPU result. Compute-based filters need a CPU decision because OpenGL
+// conditional rendering predicates raster operations only.
+class ConditionalFilterDraw
+{
+public:
+    explicit ConditionalFilterDraw(GLuint query) : Active(query != 0)
+    {
+        if (Active) glBeginConditionalRender(query, GL_QUERY_WAIT);
+    }
+    ~ConditionalFilterDraw() { if (Active) glEndConditionalRender(); }
+    ConditionalFilterDraw(const ConditionalFilterDraw&) = delete;
+    ConditionalFilterDraw& operator=(const ConditionalFilterDraw&) = delete;
+private:
+    bool Active;
+};
+
+bool AllocateFilterTexture(GLuint& texture, int width, int height)
+{
+    glGenTextures(1, &texture);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glDefaultTexParams(GL_TEXTURE_2D);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    GLint allocated = 0;
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &allocated);
+    if (allocated == width) return true;
+    glDeleteTextures(1, &texture);
+    texture = 0;
+    return false;
+}
+
+bool FilterUnchanged(GLuint query)
+{
+    if (!query) return false;
+    GLuint changed;
+    glGetQueryObjectuiv(query, GL_QUERY_RESULT, &changed);
+    return changed == 0;
+}
 }
 
 bool GLRenderer2D::RenderOrdinaryOBJBandProducts(
@@ -15275,7 +9562,7 @@ bool GLRenderer2D::RenderOrdinaryOBJBandProducts(
     if (sourceEnhancement ==
         StrictAffineSourceEnhancementDecision::Spline36Inline)
     {
-        sourceScale = ScaleFactor >= 4 ? 4 : 2;
+        sourceScale = CachedArtworkSourceScale(ScaleFactor);
     }
     const bool canScale = nearestSourcePresentation
         ? sourceScale > 1
@@ -15300,33 +9587,14 @@ bool GLRenderer2D::RenderOrdinaryOBJBandProducts(
     }
     if (canScale && (scaledSizeChanged || allocateScaledBand))
     {
+        for (auto& band : BandFilterHistory) band.Valid = false;
         OrdinaryOBJBandScaledWidth = scaledWidth;
         OrdinaryOBJBandScaledHeight = scaledHeight;
     }
     if (canScale && !OrdinaryOBJBandScaledFB)
         glGenFramebuffers(1, &OrdinaryOBJBandScaledFB);
 
-    int padRadius = 1;
-    switch (sourceEnhancement)
-    {
-    case StrictAffineSourceEnhancementDecision::Spline36CachedAffineSources:
-        padRadius = 3;
-        break;
-    case StrictAffineSourceEnhancementDecision::ArtCNNCachedAffineSources:
-        padRadius = 7;
-        break;
-    case StrictAffineSourceEnhancementDecision::CuNNyCachedAffineSources:
-        padRadius = 6;
-        break;
-    case StrictAffineSourceEnhancementDecision::NNEDI3CachedAffineSources:
-        padRadius = 8;
-        break;
-    case StrictAffineSourceEnhancementDecision::XBRZCachedAffineSources:
-        padRadius = 2;
-        break;
-    default:
-        break;
-    }
+    const int padRadius = StrictAffineCachedSourcePaddingRadius(sourceEnhancement);
 
     const GLenum buffers[] = {
         GL_COLOR_ATTACHMENT0,
@@ -15435,8 +9703,26 @@ bool GLRenderer2D::RenderOrdinaryOBJBandProducts(
         if (!canScale)
             continue;
 
+        auto& history = BandFilterHistory[presentationIndex];
+        const std::array<int, 5> settings = {sourceScale, int(sourceEnhancement),
+            sourceModelIndex, int(AffineAlpha), NNEDI3PremultipliedRGB};
+        auto& source = BandInputHistory[presentationIndex];
+        const u64 previous = source.Revision;
+        InputScratch.clear();
+        if (!nearestSourcePresentation && AppendSpriteInputs(includedSpriteMask))
+        {
+            if (FinishInputSnapshot(source) == previous && history.Valid && history.Settings == settings)
+            {
+                ++BandReuseCount;
+                continue;
+            }
+        }
+        else
+            source.Revision = 0;
+
         if (nearestSourcePresentation)
         {
+            BandFilterHistory[presentationIndex].Valid = false;
             // Geometry-only strict affine keeps ordinary UI/text bands on
             // native nearest texels while affine groups are rerasterized on
             // the output grid. This is an integer nearest expansion of the
@@ -15472,6 +9758,25 @@ bool GLRenderer2D::RenderOrdinaryOBJBandProducts(
                           0, 0, 256, 192,
                           GL_COLOR_BUFFER_BIT, GL_NEAREST);
 
+        const GLuint bandColor = NativeOrdinaryOBJRGBATex;
+        const GLuint query = CompareFilterInputs(history, settings, &bandColor, 1);
+        history.Settings = settings;
+        history.Valid = false;
+        // The band owns its scaled array slice. Retain its native color too,
+        // handing the next producer a scratch texture instead of copying pixels.
+        if (history.Inputs[0] || AllocateFilterTexture(history.Inputs[0], 256, 192))
+            std::swap(history.Inputs[0], NativeOrdinaryOBJRGBATex);
+        const bool rasterOnly =
+            (sourceEnhancement == StrictAffineSourceEnhancementDecision::Spline36Inline ||
+             sourceEnhancement == StrictAffineSourceEnhancementDecision::Spline36CachedAffineSources) &&
+            AffineAlpha != RendererSettings::AffineAlphaReconstruction::NNEDI3;
+        if (!rasterOnly && FilterUnchanged(query))
+        {
+            history.Valid = history.Inputs[0] != 0;
+            continue;
+        }
+        ConditionalFilterDraw filter(rasterOnly ? query : 0);
+
         // Match the isolated affine-OBJ input conditioning for the selected
         // scaler. Only meaningless RGB beneath transparent source texels is
         // extended; native source alpha and band membership stay unchanged.
@@ -15492,7 +9797,7 @@ bool GLRenderer2D::RenderOrdinaryOBJBandProducts(
                                       NativeOrdinaryOBJPreparedTex,
                                       256,
                                       192,
-                                      NativeOrdinaryOBJRGBATex,
+                                      bandColor,
                                       0);
 
         const bool scaled = RenderStrictAffineCachedRGB(sourceEnhancement,
@@ -15527,6 +9832,7 @@ bool GLRenderer2D::RenderOrdinaryOBJBandProducts(
                               0, 0, scaledWidth, scaledHeight,
                               GL_COLOR_BUFFER_BIT, GL_NEAREST);
         }
+        history.Valid = history.Inputs[0] != 0;
     }
 
     OrdinaryOBJBandProducts = classification;
@@ -15596,7 +9902,8 @@ bool GLRenderer2D::RenderResolvedOrdinaryOBJProduct(
     int ystart,
     int yend,
     StrictAffineSourceEnhancementDecision sourceEnhancement,
-    int sourceModelIndex)
+    int sourceModelIndex,
+    bool separateWindow)
 {
     if (ystart != 0 || yend != 192)
     {
@@ -15624,6 +9931,10 @@ bool GLRenderer2D::RenderResolvedOrdinaryOBJProduct(
         const auto& source = SpriteConfig.uOAM[sprite];
 
         if (source.Rotscale != static_cast<u32>(-1))
+            continue;
+
+        // A proven independent mask stays in the original semantic layer.
+        if (separateWindow && source.OBJMode == 2)
             continue;
 
         // This first resolved-surface slice preserves the compositor's normal
@@ -15670,19 +9981,17 @@ bool GLRenderer2D::RenderResolvedOrdinaryOBJProduct(
     if (sourceEnhancement ==
         StrictAffineSourceEnhancementDecision::Spline36Inline)
     {
-        sourceScale = ScaleFactor >= 4 ? 4 : 2;
+        sourceScale = CachedArtworkSourceScale(ScaleFactor);
     }
-    if ((sourceScale != 2 && sourceScale != 4) ||
-        256 * sourceScale != ScreenW ||
-        192 * sourceScale != ScreenH)
+    if (ScaleFactor < 2 || (sourceScale != 2 && sourceScale != 4))
     {
         WholeSceneTrace.StrictAffineResolvedOBJRejectionMask |=
             StrictAffineResolvedOBJRejectScale;
         return false;
     }
 
-    const int scaledWidth = ScreenW;
-    const int scaledHeight = ScreenH;
+    const int scaledWidth = 256 * sourceScale;
+    const int scaledHeight = 192 * sourceScale;
     ResolvedOrdinaryOBJProductKey productKey;
     productKey.SourceGeneration = UpdateResolvedOrdinaryOBJArtwork(includedSpriteMask, ordinaryOAMHash);
     productKey.OrdinaryOAMHash = ordinaryOAMHash;
@@ -15777,27 +10086,7 @@ bool GLRenderer2D::RenderResolvedOrdinaryOBJProduct(
                       0, 0, 256, 192,
                       GL_COLOR_BUFFER_BIT, GL_NEAREST);
 
-    int padRadius = 1;
-    switch (sourceEnhancement)
-    {
-    case StrictAffineSourceEnhancementDecision::Spline36CachedAffineSources:
-        padRadius = 3;
-        break;
-    case StrictAffineSourceEnhancementDecision::ArtCNNCachedAffineSources:
-        padRadius = 7;
-        break;
-    case StrictAffineSourceEnhancementDecision::CuNNyCachedAffineSources:
-        padRadius = 6;
-        break;
-    case StrictAffineSourceEnhancementDecision::NNEDI3CachedAffineSources:
-        padRadius = 8;
-        break;
-    case StrictAffineSourceEnhancementDecision::XBRZCachedAffineSources:
-        padRadius = 2;
-        break;
-    default:
-        break;
-    }
+    const int padRadius = StrictAffineCachedSourcePaddingRadius(sourceEnhancement);
 
     glUseProgram(TransparentRGBPadShader);
     SetUniform2iIfPresent(TransparentRGBPadShader, "uSourceSize", 256, 192);
@@ -15837,6 +10126,29 @@ bool GLRenderer2D::RenderResolvedOrdinaryOBJProduct(
     return true;
 }
 
+// The localized compositor replaces part of an already filtered screen.
+// Preserve the ordinary sprite plane there, including sprites behind BGs.
+// One OAM version must cover the frame for this cached product.
+bool GLRenderer2D::PrepareLocalizedOrdinaryOBJ(int left, int top, int right, int bottom, int model)
+{
+    if (SpriteBandCount || SpriteBandsInvalid) return false;
+    for (int i=0; i<NumSprites; ++i)
+    {
+        const auto& sprite=SpriteConfig.uOAM[i];
+        if (sprite.Rotscale!=~0u) continue;
+        const int x=int(sprite.Position[0]), y=int(sprite.Position[1])&255;
+        const int w=int(sprite.BoundSize[0]), h=int(sprite.BoundSize[1]);
+        // Include one native texel of filter support, also across Y wrap.
+        if (x>right || x+w<left || ((y>bottom || y+h<top) && y+h-256<top)) continue;
+        WholeSceneTrace.StrictAffineResolvedOBJRequested=true;
+        const bool ready=RenderResolvedOrdinaryOBJProduct(
+            0,192,CurrentStrictAffineOrdinaryScalingDecision(true),model);
+        WholeSceneTrace.StrictAffineResolvedOBJOrdinaryProductReady=ready;
+        return ready;
+    }
+    return false;
+}
+
 void GLRenderer2D::RenderResolvedOBJMerge(GLuint semanticOBJLayerTex)
 {
     glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
@@ -15858,6 +10170,9 @@ void GLRenderer2D::RenderResolvedOBJMerge(GLuint semanticOBJLayerTex)
 
     glUseProgram(ResolvedOBJMergeShader);
     glUniform1i(ResolvedOBJMergeScaleULoc, ScaleFactor);
+    SetUniform1iIfPresent(ResolvedOBJMergeShader, "uPointRGB", ResolvedOrdinaryOBJKey.SourceEnhancement ==
+        static_cast<u32>(StrictAffineSourceEnhancementDecision::XBRZCachedAffineSources));
+    SetUniform1iIfPresent(ResolvedOBJMergeShader, "uPointAlpha", !UseLinearCachedArtworkAlpha(AffineAlpha));
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D_ARRAY, semanticOBJLayerTex);
     glActiveTexture(GL_TEXTURE1);
@@ -16043,7 +10358,7 @@ GLRenderer2D::BuildOrderedOBJPresentationPolicy(
 
     policy.SpriteFilterMode = spline36 ? 1 : 0;
     policy.UseEnhancedSource = cached && enhancedOBJReady;
-    policy.LinearSubpixelSource = cached && !xbrz;
+    policy.LinearSubpixelSource = cached && UseLinearCachedArtworkRGB(CachedArtworkPlacement::SpriteSupersample2x, xbrz);
 
     if (policy.UseEnhancedSource)
     {
@@ -16382,7 +10697,9 @@ void GLRenderer2D::RenderCompositorPass(GLuint outputFB, GLuint objLayerTex,
                                          const GLuint* bgLayerTexOverride,
                                          const GLuint* bgLayerMetaTexOverride,
                                          const GLuint* enhancedBGLayerTexOverride,
-                                         bool presentationContourPremultiplied)
+                                         bool presentationContourPremultiplied,
+                                         bool resolvedOrdinaryUnderlay, bool cachedAffineArtwork,
+                                         bool sharedUniforms)
 {
     if (outputFB == StrictAffineCandidateFB && !debugSelector)
         WholeSceneDebugProducts.AffineOverlap = false;
@@ -16454,53 +10771,60 @@ void GLRenderer2D::RenderCompositorPass(GLuint outputFB, GLuint objLayerTex,
         }
     }
 
-    glUseProgram(CompositorShader);
-    glUniform1i(CompositorScaleULoc, compositorScale);
-    glUniform1i(CompositorOBJNativeResolutionULoc, objNativeResolution);
-    glUniform1i(CompositorLayerFilterModeULoc, layerFilterMode);
-    glUniform1i(CompositorLayerFilterNoWrapULoc, layerFilterNoWrap);
-    glUniform1i(CompositorAffineSourceEnhancementOnlyULoc,
+    glUseProgram(Compositor->Shader);
+    glUniform1i(Compositor->ScaleULoc, compositorScale);
+    glUniform1i(Compositor->OBJNativeResolutionULoc, objNativeResolution);
+    glUniform1i(Compositor->LayerFilterModeULoc, layerFilterMode);
+    glUniform1i(Compositor->LayerFilterNoWrapULoc, layerFilterNoWrap);
+    glUniform1i(Compositor->AffineSourceEnhancementOnlyULoc,
                 affineSourceEnhancementOnly);
-    glUniform1i(CompositorEnhancedBGMaskULoc,
+    glUniform1i(Compositor->EnhancedBGMaskULoc,
                 static_cast<GLint>(enhancedBGMask));
-    glUniform1i(CompositorDebugTintULoc,
+    glUniform1i(Compositor->DebugTintULoc,
                 debugSelector ? 2 : (debugTint ? 1 : 0));
-    glUniform1i(CompositorSplit3DSemanticsULoc,
+    glUniform1i(Compositor->Split3DSemanticsULoc,
                 WholeSceneScaleFinalUpscale3DSplitSemantics && direct3DCoverageTex != 0);
-    glUniform1i(CompositorSharpenSplit3DCoverageULoc,
+    glUniform1i(Compositor->SharpenSplit3DCoverageULoc,
                 WholeSceneScaleFinalUpscale3DSharpenSplitCoverage);
-    glUniform1i(CompositorUseEnhancedOBJPresentationCoverageULoc,
+    glUniform1i(Compositor->UseEnhancedOBJPresentationCoverageULoc,
                 useEnhancedOBJPresentationCoverage);
-    glUniform1i(CompositorUseXBRZPresentationContourULoc,
+    glUniform1i(Compositor->UseXBRZPresentationContourULoc,
                 xbrzPresentationOBJLayerTex != 0);
-    glUniform1i(CompositorPresentationContourPremultipliedULoc,
+    glUniform1i(Compositor->PresentationContourPremultipliedULoc,
                 presentationContourPremultiplied);
-    SetUniform1iIfPresent(CompositorShader, "uExplicitAlphaReconstruction",
+    SetUniform1iIfPresent(Compositor->Shader, "uExplicitAlphaReconstruction",
         enhancedBGMask ? static_cast<int>(AffineAlpha) : -1);
-    SetUniform1iIfPresent(CompositorShader, "uExplicitLinearRGB",
-        WholeSceneScaleHybridStrictAffineSourceEnhancement && WholeSceneScaleAlgorithm != RendererSettings::GLScaleAlgorithm::XBRZ);
-    glUniform1i(CompositorBilinearAffineBGPresentationULoc,
+    SetUniform1iIfPresent(Compositor->Shader, "uExplicitLinearRGB",
+        WholeSceneScaleHybridStrictAffineSourceEnhancement && UseLinearCachedArtworkRGB(
+            CachedArtworkPlacement::Background, WholeSceneScaleAlgorithm == RendererSettings::GLScaleAlgorithm::XBRZ));
+    glUniform1i(Compositor->BilinearAffineBGPresentationULoc,
                 bilinearAffineBGPresentation || enhancedBGMask);
-    glUniform1i(CompositorEnhancedBGCoverageMaskULoc,
+    glUniform1i(Compositor->EnhancedBGCoverageMaskULoc,
                 static_cast<GLint>(enhancedBGCoverageMask));
-    glUniform1i(CompositorReconstructedBGCandidateMaskULoc,
+    glUniform1i(Compositor->ReconstructedBGCandidateMaskULoc,
                 static_cast<GLint>(reconstructedBGCandidateMask));
-    glUniform1i(CompositorAffineConstantBackdropProofMaskULoc,
+    glUniform1i(Compositor->AffineConstantBackdropProofMaskULoc,
                 static_cast<GLint>(affineConstantBackdropProofMask));
-    glUniform1i(CompositorDirect3DEndpointModeULoc,
+    glUniform1i(Compositor->Direct3DEndpointModeULoc,
                 direct3DEndpointMode);
-    glUniform1i(CompositorUseScanlineStateULoc,
+    glUniform1i(Compositor->UseScanlineStateULoc,
                 useScanlineCompositorState);
-    glUniform1i(CompositorForceOBJDisabledULoc, forceOBJDisabled);
+    const bool scanlineBlend = WholeSceneBatchedBlend && !preserveCompositorConfig;
+    if (scanlineBlend)
+        glUniform1i(Compositor->UseScanlineBlendStateULoc, 1);
+    glUniform1i(Compositor->ForceOBJDisabledULoc, forceOBJDisabled);
 
     glBindBufferBase(GL_UNIFORM_BUFFER, 20, LayerConfigUBO);
     glBindBufferBase(GL_UNIFORM_BUFFER, 22, ScanlineConfigUBO);
     glBindBufferBase(GL_UNIFORM_BUFFER, 23, CompositorConfigUBO);
 
-    UploadCompositorScanlines(ystart, yend);
-
-    if (!preserveCompositorConfig)
-        UpdateCompositorConfig(ystart, yend);
+    if (!sharedUniforms)
+    {
+        if (!EndpointScanlinesBound)
+            UploadCompositorScanlines(ystart, yend);
+        if (!preserveCompositorConfig)
+            UpdateCompositorConfig(ystart, yend);
+    }
     if (preserveCompositorConfig || forceOBJDisabled)
     {
         if (forceOBJDisabled)
@@ -16536,8 +10860,7 @@ void GLRenderer2D::RenderCompositorPass(GLuint outputFB, GLuint objLayerTex,
     glActiveTexture(GL_TEXTURE6);
     glBindTexture(GL_TEXTURE_2D_ARRAY, capture256Tex ? capture256Tex : Parent.CaptureOutput256Tex);
 
-    glActiveTexture(GL_TEXTURE7);
-    glBindTexture(GL_TEXTURE_2D, MosaicTex);
+    // Texture unit 7 is reserved for the affine artwork atlas when needed.
 
     for (int i = 0; i < 4; i++)
     {
@@ -16587,6 +10910,73 @@ void GLRenderer2D::RenderCompositorPass(GLuint outputFB, GLuint objLayerTex,
                         linearEnhancedBGSource ? GL_LINEAR : GL_NEAREST);
     }
 
+    int stackCount = 0;
+    if (resolvedOrdinaryUnderlay)
+    {
+        // Isolated members only need the resolved ordinary winner. Intersecting
+        // members need their individual artwork to recover deeper OAM winners.
+        GLuint isolated[4] {};
+        std::array<std::array<GLint, 4>, 128> sources;
+        GLint bounds[4] = {256, 192, 0, 0};
+        for (int i = 0; i < NumSprites; ++i)
+        {
+            const auto& a = SpriteConfig.uOAM[i];
+            if (a.Rotscale >= 32 || a.OBJMode == 2) continue;
+            bool lone = true;
+            for (int j = 0; j < NumSprites && lone; ++j)
+            {
+                const auto& b = SpriteConfig.uOAM[j];
+                if (j == i || b.Rotscale >= 32 || b.OBJMode == 2) continue;
+                const int dx = b.Position[0] - a.Position[0];
+                const int dy = (b.Position[1] - a.Position[1]) & 255;
+                lone = dx >= a.BoundSize[0] || -dx >= b.BoundSize[0] ||
+                       (dy >= a.BoundSize[1] && 256 - dy >= b.BoundSize[1]);
+            }
+            if (lone)
+            {
+                isolated[i >> 5] |= 1u << (i & 31);
+                continue;
+            }
+            if (!cachedAffineArtwork) continue;
+            const auto& region = EnhancedOBJSourceRegions[i];
+            const int width = region[2] ? region[2] : a.Size[0];
+            const int height = region[2] ? region[3] : a.Size[1];
+            const bool valid = (EnhancedOBJSourceValidMask[i >> 6] & (u64(1) << (i & 63))) != 0;
+            const int dimensions = valid ? (width | (height << 16)) : 0;
+            sources[stackCount++] = {i, region[0], region[1], dimensions};
+            bounds[0] = std::min(bounds[0], a.Position[0]);
+            bounds[2] = std::max(bounds[2], a.Position[0] + a.BoundSize[0]);
+            for (int y : {a.Position[1], a.Position[1] & 255})
+            {
+                if (y >= 192 || y + a.BoundSize[1] <= 0) continue;
+                bounds[1] = std::min(bounds[1], y);
+                bounds[3] = std::max(bounds[3], y + a.BoundSize[1]);
+            }
+        }
+        if (stackCount)
+        {
+            const auto order = [&](int index) { return SpriteConfig.uOAM[index].BGPrio * 128 + index; };
+            std::sort(sources.begin(), sources.begin() + stackCount, [&](const auto& a, const auto& b) {
+                return order(a[0]) < order(b[0]);
+            });
+            glUniform4iv(Compositor->StackSources, stackCount, sources.front().data());
+            glUniform4iv(Compositor->StackBounds, 1, bounds);
+            glUniform4i(Compositor->StackSettings, stackCount, EnhancedSpriteSourceScale,
+                        WholeSceneScaleHybridStrictAffineSourceEnhancement &&
+                        WholeSceneScaleAlgorithm != RendererSettings::GLScaleAlgorithm::XBRZ, static_cast<int>(AffineAlpha));
+            glBindBufferBase(GL_UNIFORM_BUFFER, 21, SpriteConfigUBO);
+            glActiveTexture(GL_TEXTURE7);
+            glBindTexture(GL_TEXTURE_2D, EnhancedSpriteTex);
+        }
+        glUniform4uiv(Compositor->IsolatedAffineULoc, 1, isolated);
+        const bool pointRGB = ResolvedOrdinaryOBJKey.SourceEnhancement ==
+            static_cast<u32>(StrictAffineSourceEnhancementDecision::XBRZCachedAffineSources);
+        glUniform3i(Compositor->OrdinaryUnderlayULoc, 1, pointRGB, !UseLinearCachedArtworkAlpha(AffineAlpha));
+        glActiveTexture(GL_TEXTURE18);
+        glBindTexture(GL_TEXTURE_2D, ResolvedOrdinaryOBJTex);
+        glActiveTexture(GL_TEXTURE19);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, ResolvedOrdinaryOBJNativeLayerTex);
+    }
     glActiveTexture(GL_TEXTURE17);
     glBindTexture(GL_TEXTURE_2D_ARRAY,
                   xbrzPresentationOBJLayerTex != 0
@@ -16632,39 +11022,45 @@ void GLRenderer2D::RenderCompositorPass(GLuint outputFB, GLuint objLayerTex,
     }
 
     if (compositorScale != ScaleFactor)
-        glUniform1i(CompositorScaleULoc, ScaleFactor);
+        glUniform1i(Compositor->ScaleULoc, ScaleFactor);
     if (objNativeResolution)
-        glUniform1i(CompositorOBJNativeResolutionULoc, 0);
+        glUniform1i(Compositor->OBJNativeResolutionULoc, 0);
     if (layerFilterMode != 0)
-        glUniform1i(CompositorLayerFilterModeULoc, 0);
+        glUniform1i(Compositor->LayerFilterModeULoc, 0);
     if (layerFilterNoWrap)
-        glUniform1i(CompositorLayerFilterNoWrapULoc, 0);
+        glUniform1i(Compositor->LayerFilterNoWrapULoc, 0);
     if (affineSourceEnhancementOnly)
-        glUniform1i(CompositorAffineSourceEnhancementOnlyULoc, 0);
+        glUniform1i(Compositor->AffineSourceEnhancementOnlyULoc, 0);
     if (enhancedBGMask != 0)
-        glUniform1i(CompositorEnhancedBGMaskULoc, 0);
+        glUniform1i(Compositor->EnhancedBGMaskULoc, 0);
     if (debugTint || debugSelector)
-        glUniform1i(CompositorDebugTintULoc, 0);
+        glUniform1i(Compositor->DebugTintULoc, 0);
     if (WholeSceneScaleFinalUpscale3DSplitSemantics && direct3DCoverageTex != 0)
-        glUniform1i(CompositorSplit3DSemanticsULoc, 0);
+        glUniform1i(Compositor->Split3DSemanticsULoc, 0);
     if (useEnhancedOBJPresentationCoverage)
-        glUniform1i(CompositorUseEnhancedOBJPresentationCoverageULoc, 0);
+        glUniform1i(Compositor->UseEnhancedOBJPresentationCoverageULoc, 0);
     if (xbrzPresentationOBJLayerTex != 0)
-        glUniform1i(CompositorUseXBRZPresentationContourULoc, 0);
+        glUniform1i(Compositor->UseXBRZPresentationContourULoc, 0);
+    if (stackCount)
+        glUniform4i(Compositor->StackSettings, 0, 0, 0, 0);
+    if (resolvedOrdinaryUnderlay)
+        glUniform3i(Compositor->OrdinaryUnderlayULoc, 0, 0, 0);
     if (presentationContourPremultiplied)
-        glUniform1i(CompositorPresentationContourPremultipliedULoc, 0);
+        glUniform1i(Compositor->PresentationContourPremultipliedULoc, 0);
     if (bilinearAffineBGPresentation)
-        glUniform1i(CompositorBilinearAffineBGPresentationULoc, 0);
+        glUniform1i(Compositor->BilinearAffineBGPresentationULoc, 0);
     if (enhancedBGCoverageMask != 0)
-        glUniform1i(CompositorEnhancedBGCoverageMaskULoc, 0);
+        glUniform1i(Compositor->EnhancedBGCoverageMaskULoc, 0);
     if (reconstructedBGCandidateMask != 0)
-        glUniform1i(CompositorReconstructedBGCandidateMaskULoc, 0);
+        glUniform1i(Compositor->ReconstructedBGCandidateMaskULoc, 0);
     if (affineConstantBackdropProofMask != 0)
-        glUniform1i(CompositorAffineConstantBackdropProofMaskULoc, 0);
+        glUniform1i(Compositor->AffineConstantBackdropProofMaskULoc, 0);
     if (direct3DEndpointMode != 0)
-        glUniform1i(CompositorDirect3DEndpointModeULoc, 0);
+        glUniform1i(Compositor->Direct3DEndpointModeULoc, 0);
     if (useScanlineCompositorState)
-        glUniform1i(CompositorUseScanlineStateULoc, 0);
+        glUniform1i(Compositor->UseScanlineStateULoc, 0);
+    if (scanlineBlend)
+        glUniform1i(Compositor->UseScanlineBlendStateULoc, 0);
     if (linearEnhancedBGSource)
     {
         for (int i = 0; i < 4; i++)
@@ -16684,10 +11080,27 @@ void GLRenderer2D::RenderCompositorPass(GLuint outputFB, GLuint objLayerTex,
     glDisable(GL_SCISSOR_TEST);
 }
 
-void GLRenderer2D::RenderNativePrepass(int ystart, int yend)
+void GLRenderer2D::RenderNativePrepass(int ystart, int yend, bool movieMask)
 {
+    if (movieMask && !MovieMetaFB)
+    {
+        glGenTextures(1, &MovieMetaTex);
+        glBindTexture(GL_TEXTURE_2D, MovieMetaTex);
+        glDefaultTexParams(GL_TEXTURE_2D);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 256, 192, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glGenFramebuffers(1, &MovieMetaFB);
+        glBindFramebuffer(GL_FRAMEBUFFER, MovieMetaFB);
+        glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, MovieMetaTex, 0);
+        const GLenum outputs[] = {GL_NONE, GL_NONE, GL_NONE, GL_COLOR_ATTACHMENT0};
+        glDrawBuffers(4, outputs);
+    }
+    if (!movieMask)
+    {
+        CurrentNativeInput = 0;
+        PreserveFilterInputs(ystart, yend);
+    }
     glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, NativeOutputFB);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, movieMask ? MovieMetaFB : NativeOutputFB);
 
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_STENCIL_TEST);
@@ -16724,6 +11137,8 @@ void GLRenderer2D::RenderNativePrepass(int ystart, int yend)
     glUseProgram(NativePrepassShader);
     glUniform1i(NativePrepassScaleULoc, 1);
     glUniform1i(NativePrepassDebugLayerULoc, -1);
+    if (WholeSceneBatchedBlend)
+        glUniform1i(NativePrepassUseScanlineBlendStateULoc, 1);
 
     glBindBufferBase(GL_UNIFORM_BUFFER, 20, LayerConfigUBO);
     glBindBufferBase(GL_UNIFORM_BUFFER, 22, ScanlineConfigUBO);
@@ -16733,6 +11148,7 @@ void GLRenderer2D::RenderNativePrepass(int ystart, int yend)
 
     UpdateCompositorConfig(ystart, yend);
 
+    if (!movieMask) CurrentNativeInput = CompositorInputRevision(false, ystart, yend);
     for (int i = 0; i < 4; i++)
     {
         glActiveTexture(GL_TEXTURE0 + i);
@@ -16762,94 +11178,52 @@ void GLRenderer2D::RenderNativePrepass(int ystart, int yend)
     glBindVertexArray(Parent.RectVtxArray);
     glDrawArrays(GL_TRIANGLES, 0, 2*3);
 
+    if (WholeSceneBatchedBlend)
+        glUniform1i(NativePrepassUseScanlineBlendStateULoc, 0);
     glDisable(GL_SCISSOR_TEST);
 }
 
-void GLRenderer2D::RenderNativeLayerDebugView(int debugLayer) const
+bool GLRenderer2D::HasWindowedAffineFilterInput(int ystart, int yend) const
 {
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, NativeLayerDebugFB);
-    glDrawBuffer(GL_COLOR_ATTACHMENT0);
-
-    glDisable(GL_DEPTH_TEST);
-    glDisable(GL_STENCIL_TEST);
-    glDisable(GL_BLEND);
-    glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    glDepthMask(GL_FALSE);
-
-    glViewport(0, 0, 256, 192);
-    glDisable(GL_SCISSOR_TEST);
-
-    if (ForcedBlank || !UnitEnabled)
-    {
-        glClearColor(0, 0, 0, 0);
-        glClear(GL_COLOR_BUFFER_BIT);
-        return;
-    }
-
-    glUseProgram(NativePrepassShader);
-    glUniform1i(NativePrepassScaleULoc, 1);
-    glUniform1i(NativePrepassDebugLayerULoc, debugLayer);
-
-    glBindBufferBase(GL_UNIFORM_BUFFER, 20, LayerConfigUBO);
-    glBindBufferBase(GL_UNIFORM_BUFFER, 22, ScanlineConfigUBO);
-    glBindBufferBase(GL_UNIFORM_BUFFER, 23, CompositorConfigUBO);
-
-    for (int i = 0; i < 4; i++)
-    {
-        glActiveTexture(GL_TEXTURE0 + i);
-        if ((i == 0) && !GPU2D.Num && (DispCnt & (1<<3)))
-            glBindTexture(GL_TEXTURE_2D, BlankColorTex);
-        else
-            glBindTexture(GL_TEXTURE_2D, BGLayerTex[i]);
-
-        GLint wrapmode = LayerConfig.uBGConfig[i].Clamp ? GL_CLAMP_TO_BORDER : GL_REPEAT;
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrapmode);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrapmode);
-    }
-
-    glActiveTexture(GL_TEXTURE4);
-    glBindTexture(GL_TEXTURE_2D_ARRAY, NativeOBJLayerTex);
-
-    glActiveTexture(GL_TEXTURE5);
-    glBindTexture(GL_TEXTURE_2D_ARRAY, Parent.CaptureOutput128Tex);
-
-    glActiveTexture(GL_TEXTURE6);
-    glBindTexture(GL_TEXTURE_2D_ARRAY, Parent.CaptureOutput256Tex);
-
-    glActiveTexture(GL_TEXTURE7);
-    glBindTexture(GL_TEXTURE_2D, MosaicTex);
-
-    glBindBuffer(GL_ARRAY_BUFFER, Parent.RectVtxBuffer);
-    glBindVertexArray(Parent.RectVtxArray);
-    glDrawArrays(GL_TRIANGLES, 0, 2*3);
-
-    glUniform1i(NativePrepassDebugLayerULoc, -1);
+    return WholeSceneScaleHybridStrictAffineHighRes && !WholeSceneScaleDebugTint && !BitmapRowRendering &&
+        std::any_of(ScanlineConfig.uScanline + ystart, ScanlineConfig.uScanline + yend, [](const auto& row) {
+            return (u32(row.BGOffset[2][2]) >> 30u) == 3u || (u32(row.BGOffset[3][2]) >> 30u) == 3u;
+        });
 }
 
-void GLRenderer2D::RenderNativeExactFinal(int ystart, int yend, bool debugTint, GLuint direct3DTex, GLuint direct3DCoverageTex)
+void GLRenderer2D::RenderNativeExactFinal(int ystart, int yend, bool debugTint, GLuint direct3DTex, GLuint direct3DCoverageTex, bool windowedAffineFilterInput)
 {
-    RenderNativeExactFinalToTexture(NativeExactFinalTex, ystart, yend, debugTint, direct3DTex, direct3DCoverageTex);
+    RenderNativeExactFinalToTexture(NativeExactFinalTex, ystart, yend, debugTint, direct3DTex, direct3DCoverageTex,
+                                   false, 0, 0, false, 0, 0, windowedAffineFilterInput);
 }
 
-void GLRenderer2D::RenderNativeExactFinalToTexture(GLuint targetTex, int ystart, int yend, bool debugTint, GLuint direct3DTex, GLuint direct3DCoverageTex, bool preserveCompositorConfig, GLuint capture128Tex, GLuint capture256Tex, bool forceOBJDisabled, GLuint objLayerTex, int direct3DEndpointMode)
+void GLRenderer2D::RenderNativeExactFinalToTexture(GLuint targetTex, int ystart, int yend, bool debugTint, GLuint direct3DTex, GLuint direct3DCoverageTex, bool preserveCompositorConfig, GLuint capture128Tex, GLuint capture256Tex, bool forceOBJDisabled, GLuint objLayerTex, int direct3DEndpointMode, bool windowedAffineFilterInput)
 {
     glBindFramebuffer(GL_FRAMEBUFFER, NativeExactFinalFB);
     glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, targetTex, 0);
-    if (direct3DEndpointMode == 2)
+    const bool captureResponse = direct3DEndpointMode == 6 || direct3DEndpointMode == 7;
+    const bool writeOperator = direct3DEndpointMode == 2 || captureResponse;
+    if (writeOperator)
     {
         glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1,
                              NativeDirect3DOperatorTex, 0);
-        const GLenum drawBuffers[2] = {
-            GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1
+        if (captureResponse)
+            glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT2, NativeOutputTex, 0);
+        const GLenum drawBuffers[] = {
+            GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT2
         };
-        glDrawBuffers(2, drawBuffers);
+        glDrawBuffers(captureResponse ? 3 : 2, drawBuffers);
     }
     else
     {
         glDrawBuffer(GL_COLOR_ATTACHMENT0);
     }
 
+    if (windowedAffineFilterInput)
+    {
+        glUseProgram(Compositor->Shader);
+        glUniform1i(Compositor->WindowedAffineFilterInputULoc, 1);
+    }
     RenderCompositorPass(NativeExactFinalFB,
                          objLayerTex ? objLayerTex : NativeOBJLayerTex,
                          256, 192, ystart, yend,
@@ -16857,16 +11231,20 @@ void GLRenderer2D::RenderNativeExactFinalToTexture(GLuint targetTex, int ystart,
                          direct3DCoverageTex, forceOBJDisabled, preserveCompositorConfig,
                          capture128Tex, capture256Tex,
                          false, 0, false, false, false, 0, 0, 0, false,
-                         direct3DEndpointMode);
+                         direct3DEndpointMode, direct3DEndpointMode >= 4);
+    if (windowedAffineFilterInput)
+        glUniform1i(Compositor->WindowedAffineFilterInputULoc, 0);
 
     glBindFramebuffer(GL_FRAMEBUFFER, NativeExactFinalFB);
-    if (direct3DEndpointMode == 2)
+    if (writeOperator)
         glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, 0, 0);
+    if (captureResponse)
+        glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT2, 0, 0);
     glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, NativeExactFinalTex, 0);
     glDrawBuffer(GL_COLOR_ATTACHMENT0);
 }
 
-void GLRenderer2D::RenderNativeResolvedExactFinalToTexture(GLuint targetTex, GLuint direct3DTex)
+void GLRenderer2D::RenderNativeResolvedExactFinalToTexture(GLuint targetTex, GLuint direct3DTex, GLuint coverageTex)
 {
     glBindFramebuffer(GL_FRAMEBUFFER, NativeExactFinalFB);
     glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, targetTex, 0);
@@ -16887,14 +11265,17 @@ void GLRenderer2D::RenderNativeResolvedExactFinalToTexture(GLuint targetTex, GLu
     glUniform1i(NativeResolveUseForegroundOverlayULoc, false);
     glUniform1i(NativeResolveDebugTintULoc, false);
     glUniform1i(NativeResolveNativeExactOutputULoc, true);
+    const bool splitCoverage = coverageTex && WholeSceneScaleFinalUpscale3DSplitSemantics;
+    glUniform1i(NativeResolveSplit3DCoverageULoc, splitCoverage);
+    glUniform1i(NativeResolveSharpenSplit3DCoverageULoc, WholeSceneScaleFinalUpscale3DSharpenSplitCoverage);
     glBindBufferBase(GL_UNIFORM_BUFFER, 23, CompositorConfigUBO);
     glBindBufferBase(GL_UNIFORM_BUFFER, 22, ScanlineConfigUBO);
 
-    glBindBuffer(GL_UNIFORM_BUFFER, ScanlineConfigUBO);
-    glBufferSubData(GL_UNIFORM_BUFFER,
-                    0,
-                    192 * sizeof(sScanlineConfig::sScanline),
-                    &ScanlineConfig.uScanline[0]);
+    if (!EndpointScanlinesBound)
+    {
+        glBindBuffer(GL_UNIFORM_BUFFER, ScanlineConfigUBO);
+        glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(ScanlineConfig.uScanline), ScanlineConfig.uScanline);
+    }
 
     UpdateCompositorConfig(0, 192);
 
@@ -16915,126 +11296,281 @@ void GLRenderer2D::RenderNativeResolvedExactFinalToTexture(GLuint targetTex, GLu
 
     glActiveTexture(GL_TEXTURE5);
     glBindTexture(GL_TEXTURE_2D, direct3DTex ? direct3DTex : BlankColorTex);
+    glActiveTexture(GL_TEXTURE6);
+    glBindTexture(GL_TEXTURE_2D, splitCoverage ? coverageTex : BlankColorTex);
 
     glBindBuffer(GL_ARRAY_BUFFER, Parent.RectVtxBuffer);
     glBindVertexArray(Parent.RectVtxArray);
     glDrawArrays(GL_TRIANGLES, 0, 2*3);
 
     glUniform1i(NativeResolveNativeExactOutputULoc, false);
+    glUniform1i(NativeResolveSplit3DCoverageULoc, false);
 
     glBindFramebuffer(GL_FRAMEBUFFER, NativeExactFinalFB);
     glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, NativeExactFinalTex, 0);
     glDrawBuffer(GL_COLOR_ATTACHMENT0);
 }
 
+GLuint GLRenderer2D::CompareFilterInputs(const FilterHistory& history, const std::array<int, 5>& settings,
+                                         const GLuint* inputs, int count)
+{
+    if (!history.Valid || history.Settings != settings) return 0;
+
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, NativeLayerDebugFB);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_SCISSOR_TEST);
+    glColorMaski(0, GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    glViewport(0, 0, 256, 192);
+    glUseProgram(FilterInputChangeShader);
+    glUniform1i(FilterPlaneCountLoc, count);
+    // Bind complete textures for each sampler, including the single-plane band case.
+    for (int i = 0; i < 3; ++i)
+    {
+        const int plane = i < count ? i : 0;
+        glActiveTexture(GL_TEXTURE0 + i);
+        glBindTexture(GL_TEXTURE_2D, inputs[plane]);
+        glActiveTexture(GL_TEXTURE3 + i);
+        glBindTexture(GL_TEXTURE_2D, history.Inputs[plane]);
+    }
+    glBindVertexArray(Parent.RectVtxArray);
+    glBeginQuery(GL_SAMPLES_PASSED, FilterInputQuery);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glEndQuery(GL_SAMPLES_PASSED);
+    glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    return FilterInputQuery;
+}
+
+void GLRenderer2D::PreserveFilterInputs(int ystart, int yend)
+{
+    if (!LayerFilterHistory.Valid || !FilteredInputsCurrent) return;
+    FilteredInputsCurrent = false;
+    // Partial draws inherit untouched rows from the current frame buffer.
+    if (ystart != 0 || yend != 192)
+    {
+        LayerFilterHistory.Valid = false;
+        return;
+    }
+    auto& previous = LayerFilterHistory.Inputs;
+    if (!AlternateNativeFB)
+    {
+        for (auto& texture : previous)
+        {
+            if (!texture && !AllocateFilterTexture(texture, 256, 192))
+            {
+                LayerFilterHistory.Valid = false;
+                return;
+            }
+        }
+        glGenFramebuffers(1, &AlternateNativeFB);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, AlternateNativeFB);
+        glFramebufferTexture(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, NativeOutputTex, 0);
+        const GLenum buffers[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT2, GL_COLOR_ATTACHMENT3};
+        for (int i = 0; i < 3; ++i)
+            glFramebufferTexture(GL_DRAW_FRAMEBUFFER, buffers[i + 1], previous[i], 0);
+        glDrawBuffers(4, buffers);
+        if (glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+        {
+            glDeleteFramebuffers(1, &AlternateNativeFB);
+            AlternateNativeFB = 0;
+            LayerFilterHistory.Valid = false;
+            return;
+        }
+    }
+    std::swap(NativeOutputFB, AlternateNativeFB);
+    std::swap(NativeTopColorTex, previous[0]);
+    std::swap(NativeSecondColorTex, previous[1]);
+    std::swap(NativeMetaTex, previous[2]);
+}
+
+bool GLRenderer2D::SwapLayerCoverage()
+{
+    // White-endpoint filtering borrows the public coverage texture. Rotate
+    // its backing store only when the layer coverage must survive that write.
+    if (!AlternateCoverageTex && !AllocateFilterTexture(AlternateCoverageTex, ScreenW, ScreenH))
+        return false;
+    std::swap(UpscaledCoverageTex, AlternateCoverageTex);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, UpscaledStateFB);
+    glFramebufferTexture(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT3, UpscaledCoverageTex, 0);
+    return true;
+}
+
+bool GLRenderer2D::DrawUnmaskedNativeLayers4x(int ystart, int yend)
+{
+    if (NativeSpline4xUnavailable) return false;
+    if (!NativeSpline4xProgram) {
+        std::string fragment = k2DNativeUpscaleFS;
+        fragment.insert(fragment.find('\n', fragment.find("#version")) + 1, "#define NATIVE_SPLINE_4X\n");
+        if (!OpenGL::CompileVertexFragmentProgram(NativeSpline4xProgram, k2DCompositorVS, fragment,
+                "NativeSpline4x", {{"vPosition", 0}},
+                {{"oTopColor", 0}, {"oSecondColor", 1}, {"oMeta", 2}, {"oCoverage", 3}})) {
+            NativeSpline4xUnavailable = true;
+            return false;
+        }
+        glUseProgram(NativeSpline4xProgram);
+        glUniform1i(glGetUniformLocation(NativeSpline4xProgram, "NativeTopColorTex"), 0);
+        glUniform1i(glGetUniformLocation(NativeSpline4xProgram, "NativeSecondColorTex"), 1);
+        glUniform1i(glGetUniformLocation(NativeSpline4xProgram, "NativeMetaTex"), 2);
+        NativeSpline4xVertical = glGetUniformLocation(NativeSpline4xProgram, "uVertical");
+
+        glGenFramebuffers(1, &NativeSpline4xFB);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, NativeSpline4xFB);
+        glGenTextures(2, NativeSpline4xRows);
+        glActiveTexture(GL_TEXTURE3);
+        const GLenum targets[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+        for (int i = 0; i < 2; ++i) {
+            glBindTexture(GL_TEXTURE_2D, NativeSpline4xRows[i]);
+            glDefaultTexParams(GL_TEXTURE_2D);
+            // Spline36 has negative weights. Preserve unclamped premultiplied color between passes.
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, ScreenW, 192, 0, GL_RGBA, GL_FLOAT, nullptr);
+            glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, targets[i], GL_TEXTURE_2D, NativeSpline4xRows[i], 0);
+        }
+        glDrawBuffers(2, targets);
+        if (glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, UpscaledStateFB);
+            glUseProgram(NativeUpscaleShader);
+            NativeSpline4xUnavailable = true;
+            return false;
+        }
+    }
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, NativeSpline4xFB);
+    glUseProgram(NativeSpline4xProgram);
+    glUniform1i(NativeSpline4xVertical, GL_FALSE);
+    glViewport(0, 0, ScreenW, 192);
+    // Neighboring rows feed the vertical taps, including at either end of a partial update.
+    const int first = std::max(0, ystart - 3);
+    const int last = std::min(192, yend + 3);
+    glScissor(0, first, ScreenW, last - first);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, UpscaledStateFB);
+    glViewport(0, 0, ScreenW, ScreenH);
+    glScissor(0, ystart * 4, ScreenW, (yend - ystart) * 4);
+    glUniform1i(NativeSpline4xVertical, GL_TRUE);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, NativeSpline4xRows[0]);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, NativeSpline4xRows[1]);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glActiveTexture(GL_TEXTURE2);
+    return true;
+}
+
 void GLRenderer2D::RenderNativeUpscale(int ystart, int yend)
 {
     const bool useForegroundOverlay = CanUseWholeSceneForegroundOverlayPath();
+    const bool reconstructionAllowed = ScaleFactor >= 2 &&
+        (CanUseWholeSceneLegacyPath() ||
+         CanUseWholeSceneHybridCleanLegacyCandidatePath() ||
+         CanUseWholeSceneIdentityEquivalentAffineFallbackPath() ||
+         CanUseWholeSceneSplitLegacyFallbackPath());
 
-    if (CanUseWholeSceneArtCNNPath())
+    if (auto* shadow = LCDRouteShadow::Hybrid(); shadow && reconstructionAllowed)
     {
-        const int modelIndex = WholeSceneArtCNNModelIndex();
-        if (WholeSceneScaleSourceBoundaryGuard)
+        shadow->logical = true;
+        for (int y = ystart; y < yend; ++y)
+            shadow->rows[GPU2D.Num][y].ordinary = 3; // GL native top/second colour and metadata.
+    }
+    const bool full = ystart == 0 && yend == 192 && ScaleFactor > 1;
+    const GLuint inputs[] = {NativeTopColorTex, NativeSecondColorTex, NativeMetaTex};
+    const std::array<int, 5> settings = {ScaleFactor, int(WholeSceneScaleAlgorithm),
+        reconstructionAllowed, WholeSceneScaleSourceBoundaryGuard, NNEDI3PremultipliedRGB};
+    const bool sameInput = full && LayerFilterHistory.Valid &&
+        (FilteredInputsCurrent || (CurrentNativeInput && CurrentNativeInput == FilteredNativeInput)) &&
+        settings == LayerFilterHistory.Settings;
+    if (sameInput && !FilteredInputsCurrent) ++LayerReuseCount;
+    FilteredNativeInput = CurrentNativeInput;
+    const GLuint query = full && !sameInput ? CompareFilterInputs(LayerFilterHistory, settings, inputs, 3) : 0;
+    LayerFilterHistory.Settings = settings;
+    const bool model = reconstructionAllowed &&
+        (RendererSettings::ScaleAlgorithmRequiresCompute(WholeSceneScaleAlgorithm) ||
+         WholeSceneScaleAlgorithm == RendererSettings::GLScaleAlgorithm::XBRZ);
+    if ((query || sameInput) && FilteredCoverageDisplaced)
+        SwapLayerCoverage();
+    FilteredCoverageDisplaced = false;
+    FilteredInputsCurrent = full;
+    LayerFilterHistory.Valid = false;
+    if (model)
+    {
+        const bool reuse = sameInput || FilterUnchanged(query);
+        auto filterColor = [&](GLuint source, GLuint target, bool layer, bool second = false) {
+            if (RendererSettings::IsGLArtCNNAlgorithm(WholeSceneScaleAlgorithm))
+            {
+                const int index = WholeSceneArtCNNModelIndex();
+                return layer ? RenderArtCNN2xGuarded(index, source, target, second)
+                             : RenderArtCNN2x(index, source, target);
+            }
+            if (RendererSettings::IsGLCuNNyAlgorithm(WholeSceneScaleAlgorithm))
+            {
+                const int index = RendererSettings::GetGLCuNNyModelIndex(WholeSceneScaleAlgorithm);
+                return layer ? RenderCuNNy2xGuarded(index, source, target, second)
+                             : RenderCuNNy2x(index, source, target);
+            }
+            if (RendererSettings::IsGLNNEDI3Algorithm(WholeSceneScaleAlgorithm))
+                return layer ? RenderNNEDI32xGuarded(source, target, second)
+                             : RenderNNEDI32x(source, target);
+            if (layer) RenderXBRZGuarded(source, target, second);
+            else RenderXBRZ(source, target);
+            return true;
+        };
+        if (!reuse && WholeSceneScaleSourceBoundaryGuard)
             RenderNativeMetaCoverage(0, 192);
-        bool rendered = RenderArtCNN2xGuarded(modelIndex, NativeTopColorTex, UpscaledTopColorTex, false) &&
-                        RenderArtCNN2xGuarded(modelIndex, NativeSecondColorTex, UpscaledSecondColorTex, true);
+        bool rendered = reuse || (filterColor(NativeTopColorTex, UpscaledTopColorTex, true) &&
+                                  filterColor(NativeSecondColorTex, UpscaledSecondColorTex, true, true));
         if (rendered && useForegroundOverlay)
-            rendered = RenderArtCNN2x(modelIndex, NativeOutputTex, UpscaledExactFinalTex);
+            rendered = filterColor(NativeOutputTex, UpscaledExactFinalTex, false);
         else if (rendered && WholeSceneScaleExactFinalFallback)
-            rendered = RenderArtCNN2x(modelIndex, NativeExactFinalTex, UpscaledExactFinalTex);
+            rendered = filterColor(NativeExactFinalTex, UpscaledExactFinalTex, false);
         if (rendered)
         {
-            if (!WholeSceneScaleSourceBoundaryGuard)
+            if (!reuse && !WholeSceneScaleSourceBoundaryGuard)
                 RenderNativeMetaCoverage(0, 192);
+            LayerFilterHistory.Valid = full;
             return;
         }
     }
 
-    if (CanUseWholeSceneNNEDI3Path())
+    if (!sameInput || model)
     {
-        if (WholeSceneScaleSourceBoundaryGuard)
-            RenderNativeMetaCoverage(0, 192);
-        bool rendered = RenderNNEDI32xGuarded(NativeTopColorTex, UpscaledTopColorTex, false) &&
-                        RenderNNEDI32xGuarded(NativeSecondColorTex, UpscaledSecondColorTex, true);
-        if (rendered && useForegroundOverlay)
-            rendered = RenderNNEDI32x(NativeOutputTex, UpscaledExactFinalTex);
-        else if (rendered && WholeSceneScaleExactFinalFallback)
-            rendered = RenderNNEDI32x(NativeExactFinalTex, UpscaledExactFinalTex);
-        if (rendered)
-        {
-            if (!WholeSceneScaleSourceBoundaryGuard)
-                RenderNativeMetaCoverage(0, 192);
-            return;
-        }
+        ConditionalFilterDraw filter(!model ? query : 0);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, UpscaledStateFB);
+
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_STENCIL_TEST);
+        glDisable(GL_BLEND);
+        glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glColorMaski(1, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glColorMaski(2, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glColorMaski(3, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glDepthMask(GL_FALSE);
+
+        glViewport(0, 0, ScreenW, ScreenH);
+
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(0, ystart * ScaleFactor, ScreenW, (yend-ystart) * ScaleFactor);
+
+        glUseProgram(NativeUpscaleShader);
+        glUniform1i(NativeUpscaleScaleULoc, ScaleFactor);
+        glUniform1i(NativeUpscaleLegacyFilterULoc, !WholeSceneScaleSourceBoundaryGuard);
+
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, NativeTopColorTex);
+
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, NativeSecondColorTex);
+
+        glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_2D, NativeMetaTex);
+
+        glBindBuffer(GL_ARRAY_BUFFER, Parent.RectVtxBuffer);
+        glBindVertexArray(Parent.RectVtxArray);
+        const bool separable = ScaleFactor == 4 && !WholeSceneScaleSourceBoundaryGuard &&
+                               WholeSceneScaleAlgorithm == RendererSettings::GLScaleAlgorithm::Spline36;
+        if (!separable || !DrawUnmaskedNativeLayers4x(ystart, yend))
+            glDrawArrays(GL_TRIANGLES, 0, 6);
     }
-
-    if (CanUseWholeSceneCuNNyPath())
-    {
-        const int modelIndex = RendererSettings::GetGLCuNNyModelIndex(WholeSceneScaleAlgorithm);
-        if (WholeSceneScaleSourceBoundaryGuard)
-            RenderNativeMetaCoverage(0, 192);
-        bool rendered = RenderCuNNy2xGuarded(modelIndex, NativeTopColorTex, UpscaledTopColorTex, false) &&
-                        RenderCuNNy2xGuarded(modelIndex, NativeSecondColorTex, UpscaledSecondColorTex, true);
-        if (rendered && useForegroundOverlay)
-            rendered = RenderCuNNy2x(modelIndex, NativeOutputTex, UpscaledExactFinalTex);
-        else if (rendered && WholeSceneScaleExactFinalFallback)
-            rendered = RenderCuNNy2x(modelIndex, NativeExactFinalTex, UpscaledExactFinalTex);
-        if (rendered)
-        {
-            if (!WholeSceneScaleSourceBoundaryGuard)
-                RenderNativeMetaCoverage(0, 192);
-            return;
-        }
-    }
-
-    if (CanUseWholeSceneXBRZPath())
-    {
-        if (WholeSceneScaleSourceBoundaryGuard)
-            RenderNativeMetaCoverage(0, 192);
-        RenderXBRZGuarded(NativeTopColorTex, UpscaledTopColorTex, false);
-        RenderXBRZGuarded(NativeSecondColorTex, UpscaledSecondColorTex, true);
-        if (useForegroundOverlay)
-            RenderXBRZ(NativeOutputTex, UpscaledExactFinalTex);
-        else if (WholeSceneScaleExactFinalFallback)
-            RenderXBRZ(NativeExactFinalTex, UpscaledExactFinalTex);
-        if (!WholeSceneScaleSourceBoundaryGuard)
-            RenderNativeMetaCoverage(0, 192);
-        return;
-    }
-
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, UpscaledStateFB);
-
-    glDisable(GL_DEPTH_TEST);
-    glDisable(GL_STENCIL_TEST);
-    glDisable(GL_BLEND);
-    glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    glColorMaski(1, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    glColorMaski(2, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    glColorMaski(3, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    glDepthMask(GL_FALSE);
-
-    glViewport(0, 0, ScreenW, ScreenH);
-
-    glEnable(GL_SCISSOR_TEST);
-    glScissor(0, ystart * ScaleFactor, ScreenW, (yend-ystart) * ScaleFactor);
-
-    glUseProgram(NativeUpscaleShader);
-    glUniform1i(NativeUpscaleScaleULoc, ScaleFactor);
-    glUniform1i(NativeUpscaleLegacyFilterULoc, !WholeSceneScaleSourceBoundaryGuard);
-
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, NativeTopColorTex);
-
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D, NativeSecondColorTex);
-
-    glActiveTexture(GL_TEXTURE2);
-    glBindTexture(GL_TEXTURE_2D, NativeMetaTex);
-
-    glBindBuffer(GL_ARRAY_BUFFER, Parent.RectVtxBuffer);
-    glBindVertexArray(Parent.RectVtxArray);
-    glDrawArrays(GL_TRIANGLES, 0, 2*3);
+    LayerFilterHistory.Valid = full && !model;
 
     if (useForegroundOverlay)
         RenderSpline36(NativeOutputTex, UpscaledExactFinalTex, ScreenW, ScreenH);
@@ -17051,6 +11587,12 @@ void GLRenderer2D::RenderNativeFinalUpscale(GLuint sourceTex)
 
 void GLRenderer2D::RenderNativeFinalUpscaleToTexture(GLuint sourceTex, GLuint targetTex)
 {
+    if (targetTex == UpscaledCoverageTex && LayerFilterHistory.Valid && !FilteredCoverageDisplaced)
+    {
+        FilteredCoverageDisplaced = SwapLayerCoverage();
+        LayerFilterHistory.Valid = FilteredCoverageDisplaced;
+        targetTex = UpscaledCoverageTex;
+    }
     if (ScaleFactor <= 1)
     {
         RenderSpline36(sourceTex, targetTex, ScreenW, ScreenH);
@@ -17081,7 +11623,40 @@ void GLRenderer2D::RenderNativeFinalUpscaleToTexture(GLuint sourceTex, GLuint ta
         return;
     }
 
+    if (RenderNativeSpline36(sourceTex, targetTex))
+        return;
     RenderSpline36(sourceTex, targetTex, ScreenW, ScreenH);
+}
+
+bool GLRenderer2D::RenderNativeSpline36(GLuint source, GLuint target)
+{
+    auto& programs = Parent.ReconstructionPrograms;
+    if (!programs.EnsureSpline36Programs())
+        return false;
+
+    if (Spline36RowWidth != ScreenW)
+    {
+        Spline36RowWidth = ScreenW;
+        if (!Spline36RowTexture)
+            glGenTextures(1, &Spline36RowTexture);
+        glBindTexture(GL_TEXTURE_2D, Spline36RowTexture);
+        glDefaultTexParams(GL_TEXTURE_2D);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32UI, ScreenW, 192, 0,
+                     GL_RGBA_INTEGER, GL_UNSIGNED_INT, nullptr);
+        glBindFramebuffer(GL_FRAMEBUFFER, ArtCNNOutputFB);
+        glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, Spline36RowTexture, 0);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+        {
+            glDeleteTextures(1, &Spline36RowTexture);
+            Spline36RowTexture = 0;
+        }
+    }
+    if (!Spline36RowTexture)
+        return false;
+
+    RenderFullscreenPassToTexture(programs.Spline36Row(), Spline36RowTexture, ScreenW, 192, source, 0);
+    RenderFullscreenPassToTexture(programs.Spline36Column(), target, ScreenW, ScreenH, source, Spline36RowTexture);
+    return true;
 }
 
 u32 GLRenderer2D::CapturePresentationHash() const
@@ -17164,7 +11739,7 @@ bool GLRenderer2D::CanUseCaptureEpochBackgroundForLiveOverlay(int ystart, int ye
     if (GPU2D.Num ||
         ystart != 0 ||
         yend != 192 ||
-        WholeSceneScaleMode != RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale ||
+        CompositionMode() != RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale ||
         !CanUseWholeSceneScalePath() ||
         !CanUseWholeSceneOverlayOperatorPath())
     {
@@ -17331,17 +11906,17 @@ bool GLRenderer2D::TryPromoteTwoPartAffineOBJPresentation(
     // affine surface makes the selected scaler evaluate two different
     // neighborhoods at the boundary, which is the old Poke Ball halo failure.
     const u64 savedSemanticAffineMask[2] = {
-        SemanticAffineOBJRoleMask[0], SemanticAffineOBJRoleMask[1]
+        SemanticAffineOBJRoles.Mask[0], SemanticAffineOBJRoles.Mask[1]
     };
-    SemanticAffineOBJRoleMask[0] |= affineOAMMask[0];
-    SemanticAffineOBJRoleMask[1] |= affineOAMMask[1];
+    SemanticAffineOBJRoles.Mask[0] |= affineOAMMask[0];
+    SemanticAffineOBJRoles.Mask[1] |= affineOAMMask[1];
     const StrictAffineOrderedRecipeIntent orderedIntent =
         BuildStrictAffineOrderedRecipeIntent(ystart,
                                              yend,
                                              true,
                                              true);
-    SemanticAffineOBJRoleMask[0] = savedSemanticAffineMask[0];
-    SemanticAffineOBJRoleMask[1] = savedSemanticAffineMask[1];
+    SemanticAffineOBJRoles.Mask[0] = savedSemanticAffineMask[0];
+    SemanticAffineOBJRoles.Mask[1] = savedSemanticAffineMask[1];
     WholeSceneTrace.StrictAffineOBJOperandPlanRequested =
         orderedIntent.PlannedOrderedRequested;
     WholeSceneTrace.StrictAffineOBJOperandPlanRejectionMask =
@@ -17471,7 +12046,8 @@ bool GLRenderer2D::RenderCurrentOverlayOverHighResBackgroundToTexture(GLuint tar
                                                                       int yend,
                                                                       bool applyMasterBrightness,
                                                                       GLuint* rawCompositeTex,
-                                                                      bool* outputMasterBrightnessApplied)
+                                                                      bool* outputMasterBrightnessApplied,
+                                                                      bool bitmapOverlay)
 {
     if (outputMasterBrightnessApplied)
         *outputMasterBrightnessApplied = false;
@@ -17482,32 +12058,43 @@ bool GLRenderer2D::RenderCurrentOverlayOverHighResBackgroundToTexture(GLuint tar
     RenderNativePrepass(ystart, yend);
 
     GLuint nativeDirect3DTex = highResBackgroundTex;
-    if (ScaleFactor > 1)
+    if (!bitmapOverlay && ScaleFactor > 1)
         nativeDirect3DTex = ResolveDirect3DToNative(highResBackgroundTex);
 
     UpdateCompositorConfig(ystart, yend);
     const auto savedCompositorConfig = CompositorConfig;
 
-    for (int layer = 0; layer < 4; layer++)
-        CompositorConfig.uBGPrio[layer] = -1;
+    // An identity bitmap reader has no live BG0. Probe the captured
+    // layer in its own slot so each scanline keeps its real effect targets.
+    if (bitmapOverlay)
+    {
+        RenderNativeExactFinalToTexture(NativeExactFinalTex, ystart, yend, false,
+                                        0, 0, true, 0, 0, false, 0, 4);
+        RenderNativeExactFinalToTexture(NativeOutputTex, ystart, yend, false,
+                                        0, 0, true, 0, 0, false, 0, 5);
+    }
+    else
+    {
+        for (int layer = 0; layer < 4; layer++)
+            CompositorConfig.uBGPrio[layer] = -1;
 
-    CompositorConfig.uEnable3D = !GPU2D.Num && (DispCnt & (1 << 3));
-    if (CompositorConfig.uEnable3D)
-        CompositorConfig.uBGPrio[0] = BGCnt[0] & 0x3;
-    CompositorConfig.uEnableOBJ = !!(LayerEnable & (1 << 4));
+        CompositorConfig.uEnable3D = !GPU2D.Num && (DispCnt & (1 << 3));
+        if (CompositorConfig.uEnable3D)
+            CompositorConfig.uBGPrio[0] = BGCnt[0] & 0x3;
+        CompositorConfig.uEnableOBJ = !!(LayerEnable & (1 << 4));
 
-    glBindBuffer(GL_UNIFORM_BUFFER, CompositorConfigUBO);
-    glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(CompositorConfig), &CompositorConfig);
+        glBindBuffer(GL_UNIFORM_BUFFER, CompositorConfigUBO);
+        glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(CompositorConfig), &CompositorConfig);
 
-    WholeSceneOverlayEndpointsValid = false;
-    WholeSceneOverlayEndpointSourceTex = 0;
-    EnsureWholeSceneOverlayEndpoints(nativeDirect3DTex);
+        WholeSceneOverlayEndpointsValid = false;
+        WholeSceneOverlayEndpointSourceTex = 0;
+        EnsureWholeSceneOverlayEndpoints(nativeDirect3DTex);
 
-    RenderNativeExactFinalToTexture(NativeExactFinalTex, ystart, yend, false,
-                                    NativeOverlayBlack3DTex, nativeDirect3DTex, true);
-    RenderNativeExactFinalToTexture(NativeOutputTex, ystart, yend, false,
-                                    NativeOverlayWhite3DTex, nativeDirect3DTex, true);
-
+        RenderNativeExactFinalToTexture(NativeExactFinalTex, ystart, yend, false,
+                                        NativeOverlayBlack3DTex, nativeDirect3DTex, true);
+        RenderNativeExactFinalToTexture(NativeOutputTex, ystart, yend, false,
+                                        NativeOverlayWhite3DTex, nativeDirect3DTex, true);
+    }
     RenderNativeFinalUpscaleToTexture(NativeExactFinalTex, UpscaledExactFinalTex);
     RenderNativeFinalUpscaleToTexture(NativeOutputTex, UpscaledCoverageTex);
 
@@ -17551,11 +12138,12 @@ bool GLRenderer2D::RenderCurrentOverlayOverHighResBackgroundToTexture(GLuint tar
                            ystart,
                            yend,
                            true);
-    TryPromoteTwoPartAffineOBJPresentation(compositeTargetTex,
-                                           highResBackgroundTex,
-                                           nativeDirect3DTex,
-                                           ystart,
-                                           yend);
+    if (!bitmapOverlay)
+        TryPromoteTwoPartAffineOBJPresentation(compositeTargetTex,
+                                               highResBackgroundTex,
+                                               nativeDirect3DTex,
+                                               ystart,
+                                               yend);
 
     bool masterBrightnessAppliedToOutput = false;
     const bool masterBrightnessApplied =
@@ -17676,8 +12264,12 @@ bool GLRenderer2D::RenderCurrentLayersOverHighResCaptureBGToTexture(GLuint targe
     if (!highResUnderlayTex)
         return false;
 
-    ResetWholeSceneRenderTrace();
-    RecordWholeSceneRenderTrace(WholeSceneRenderPath::SourceACaptureReplacement,
+    // For one captured BG the same pair of winners determines the black
+    // result, its unsaturated response and the native window permissions.
+    // Emit all three in one draw. Two aliased BGs still use both probes.
+    const int responseMode = captureBGMask == 4u ? 6 : captureBGMask == 8u ? 7 : 0;
+    BeginWholeScenePresentation();
+    RecordWholeScenePresentation(WholeSceneRenderPath::SourceACaptureReplacement,
                                 ystart, yend,
                                 ScaleFactor > 1,
                                 false,
@@ -17713,21 +12305,18 @@ bool GLRenderer2D::RenderCurrentLayersOverHighResCaptureBGToTexture(GLuint targe
                                     0,
                                     false,
                                     NativeOverlayBlackCapture128Tex,
-                                    NativeOverlayBlackCapture256Tex);
+                                    NativeOverlayBlackCapture256Tex,
+                                    false, 0, responseMode);
     AddWholeSceneUpdateTiming(WholeSceneUpdateTiming.OverlayBlackExactFinal, ElapsedUS(phaseStart));
 
-    phaseStart = std::chrono::steady_clock::now();
-    RenderNativeExactFinalToTexture(NativeOutputTex,
-                                    ystart,
-                                    yend,
-                                    false,
-                                    0,
-                                    0,
-                                    false,
-                                    NativeOverlayWhiteCapture128Tex,
-                                    NativeOverlayWhiteCapture256Tex);
-    AddWholeSceneUpdateTiming(WholeSceneUpdateTiming.OverlayWhiteExactFinal, ElapsedUS(phaseStart));
-    WholeSceneTrace.NativeExactFinalValid = true;
+    if (!responseMode)
+    {
+        phaseStart = std::chrono::steady_clock::now();
+        RenderNativeExactFinalToTexture(NativeOutputTex, ystart, yend, false, 0, 0, false,
+                                        NativeOverlayWhiteCapture128Tex, NativeOverlayWhiteCapture256Tex);
+        AddWholeSceneUpdateTiming(WholeSceneUpdateTiming.OverlayWhiteExactFinal, ElapsedUS(phaseStart));
+    }
+    PreparedPresentation.NativeExactFinalValid = true;
 
     phaseStart = std::chrono::steady_clock::now();
     RenderNativeFinalUpscaleToTexture(NativeExactFinalTex, UpscaledExactFinalTex);
@@ -17750,7 +12339,9 @@ bool GLRenderer2D::RenderCurrentLayersOverHighResCaptureBGToTexture(GLuint targe
                            0,
                            ystart,
                            yend,
-                           true);
+                           true, false,
+                           NativeExactFinalTex, NativeOutputTex, NativeDirect3DOperatorTex,
+                           responseMode ? OverlayOperator::CaptureResponse : OverlayOperator::BlackWhite);
     AddWholeSceneUpdateTiming(WholeSceneUpdateTiming.FinalizerComposite, ElapsedUS(phaseStart));
 
     return true;
@@ -17774,8 +12365,8 @@ bool GLRenderer2D::RenderCurrentBGOverlayOverHighResCaptureOBJToTexture(GLuint t
     if (!highResUnderlayTex)
         return false;
 
-    ResetWholeSceneRenderTrace();
-    RecordWholeSceneRenderTrace(WholeSceneRenderPath::SourceACaptureReplacement,
+    BeginWholeScenePresentation();
+    RecordWholeScenePresentation(WholeSceneRenderPath::SourceACaptureReplacement,
                                 ystart, yend,
                                 ScaleFactor > 1,
                                 false,
@@ -17851,7 +12442,7 @@ bool GLRenderer2D::RenderCurrentBGOverlayOverHighResCaptureOBJToTexture(GLuint t
                                     0,
                                     true);
     AddWholeSceneUpdateTiming(WholeSceneUpdateTiming.OverlayWhiteExactFinal, ElapsedUS(phaseStart));
-    WholeSceneTrace.NativeExactFinalValid = true;
+    PreparedPresentation.NativeExactFinalValid = true;
 
     ScanlineConfig = savedScanlineConfig;
     uploadScanlineRange();
@@ -17885,6 +12476,7 @@ bool GLRenderer2D::RenderCurrentBGOverlayOverHighResCaptureOBJToTexture(GLuint t
 
 void GLRenderer2D::RenderNativeMetaCoverage(int ystart, int yend)
 {
+    LayerFilterHistory.Valid = false;
     glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, UpscaledStateFB);
 
@@ -17966,897 +12558,6 @@ void GLRenderer2D::RenderFullscreenPassToTexture(GLuint shader, GLuint targetTex
     RenderFullscreenPass(shader, ArtCNNOutputFB, width, height, source0, source1);
 }
 
-void GLRenderer2D::CopyArtCNNProgramsFrom(const GLRenderer2D& other)
-{
-    for (int model = 0; model < RendererSettings::GLArtCNNModelCount; model++)
-    {
-        for (int pass = 0; pass < 7; pass++)
-            ArtCNNConvShaders[model][pass] = other.ArtCNNConvShaders[model][pass];
-        ArtCNNDepthToSpaceShaders[model] = other.ArtCNNDepthToSpaceShaders[model];
-    }
-    ArtCNNComputeProgramsReady = other.ArtCNNComputeProgramsReady;
-    ArtCNNComputeProgramsFailed = other.ArtCNNComputeProgramsFailed;
-}
-
-bool GLRenderer2D::EnsureArtCNNComputePrograms()
-{
-    if (ArtCNNShaderOwner != this)
-    {
-        if (ArtCNNShaderOwner == nullptr || !ArtCNNShaderOwner->EnsureArtCNNComputePrograms())
-            return false;
-        CopyArtCNNProgramsFrom(*ArtCNNShaderOwner);
-        return ArtCNNComputeProgramsReady;
-    }
-
-    if (ArtCNNComputeProgramsReady)
-        return true;
-    if (ArtCNNComputeProgramsFailed)
-        return false;
-
-    for (int model = 0; model < RendererSettings::GLArtCNNModelCount; model++)
-    {
-        for (int pass = 0; pass < 7; pass++)
-        {
-            std::string shaderName = "2DArtCNN_" + std::string(kArtCNNModelLabels[model]) +
-                                     "_Conv" + std::to_string(pass) + "ComputeShader";
-            if (!OpenGL::CompileComputeProgram(ArtCNNConvShaders[model][pass],
-                                               kArtCNNConvShaderSources[model][pass],
-                                               shaderName.c_str()))
-                goto fail;
-            SetArtCNNComputeProgramDefaults(ArtCNNConvShaders[model][pass]);
-        }
-
-        std::string depthShaderName = "2DArtCNN_" + std::string(kArtCNNModelLabels[model]) +
-                                      "_DepthToSpaceComputeShader";
-        if (!OpenGL::CompileComputeProgram(ArtCNNDepthToSpaceShaders[model],
-                                           kArtCNNDepthToSpaceSources[model],
-                                           depthShaderName.c_str()))
-            goto fail;
-        SetArtCNNComputeProgramDefaults(ArtCNNDepthToSpaceShaders[model]);
-    }
-
-    ArtCNNComputeProgramsReady = true;
-    return true;
-
-fail:
-    ArtCNNComputeProgramsFailed = true;
-    return false;
-}
-
-void GLRenderer2D::CopyNNEDI3ComputeProgramsFrom(const GLRenderer2D& other)
-{
-    NNEDI3VerticalComputeShader = other.NNEDI3VerticalComputeShader;
-    NNEDI3HorizontalComputeShader = other.NNEDI3HorizontalComputeShader;
-    NNEDI3ComputeProgramsReady = other.NNEDI3ComputeProgramsReady;
-    NNEDI3ComputeProgramsFailed = other.NNEDI3ComputeProgramsFailed;
-}
-
-bool GLRenderer2D::EnsureNNEDI3ComputePrograms()
-{
-    if (NNEDI3ComputeShaderOwner != this)
-    {
-        if (NNEDI3ComputeShaderOwner == nullptr || !NNEDI3ComputeShaderOwner->EnsureNNEDI3ComputePrograms())
-            return false;
-        CopyNNEDI3ComputeProgramsFrom(*NNEDI3ComputeShaderOwner);
-        return NNEDI3ComputeProgramsReady;
-    }
-
-    if (NNEDI3ComputeProgramsReady)
-        return true;
-    if (NNEDI3ComputeProgramsFailed)
-        return false;
-
-    if (!OpenGL::CompileComputeProgram(NNEDI3VerticalComputeShader,
-                                       ::k2DNNEDI3_VerticalCS,
-                                       "2DNNEDI3VerticalComputeShader"))
-        goto fail;
-    SetNNEDI3ComputeProgramDefaults(NNEDI3VerticalComputeShader);
-
-    if (!OpenGL::CompileComputeProgram(NNEDI3HorizontalComputeShader,
-                                       ::k2DNNEDI3_HorizontalCS,
-                                       "2DNNEDI3HorizontalComputeShader"))
-        goto fail;
-    SetNNEDI3ComputeProgramDefaults(NNEDI3HorizontalComputeShader);
-
-    NNEDI3ComputeProgramsReady = true;
-    Log(LogLevel::Info, "Compiled NNEDI3 compute scaler programs\n");
-    return true;
-
-fail:
-    glDeleteProgram(NNEDI3VerticalComputeShader);
-    glDeleteProgram(NNEDI3HorizontalComputeShader);
-    NNEDI3VerticalComputeShader = 0;
-    NNEDI3HorizontalComputeShader = 0;
-    NNEDI3ComputeProgramsFailed = true;
-    Log(LogLevel::Error, "Failed to compile NNEDI3 compute scaler programs\n");
-    return false;
-}
-
-void GLRenderer2D::CopyCuNNyProgramsFrom(const GLRenderer2D& other)
-{
-    for (int model = 0; model < RendererSettings::GLCuNNyModelCount; model++)
-    {
-        CuNNyInShaders[model] = other.CuNNyInShaders[model];
-        for (int pass = 0; pass < RendererSettings::GLCuNNyMaxConvPasses; pass++)
-            CuNNyConvShaders[model][pass] = other.CuNNyConvShaders[model][pass];
-        CuNNyOutShaders[model] = other.CuNNyOutShaders[model];
-    }
-    CuNNyProgramsReady = other.CuNNyProgramsReady;
-    CuNNyProgramsFailed = other.CuNNyProgramsFailed;
-}
-
-bool GLRenderer2D::EnsureCuNNyPrograms()
-{
-    if (CuNNyShaderOwner != this)
-    {
-        if (CuNNyShaderOwner == nullptr || !CuNNyShaderOwner->EnsureCuNNyPrograms())
-            return false;
-        CopyCuNNyProgramsFrom(*CuNNyShaderOwner);
-        return CuNNyProgramsReady;
-    }
-
-    if (CuNNyProgramsReady)
-        return true;
-    if (CuNNyProgramsFailed)
-        return false;
-
-    for (int model = 0; model < RendererSettings::GLCuNNyModelCount; model++)
-    {
-        const CuNNyModelInfo& modelInfo = kCuNNyModels[model];
-        std::string shaderName = "2DCuNNy_" + std::string(kCuNNyModelLabels[model]) + "_InShader";
-        if (!OpenGL::CompileComputeProgram(CuNNyInShaders[model], modelInfo.InShader, shaderName.c_str()))
-            goto fail;
-        SetCuNNyProgramDefaults(CuNNyInShaders[model]);
-
-        for (int pass = 0; pass < modelInfo.ConvPasses; pass++)
-        {
-            shaderName = "2DCuNNy_" + std::string(kCuNNyModelLabels[model]) +
-                         "_Conv" + std::to_string(pass + 1) + "Shader";
-            if (!OpenGL::CompileComputeProgram(CuNNyConvShaders[model][pass],
-                                               modelInfo.ConvShaders[pass],
-                                               shaderName.c_str()))
-                goto fail;
-            SetCuNNyProgramDefaults(CuNNyConvShaders[model][pass]);
-        }
-
-        shaderName = "2DCuNNy_" + std::string(kCuNNyModelLabels[model]) + "_OutShuffleShader";
-        if (!OpenGL::CompileComputeProgram(CuNNyOutShaders[model], modelInfo.OutShader, shaderName.c_str()))
-            goto fail;
-        SetCuNNyProgramDefaults(CuNNyOutShaders[model]);
-    }
-
-    CuNNyProgramsReady = true;
-    return true;
-
-fail:
-    CuNNyProgramsFailed = true;
-    return false;
-}
-
-bool GLRenderer2D::EnsureCuNNyWorkTexture(int index, int width, int height)
-{
-    if (index < 0 || index >= 2) return false;
-    return EnsureReconstructionScratch(CuNNyScratch[index], CuNNyLargeScratch[index],
-        CuNNyScratchClock, CuNNyWorkTex[index], width, height, ReconstructionScratchBudget);
-}
-
-bool GLRenderer2D::EnsureReconstructionScratch(ReconstructionScratch (&entries)[ReconstructionScratchEntries], ReconstructionScratch& large,
-                                                u64& clock, GLuint& selected, int width, int height, u64 budget)
-{
-    if (width <= 0 || height <= 0)
-        return false;
-
-    const auto select = [&](ReconstructionScratch& entry) {
-        entry.LastUse = ++clock;
-        selected = entry.Texture;
-        glBindTexture(GL_TEXTURE_2D, entry.Texture);
-    };
-    const auto release = [&](ReconstructionScratch& entry) {
-        if (!entry.Texture) return;
-        if (selected == entry.Texture)
-            selected = 0;
-        glDeleteTextures(1, &entry.Texture);
-        entry = {};
-    };
-    const u64 bytes = u64(width) * height * 8;
-    if (bytes <= budget)
-    {
-        release(large);
-        for (auto& entry : entries)
-            if (entry.Texture && entry.Width == u32(width) && entry.Height == u32(height))
-            {
-                select(entry);
-                return true;
-            }
-    }
-    else if (large.Texture && large.Width == u32(width) && large.Height == u32(height))
-    {
-        select(large);
-        return true;
-    }
-
-    GLint maxTextureSize = 0;
-    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTextureSize);
-    if (width > maxTextureSize || height > maxTextureSize)
-        return false;
-
-    ReconstructionScratch* target = &large;
-    if (bytes <= budget)
-    {
-        // Each role owns its LRU. Outputs cannot evict another role's input;
-        // GL preserves queued uses of an evicted texture.
-        for (;;)
-        {
-            u64 retained = 0;
-            ReconstructionScratch* oldest = nullptr;
-            target = nullptr;
-            for (auto& entry : entries)
-            {
-                retained += entry.Bytes();
-                if (!entry.Texture) target = &entry;
-                else if (!oldest || entry.LastUse < oldest->LastUse) oldest = &entry;
-            }
-            if (target && retained + bytes <= budget) break;
-            release(*oldest);
-        }
-    }
-    else
-    {
-        release(large);
-        for (auto& entry : entries) release(entry);
-    }
-
-    glGenTextures(1, &target->Texture);
-    if (!target->Texture) return false;
-    glBindTexture(GL_TEXTURE_2D, target->Texture);
-    glDefaultTexParams(GL_TEXTURE_2D);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, width, height, 0, GL_RGBA, GL_HALF_FLOAT, nullptr);
-    if (glGetError() != GL_NO_ERROR)
-    {
-        release(*target);
-        return false;
-    }
-    target->Width = width;
-    target->Height = height;
-    select(*target);
-    return true;
-}
-
-bool GLRenderer2D::EnsureStrictAffineCuNNy2xTexture(int width, int height)
-{
-    auto& set = CuNNyResultScratch;
-    if (!EnsureReconstructionScratch(set.Entries, set.Large, set.Clock,
-            StrictAffineCuNNy2xTex, width, height, ReconstructionResultBudget)) return false;
-    StrictAffineCuNNy2xWidth = width;
-    StrictAffineCuNNy2xHeight = height;
-    return true;
-}
-
-
-void GLRenderer2D::RenderCuNNyComputePass(GLuint shader, GLuint sourceTex, GLuint baseTex, GLuint targetTex,
-                                          int sourceWidth, int sourceHeight,
-                                          int nativeWidth, int nativeHeight)
-{
-    glDisable(GL_DEPTH_TEST);
-    glDisable(GL_STENCIL_TEST);
-    glDisable(GL_BLEND);
-    glDepthMask(GL_FALSE);
-    glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    glDisable(GL_SCISSOR_TEST);
-
-    glUseProgram(shader);
-    SetUniform2fIfPresent(shader, "LUMA_size", (GLfloat)nativeWidth, (GLfloat)nativeHeight);
-    SetUniform2fIfPresent(shader, "MAIN_size", (GLfloat)nativeWidth, (GLfloat)nativeHeight);
-    SetUniform2fIfPresent(shader, "LUMA_pt", 1.0f / (GLfloat)nativeWidth, 1.0f / (GLfloat)nativeHeight);
-    SetUniform2fIfPresent(shader, "MAIN_pt", 1.0f / (GLfloat)nativeWidth, 1.0f / (GLfloat)nativeHeight);
-    for (const char* name : kCuNNyWorkPointUniforms)
-        SetUniform2fIfPresent(shader, name, 1.0f / (GLfloat)sourceWidth, 1.0f / (GLfloat)sourceHeight);
-
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, sourceTex);
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D, baseTex);
-    GLint baseMinFilter = GL_NEAREST;
-    GLint baseMagFilter = GL_NEAREST;
-    glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &baseMinFilter);
-    glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, &baseMagFilter);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-
-    glBindImageTexture(0, targetTex, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA16F);
-    glDispatchCompute((GLuint)((nativeWidth + 7) / 8), (GLuint)((nativeHeight + 7) / 8), 1);
-    glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT |
-                    GL_TEXTURE_FETCH_BARRIER_BIT |
-                    GL_FRAMEBUFFER_BARRIER_BIT);
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D, baseTex);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, baseMinFilter);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, baseMagFilter);
-    glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA16F);
-}
-
-bool GLRenderer2D::RenderCuNNy2x(int modelIndex, GLuint sourceTex, GLuint targetTex)
-{
-    if (modelIndex < 0 || modelIndex >= RendererSettings::GLCuNNyModelCount)
-        return false;
-    if (!EnsureCuNNyPrograms() || !EnsureArtCNNWorkTextures(256, 192))
-        return false;
-
-    RenderFullscreenPass(RGBAToYUVAShader, ArtCNNYUVFB, 256, 192, sourceTex, 0);
-    RenderSpline36(ArtCNNYUVTex, ArtCNNYUVA2xTex, 512, 384);
-
-    const CuNNyModelInfo& model = kCuNNyModels[modelIndex];
-    int currentWidth = 256 * model.WorkScaleX;
-    int currentHeight = 192 * model.WorkScaleY;
-    if (!EnsureCuNNyWorkTexture(0, currentWidth, currentHeight))
-        return false;
-
-    GLuint cunnyBaseTex = model.RGB ? sourceTex : ArtCNNYUVTex;
-    RenderCuNNyComputePass(CuNNyInShaders[modelIndex], cunnyBaseTex, cunnyBaseTex,
-                           CuNNyWorkTex[0], 256, 192, 256, 192);
-
-    GLuint currentTex = CuNNyWorkTex[0];
-    int currentIndex = 0;
-    for (int pass = 0; pass < model.ConvPasses; pass++)
-    {
-        const bool lastConv = pass == model.ConvPasses - 1;
-        const int targetWidth = 256 * (lastConv ? model.FinalWorkScaleX : model.WorkScaleX);
-        const int targetHeight = 192 * (lastConv ? model.FinalWorkScaleY : model.WorkScaleY);
-        const int targetIndex = currentIndex == 0 ? 1 : 0;
-        if (!EnsureCuNNyWorkTexture(targetIndex, targetWidth, targetHeight))
-            return false;
-
-        RenderCuNNyComputePass(CuNNyConvShaders[modelIndex][pass], currentTex, cunnyBaseTex,
-                               CuNNyWorkTex[targetIndex], currentWidth, currentHeight,
-                               256, 192);
-        currentTex = CuNNyWorkTex[targetIndex];
-        currentIndex = targetIndex;
-        currentWidth = targetWidth;
-        currentHeight = targetHeight;
-    }
-
-    RenderCuNNyComputePass(CuNNyOutShaders[modelIndex], currentTex, cunnyBaseTex,
-                           ArtCNNLuma2xTex, currentWidth, currentHeight, 256, 192);
-
-    GLuint rgba2xTarget = (ScaleFactor == 2) ? targetTex : ArtCNNRGBA2xTex;
-    if (model.RGB)
-        RenderFullscreenPassToTexture(AlphaReplaceShader, rgba2xTarget, 512, 384,
-                                  ArtCNNLuma2xTex, ArtCNNYUVA2xTex);
-    else
-        RenderFullscreenPassToTexture(ArtCNNYUVAToRGBA2xShader, rgba2xTarget, 512, 384,
-                                  ArtCNNYUVA2xTex, ArtCNNLuma2xTex);
-
-    if (ScaleFactor > 2)
-        RenderSpline36(ArtCNNRGBA2xTex, targetTex, ScreenW, ScreenH);
-    return true;
-}
-
-bool GLRenderer2D::RenderCuNNyRGB2x(int modelIndex, GLuint sourceTex,
-                                    GLuint targetTex, int sourceWidth,
-                                    int sourceHeight)
-{
-    if (modelIndex < 0 || modelIndex >= RendererSettings::GLCuNNyModelCount ||
-        sourceWidth <= 0 || sourceHeight <= 0)
-        return false;
-    if (!EnsureCuNNyPrograms())
-        return false;
-
-    const CuNNyModelInfo& model = kCuNNyModels[modelIndex];
-    if (!model.RGB)
-        return false;
-
-    int currentWidth = sourceWidth * model.WorkScaleX;
-    int currentHeight = sourceHeight * model.WorkScaleY;
-    if (!EnsureCuNNyWorkTexture(0, currentWidth, currentHeight))
-        return false;
-
-    RenderCuNNyComputePass(CuNNyInShaders[modelIndex], sourceTex, sourceTex,
-                           CuNNyWorkTex[0], sourceWidth, sourceHeight,
-                           sourceWidth, sourceHeight);
-
-    GLuint currentTex = CuNNyWorkTex[0];
-    int currentIndex = 0;
-    for (int pass = 0; pass < model.ConvPasses; pass++)
-    {
-        const bool lastConv = pass == model.ConvPasses - 1;
-        const int targetWidth = sourceWidth *
-            (lastConv ? model.FinalWorkScaleX : model.WorkScaleX);
-        const int targetHeight = sourceHeight *
-            (lastConv ? model.FinalWorkScaleY : model.WorkScaleY);
-        const int targetIndex = currentIndex == 0 ? 1 : 0;
-        if (!EnsureCuNNyWorkTexture(targetIndex, targetWidth, targetHeight))
-            return false;
-
-        RenderCuNNyComputePass(CuNNyConvShaders[modelIndex][pass], currentTex,
-                               sourceTex, CuNNyWorkTex[targetIndex],
-                               currentWidth, currentHeight,
-                               sourceWidth, sourceHeight);
-        currentTex = CuNNyWorkTex[targetIndex];
-        currentIndex = targetIndex;
-        currentWidth = targetWidth;
-        currentHeight = targetHeight;
-    }
-
-    RenderCuNNyComputePass(CuNNyOutShaders[modelIndex], currentTex, sourceTex,
-                           targetTex, currentWidth, currentHeight,
-                           sourceWidth, sourceHeight);
-    return true;
-}
-
-bool GLRenderer2D::RenderCuNNyRGBAtScale(int modelIndex, GLuint sourceTex,
-                                         GLuint targetTex, int sourceWidth,
-                                         int sourceHeight, int sourceScale)
-{
-    if (sourceScale == 2)
-    {
-        return RenderCuNNyRGB2x(modelIndex, sourceTex, targetTex,
-                                sourceWidth, sourceHeight);
-    }
-    if (sourceScale != 4 ||
-        !EnsureStrictAffineCuNNy2xTexture(sourceWidth * 2,
-                                          sourceHeight * 2) ||
-        !RenderCuNNyRGB2x(modelIndex, sourceTex,
-                          StrictAffineCuNNy2xTex,
-                          sourceWidth, sourceHeight))
-    {
-        return false;
-    }
-
-    // Match the normal CuNNy scale-four chain: the model reconstructs one
-    // two-times level, then Spline36 supplies the continuous final-size source
-    // product before affine placement.
-    RenderSpline36(StrictAffineCuNNy2xTex, targetTex,
-                   sourceWidth * 4, sourceHeight * 4);
-    return true;
-}
-
-bool GLRenderer2D::RenderNNEDI3RGBAtScale(GLuint sourceTex, GLuint targetTex,
-                                           int sourceWidth, int sourceHeight,
-                                           int sourceScale,
-                                           bool alphaOnly,
-                                           bool premultipliedRGB)
-{
-    if (sourceWidth <= 0 || sourceHeight <= 0 ||
-        (sourceScale != 2 && sourceScale != 4) ||
-        !EnsureNNEDI3ComputePrograms())
-        return false;
-
-    // The NNEDI3 compute shaders are dimension-driven. Reuse the transient
-    // scaler work textures for affine logical surfaces and isolated OBJ slots.
-    // Run the same second vertical/horizontal stage used by whole-scene NNEDI3
-    // when the affine source product is four-times, then apply the matching
-    // phase correction. Predict alpha only when NNEDI3 coverage is requested;
-    // other reconstruction modes replace it without using it. Alpha
-    // in targetTex is still not semantic authority: BG and OBJ composition
-    // restore their original native presence separately.
-    // Presentation alpha is a coverage field: constrain prediction to the
-    // bracketing source samples, then bound the phase filter to its local
-    // cell. This prevents new exterior lobes and interior holes without an
-    // alpha cutoff. RGB and the whole-scene NNEDI3 path keep their own rules.
-    const bool predictAlpha = alphaOnly || premultipliedRGB ||
-        AffineAlpha == RendererSettings::AffineAlphaReconstruction::NNEDI3;
-    if (!EnsureCuNNyWorkTexture(0, sourceWidth, sourceHeight * 2) ||
-        !EnsureCuNNyWorkTexture(1, sourceWidth * 2, sourceHeight * 2))
-        return false;
-
-    RenderNNEDI3ComputePass(NNEDI3VerticalComputeShader,
-                            sourceTex,
-                            CuNNyWorkTex[0],
-                            sourceWidth,
-                            sourceHeight,
-                            predictAlpha,
-                            alphaOnly,
-                            true,
-                            premultipliedRGB);
-    RenderNNEDI3ComputePass(NNEDI3HorizontalComputeShader,
-                            CuNNyWorkTex[0],
-                            CuNNyWorkTex[1],
-                            sourceWidth,
-                            sourceHeight * 2,
-                            predictAlpha,
-                            alphaOnly,
-                            true);
-
-    if (sourceScale == 4)
-    {
-        if (!EnsureCuNNyWorkTexture(0,
-                                    sourceWidth * 2,
-                                    sourceHeight * 4))
-            return false;
-
-        RenderNNEDI3ComputePass(NNEDI3VerticalComputeShader,
-                                CuNNyWorkTex[1],
-                                CuNNyWorkTex[0],
-                                sourceWidth * 2,
-                                sourceHeight * 2,
-                                predictAlpha,
-                                alphaOnly,
-                                true);
-
-        if (!EnsureCuNNyWorkTexture(1,
-                                    sourceWidth * 4,
-                                    sourceHeight * 4))
-            return false;
-
-        RenderNNEDI3ComputePass(NNEDI3HorizontalComputeShader,
-                                CuNNyWorkTex[0],
-                                CuNNyWorkTex[1],
-                                sourceWidth * 2,
-                                sourceHeight * 4,
-                                predictAlpha,
-                                alphaOnly,
-                                true);
-        RenderSpline36(CuNNyWorkTex[1], targetTex,
-                       sourceWidth * 4, sourceHeight * 4,
-                       -1.5f, -1.5f, false, true, premultipliedRGB);
-        return true;
-    }
-
-    RenderSpline36(CuNNyWorkTex[1], targetTex,
-                   sourceWidth * 2, sourceHeight * 2,
-                   -0.5f, -0.5f, false, true, premultipliedRGB);
-    return true;
-}
-
-bool GLRenderer2D::EnsureReconstructionAlphaTextures(int width, int height, int scale)
-{
-    if (width <= 0 || height <= 0 || (scale != 2 && scale != 4)) return false;
-    GLint maximum = 0; glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maximum);
-    if (width > maximum / scale || height > maximum / scale) return false;
-    for (int i = 0; i < 3; ++i)
-    {
-        auto& set = AlphaScratch[i];
-        const int factor = i == 0 ? 1 : scale;
-        if (!EnsureReconstructionScratch(set.Entries, set.Large, set.Clock,
-                ReconstructionAlphaWorkTex[i], width * factor, height * factor,
-                ReconstructionResultBudget)) return false;
-    }
-    ReconstructionAlphaWidth = width;
-    ReconstructionAlphaHeight = height;
-    ReconstructionAlphaScale = scale;
-    return true;
-}
-
-
-bool GLRenderer2D::ReconstructAffineAlpha(GLuint source, GLuint rgb, GLuint target,
-                                          int width, int height, int scale,
-                                          StrictAffineSourceEnhancementDecision rgbEnhancement)
-{
-    using Alpha = RendererSettings::AffineAlphaReconstruction;
-
-    // Matching NNEDI3 and Spline36 RGB passes already reconstruct coverage.
-    // Keep the final sampling/copy step (including its precision) unchanged.
-    // xBRZ RGB edges depend on color and cannot replace mask-only edges.
-    const bool reuseAlpha =
-        (AffineAlpha == Alpha::NNEDI3 && rgbEnhancement ==
-            StrictAffineSourceEnhancementDecision::NNEDI3CachedAffineSources) ||
-        (AffineAlpha == Alpha::Spline36 &&
-            (rgbEnhancement == StrictAffineSourceEnhancementDecision::Spline36CachedAffineSources ||
-             rgbEnhancement == StrictAffineSourceEnhancementDecision::Spline36Inline));
-    if (reuseAlpha && target != rgb)
-    {
-        RenderFullscreenPassToTexture(MidpointAlphaShader, target,
-                                       width * scale, height * scale, rgb, rgb);
-        return true;
-    }
-
-    if (!EnsureReconstructionAlphaTextures(width, height, scale)) return false;
-    const GLuint mask = ReconstructionAlphaWorkTex[0];
-    const GLuint alpha = reuseAlpha ? rgb : ReconstructionAlphaWorkTex[1];
-    if (!reuseAlpha)
-    {
-        glUseProgram(ReconstructionAlphaShader);
-        SetUniform1iIfPresent(ReconstructionAlphaShader, "uBilinear", 0);
-        RenderFullscreenPassToTexture(ReconstructionAlphaShader, ReconstructionAlphaWorkTex[0],
-                                       width, height, source, 0);
-        switch (AffineAlpha)
-        {
-        case Alpha::NativeMask:
-        case Alpha::Bilinear:
-            glUseProgram(ReconstructionAlphaShader);
-            SetUniform1iIfPresent(ReconstructionAlphaShader, "uBilinear", AffineAlpha == Alpha::Bilinear);
-            RenderFullscreenPassToTexture(ReconstructionAlphaShader, alpha,
-                                           width * scale, height * scale, mask, 0);
-            break;
-        case Alpha::Spline36:
-            RenderSpline36(mask, alpha, width * scale, height * scale, 0.0f, 0.0f, false, true);
-            break;
-        case Alpha::NNEDI3:
-            if (!RenderNNEDI3RGBAtScale(mask, alpha, width, height, scale, true)) return false;
-            break;
-        case Alpha::XBRZ:
-            if (!RenderXBRZAtScale(mask, alpha, width, height, scale)) return false;
-            break;
-        default:
-            return false;
-        }
-    }
-    // Avoid framebuffer feedback when the caller replaces alpha in its RGB product.
-    GLuint output = target == rgb ? ReconstructionAlphaWorkTex[2] : target;
-    RenderFullscreenPassToTexture(MidpointAlphaShader, output,
-                                   width * scale, height * scale, rgb, alpha);
-    if (output != target)
-        RenderFullscreenPassToTexture(AlphaReplaceShader, target,
-                                       width * scale, height * scale, output, output);
-    return true;
-}
-
-bool GLRenderer2D::RenderStrictAffineCachedRGB(
-    StrictAffineSourceEnhancementDecision sourceEnhancement,
-    int sourceModelIndex,
-    GLuint sourceTex,
-    GLuint targetTex,
-    int sourceWidth,
-    int sourceHeight,
-    int sourceScale)
-{
-    if (sourceEnhancement == StrictAffineSourceEnhancementDecision::NativeCachedAffineSources)
-    {
-        RenderFullscreenPassToTexture(AlphaReplaceShader, targetTex,
-            sourceWidth * sourceScale, sourceHeight * sourceScale, sourceTex, sourceTex);
-        return true;
-    }
-    if (sourceEnhancement == StrictAffineSourceEnhancementDecision::Spline36CachedAffineSources ||
-        sourceEnhancement == StrictAffineSourceEnhancementDecision::Spline36Inline)
-    {
-        // Explicit reconstruction assigns display support to the alpha pass.
-        // Filter the padded RGB through that support instead of clearing it
-        // outside native presence and exposing black through fractional alpha.
-        const bool sharedAlpha = AffineAlpha == RendererSettings::AffineAlphaReconstruction::Spline36;
-        GLuint coverage = 0;
-        if (sharedAlpha)
-        {
-            // Keep the original half-float mask conversion. Filter it beside
-            // RGB with the same weights, rather than running Spline36 twice.
-            if (!EnsureReconstructionAlphaTextures(sourceWidth, sourceHeight, sourceScale)) return false;
-            coverage = ReconstructionAlphaWorkTex[0];
-            glUseProgram(ReconstructionAlphaShader);
-            SetUniform1iIfPresent(ReconstructionAlphaShader, "uBilinear", false);
-            RenderFullscreenPassToTexture(ReconstructionAlphaShader, coverage,
-                sourceWidth, sourceHeight, sourceTex, 0);
-        }
-        RenderSpline36(sourceTex, targetTex,
-                       sourceWidth * sourceScale,
-                       sourceHeight * sourceScale,
-                       0.0f, 0.0f, false, sharedAlpha, false, coverage);
-        return true;
-    }
-    if (sourceEnhancement ==
-        StrictAffineSourceEnhancementDecision::ArtCNNCachedAffineSources)
-    {
-        return RenderArtCNNRGBAtScale(sourceModelIndex,
-                                      sourceTex, targetTex,
-                                      sourceWidth, sourceHeight,
-                                      sourceScale);
-    }
-    if (sourceEnhancement ==
-        StrictAffineSourceEnhancementDecision::CuNNyCachedAffineSources)
-    {
-        return RenderCuNNyRGBAtScale(sourceModelIndex, sourceTex, targetTex,
-                                     sourceWidth, sourceHeight, sourceScale);
-    }
-    if (sourceEnhancement ==
-        StrictAffineSourceEnhancementDecision::NNEDI3CachedAffineSources)
-    {
-        return RenderNNEDI3RGBAtScale(sourceTex, targetTex,
-                                      sourceWidth, sourceHeight,
-                                      sourceScale, false,
-                                      NNEDI3PremultipliedRGB &&
-                                      AffineAlpha == RendererSettings::AffineAlphaReconstruction::NNEDI3);
-    }
-    if (sourceEnhancement ==
-        StrictAffineSourceEnhancementDecision::XBRZCachedAffineSources)
-    {
-        return RenderXBRZAtScale(sourceTex, targetTex,
-                                 sourceWidth, sourceHeight,
-                                 sourceScale);
-    }
-    return false;
-}
-
-void GLRenderer2D::RenderSpline36(GLuint sourceTex, GLuint targetTex,
-                                  int width, int height,
-                                  float sourceShiftX, float sourceShiftY,
-                                  bool transparentSourceAware,
-                                  bool boundedCoverageAlpha,
-                                  bool resolvePremultipliedRGB, GLuint coverageSource)
-{
-    glUseProgram(Spline36Shader);
-    GLint sourceShiftLoc = glGetUniformLocation(Spline36Shader, "uSourceShift");
-    if (sourceShiftLoc >= 0)
-        glUniform2f(sourceShiftLoc, sourceShiftX, sourceShiftY);
-    GLint transparentSourceAwareLoc =
-        glGetUniformLocation(Spline36Shader, "uTransparentSourceAware");
-    if (transparentSourceAwareLoc >= 0)
-        glUniform1i(transparentSourceAwareLoc, transparentSourceAware);
-    SetUniform1iIfPresent(Spline36Shader, "uBoundedCoverageAlpha", boundedCoverageAlpha);
-    SetUniform1iIfPresent(Spline36Shader, "uResolvePremultipliedRGB", resolvePremultipliedRGB);
-
-    SetUniform1iIfPresent(Spline36Shader, "uUseCoverageSource", coverageSource != 0);
-    SetUniform1iIfPresent(Spline36Shader, "AlphaSource", 1);
-    RenderFullscreenPassToTexture(Spline36Shader, targetTex, width, height, sourceTex, coverageSource);
-}
-
-bool GLRenderer2D::EnsureArtCNNWorkTextures(int nativeWidth,
-                                            int nativeHeight)
-{
-    if (nativeWidth <= 0 || nativeHeight <= 0)
-        return false;
-    if (ArtCNNWorkNativeWidth == static_cast<u32>(nativeWidth) &&
-        ArtCNNWorkNativeHeight == static_cast<u32>(nativeHeight))
-    {
-        return true;
-    }
-
-    GLint maxTextureSize = 0;
-    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTextureSize);
-    if (nativeWidth * 2 > maxTextureSize ||
-        nativeHeight * 2 > maxTextureSize)
-    {
-        return false;
-    }
-
-    auto resize = [](GLuint texture, int width, int height)
-    {
-        glBindTexture(GL_TEXTURE_2D, texture);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F,
-                     width, height, 0, GL_RGBA, GL_HALF_FLOAT, nullptr);
-    };
-
-    resize(ArtCNNYUVTex, nativeWidth, nativeHeight);
-    resize(ArtCNNConv0Tex, nativeWidth * 2, nativeHeight * 2);
-    resize(ArtCNNConvWorkTex[0], nativeWidth * 2, nativeHeight * 2);
-    resize(ArtCNNConvWorkTex[1], nativeWidth * 2, nativeHeight * 2);
-    resize(ArtCNNPackedTex, nativeWidth, nativeHeight);
-    resize(ArtCNNLuma2xTex, nativeWidth * 2, nativeHeight * 2);
-    resize(ArtCNNYUVA2xTex, nativeWidth * 2, nativeHeight * 2);
-    resize(ArtCNNRGBA2xTex, nativeWidth * 2, nativeHeight * 2);
-
-    ArtCNNWorkNativeWidth = nativeWidth;
-    ArtCNNWorkNativeHeight = nativeHeight;
-    return true;
-}
-
-void GLRenderer2D::RenderArtCNNComputePass(GLuint shader, GLuint targetTex,
-                                           int pass, int nativeWidth,
-                                           int nativeHeight)
-{
-    glDisable(GL_DEPTH_TEST);
-    glDisable(GL_STENCIL_TEST);
-    glDisable(GL_BLEND);
-    glDepthMask(GL_FALSE);
-    glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    glDisable(GL_SCISSOR_TEST);
-
-    glUseProgram(shader);
-    SetArtCNNComputeSizeUniforms(shader, nativeWidth, nativeHeight);
-
-    for (int unit = 0; unit < (int)kArtCNNSamplerUniformCount; unit++)
-        BindTextureUnit(unit, 0);
-
-    switch (pass)
-    {
-    case 0:
-        BindTextureUnit(0, ArtCNNYUVTex);
-        break;
-    case 1:
-        BindTextureUnit(1, ArtCNNConv0Tex);
-        break;
-    case 2:
-        BindTextureUnit(2, ArtCNNConvWorkTex[0]);
-        break;
-    case 3:
-        BindTextureUnit(3, ArtCNNConvWorkTex[1]);
-        break;
-    case 4:
-        BindTextureUnit(4, ArtCNNConvWorkTex[0]);
-        break;
-    case 5:
-        BindTextureUnit(5, ArtCNNConvWorkTex[1]);
-        break;
-    case 6:
-        BindTextureUnit(1, ArtCNNConv0Tex);
-        BindTextureUnit(6, ArtCNNConvWorkTex[0]);
-        break;
-    default:
-        BindTextureUnit(7, ArtCNNPackedTex);
-        break;
-    }
-
-    glBindImageTexture(0, targetTex, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA16F);
-    const int dispatchWidth = (pass == 7) ? nativeWidth * 2 : nativeWidth;
-    const int dispatchHeight = (pass == 7) ? nativeHeight * 2 : nativeHeight;
-    glDispatchCompute((GLuint)((dispatchWidth + 7) / 8), (GLuint)((dispatchHeight + 7) / 8), 1);
-    glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT |
-                    GL_TEXTURE_FETCH_BARRIER_BIT |
-                    GL_FRAMEBUFFER_BARRIER_BIT);
-    glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA16F);
-    glActiveTexture(GL_TEXTURE0);
-}
-
-bool GLRenderer2D::RenderArtCNN2x(int modelIndex, GLuint sourceTex, GLuint targetTex)
-{
-    return RenderArtCNNRGBAtScale(modelIndex, sourceTex, targetTex,
-                                  256, 192, ScaleFactor);
-}
-
-bool GLRenderer2D::RenderArtCNNRGBAtScale(int modelIndex, GLuint sourceTex,
-                                          GLuint targetTex, int sourceWidth,
-                                          int sourceHeight, int sourceScale)
-{
-    if (modelIndex < 0 || modelIndex >= RendererSettings::GLArtCNNModelCount)
-        return false;
-    if (sourceWidth <= 0 || sourceHeight <= 0 || sourceScale < 2 ||
-        !EnsureArtCNNComputePrograms() ||
-        !EnsureArtCNNWorkTextures(sourceWidth, sourceHeight))
-        return false;
-
-    const int width2x = sourceWidth * 2;
-    const int height2x = sourceHeight * 2;
-    RenderFullscreenPass(RGBAToYUVAShader, ArtCNNYUVFB,
-                         sourceWidth, sourceHeight, sourceTex, 0);
-    RenderArtCNNComputePass(ArtCNNConvShaders[modelIndex][0],
-                            ArtCNNConv0Tex, 0, sourceWidth, sourceHeight);
-    RenderArtCNNComputePass(ArtCNNConvShaders[modelIndex][1],
-                            ArtCNNConvWorkTex[0], 1,
-                            sourceWidth, sourceHeight);
-    RenderArtCNNComputePass(ArtCNNConvShaders[modelIndex][2],
-                            ArtCNNConvWorkTex[1], 2,
-                            sourceWidth, sourceHeight);
-    RenderArtCNNComputePass(ArtCNNConvShaders[modelIndex][3],
-                            ArtCNNConvWorkTex[0], 3,
-                            sourceWidth, sourceHeight);
-    RenderArtCNNComputePass(ArtCNNConvShaders[modelIndex][4],
-                            ArtCNNConvWorkTex[1], 4,
-                            sourceWidth, sourceHeight);
-    RenderArtCNNComputePass(ArtCNNConvShaders[modelIndex][5],
-                            ArtCNNConvWorkTex[0], 5,
-                            sourceWidth, sourceHeight);
-    RenderArtCNNComputePass(ArtCNNConvShaders[modelIndex][6],
-                            ArtCNNPackedTex, 6,
-                            sourceWidth, sourceHeight);
-    RenderArtCNNComputePass(ArtCNNDepthToSpaceShaders[modelIndex],
-                            ArtCNNLuma2xTex, 7,
-                            sourceWidth, sourceHeight);
-
-    RenderSpline36(ArtCNNYUVTex, ArtCNNYUVA2xTex, width2x, height2x);
-
-    GLuint rgba2xTarget = sourceScale == 2 ? targetTex : ArtCNNRGBA2xTex;
-    RenderFullscreenPassToTexture(ArtCNNYUVAToRGBA2xShader, rgba2xTarget,
-                                  width2x, height2x,
-                                  ArtCNNYUVA2xTex, ArtCNNLuma2xTex);
-
-    if (sourceScale > 2)
-        RenderSpline36(ArtCNNRGBA2xTex, targetTex,
-                       sourceWidth * sourceScale,
-                       sourceHeight * sourceScale);
-    return true;
-}
-
-bool GLRenderer2D::RenderArtCNN2xGuarded(int modelIndex, GLuint sourceTex, GLuint targetTex, bool secondLayer)
-{
-    if (!WholeSceneScaleSourceBoundaryGuard)
-        return RenderArtCNN2x(modelIndex, sourceTex, targetTex);
-
-    if (!RenderArtCNN2x(modelIndex, sourceTex, UpscaledGuardColorTex))
-        return false;
-
-    RenderNativeBoundaryGuard(UpscaledGuardColorTex, sourceTex, targetTex, secondLayer);
-    return true;
-}
-
-bool GLRenderer2D::RenderCuNNy2xGuarded(int modelIndex, GLuint sourceTex, GLuint targetTex, bool secondLayer)
-{
-    if (!WholeSceneScaleSourceBoundaryGuard)
-        return RenderCuNNy2x(modelIndex, sourceTex, targetTex);
-
-    if (!RenderCuNNy2x(modelIndex, sourceTex, UpscaledGuardColorTex))
-        return false;
-
-    RenderNativeBoundaryGuard(UpscaledGuardColorTex, sourceTex, targetTex, secondLayer);
-    return true;
-}
-
 bool GLRenderer2D::PrepareStrictAffineOrdinaryOBJNativeStack(
     StrictAffineSourceEnhancementDecision sourceEnhancement,
     int sourceModelIndex,
@@ -18890,6 +12591,7 @@ bool GLRenderer2D::PrepareStrictAffineOrdinaryOBJNativeStack(
     if (nnedi3)
     {
         RenderNativeUpscale(0, 192);
+        LayerFilterHistory.Valid = false;
         return RenderNNEDI32xGuarded(
             NativeTopColorTex, UpscaledTopColorTex, false);
     }
@@ -18897,6 +12599,7 @@ bool GLRenderer2D::PrepareStrictAffineOrdinaryOBJNativeStack(
     if (xbrz)
     {
         RenderNativeUpscale(0, 192);
+        LayerFilterHistory.Valid = false;
         RenderXBRZGuarded(NativeTopColorTex,
                           UpscaledTopColorTex,
                           false);
@@ -18911,6 +12614,7 @@ bool GLRenderer2D::PrepareStrictAffineOrdinaryOBJNativeStack(
     if (artcnn)
     {
         RenderNativeUpscale(0, 192);
+        LayerFilterHistory.Valid = false;
         return RenderArtCNN2xGuarded(sourceModelIndex,
                                      NativeTopColorTex,
                                      UpscaledTopColorTex,
@@ -18922,6 +12626,7 @@ bool GLRenderer2D::PrepareStrictAffineOrdinaryOBJNativeStack(
     // while the affine presentation underlay may need the reconstructed
     // semantic second color when native top is the affine OBJ being removed.
     RenderNativeUpscale(0, 192);
+    LayerFilterHistory.Valid = false;
     return RenderCuNNy2xGuarded(sourceModelIndex,
                                 NativeTopColorTex,
                                 UpscaledTopColorTex,
@@ -19135,191 +12840,6 @@ void GLRenderer2D::RenderAffineOBJPresentationComposite(
     glDisable(GL_SCISSOR_TEST);
 }
 
-void GLRenderer2D::RenderNNEDI3ComputePass(GLuint shader, GLuint sourceTex, GLuint targetTex,
-                                           int sourceWidth, int sourceHeight,
-                                           bool predictAlpha,
-                                           bool alphaOnly,
-                                           bool boundedCoverageAlpha,
-                                           bool premultiplyInput)
-{
-    glDisable(GL_DEPTH_TEST);
-    glDisable(GL_STENCIL_TEST);
-    glDisable(GL_BLEND);
-    glDepthMask(GL_FALSE);
-    glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    glDisable(GL_SCISSOR_TEST);
-
-    glUseProgram(shader);
-    SetUniform2iIfPresent(shader, "uSrcSize", sourceWidth, sourceHeight);
-    SetUniform1iIfPresent(shader, "uPredictAlpha", predictAlpha);
-    SetUniform1iIfPresent(shader, "uAlphaOnly", alphaOnly);
-    SetUniform1iIfPresent(shader, "uBoundedCoverageAlpha", boundedCoverageAlpha);
-    SetUniform1iIfPresent(shader, "uPremultiplyInput", premultiplyInput);
-
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, sourceTex);
-
-    glBindImageTexture(0, targetTex, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA16F);
-    glDispatchCompute((GLuint)((sourceWidth + 7) / 8), (GLuint)((sourceHeight + 7) / 8), 1);
-    glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT |
-                    GL_TEXTURE_FETCH_BARRIER_BIT |
-                    GL_FRAMEBUFFER_BARRIER_BIT);
-    glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA16F);
-    glActiveTexture(GL_TEXTURE0);
-}
-
-bool GLRenderer2D::RenderNNEDI32x(GLuint sourceTex, GLuint targetTex,
-                                  bool predictAlpha)
-{
-    if (!EnsureNNEDI3ComputePrograms() ||
-        !EnsureArtCNNWorkTextures(256, 192))
-        return false;
-
-    RenderNNEDI3ComputePass(NNEDI3VerticalComputeShader, sourceTex,
-                            NNEDI3VerticalTex, 256, 192, predictAlpha);
-    RenderNNEDI3ComputePass(NNEDI3HorizontalComputeShader, NNEDI3VerticalTex,
-                            ArtCNNLuma2xTex, 256, 384, predictAlpha);
-
-    if (ScaleFactor >= 4)
-    {
-        RenderNNEDI3ComputePass(NNEDI3VerticalComputeShader, ArtCNNLuma2xTex,
-                                NNEDI3Vertical4xTex, 512, 384,
-                                predictAlpha);
-        RenderNNEDI3ComputePass(NNEDI3HorizontalComputeShader,
-                                NNEDI3Vertical4xTex, NNEDI3Luma4xTex,
-                                512, 768, predictAlpha);
-
-        const int targetWidth = (ScaleFactor == 4) ? 1024 : ScreenW;
-        const int targetHeight = (ScaleFactor == 4) ? 768 : ScreenH;
-        RenderSpline36(NNEDI3Luma4xTex, targetTex, targetWidth, targetHeight, -1.5f, -1.5f);
-        return true;
-    }
-
-    const int targetWidth = (ScaleFactor == 2) ? 512 : ScreenW;
-    const int targetHeight = (ScaleFactor == 2) ? 384 : ScreenH;
-    RenderSpline36(ArtCNNLuma2xTex, targetTex, targetWidth, targetHeight, -0.5f, -0.5f);
-    return true;
-}
-
-void GLRenderer2D::RenderNativeBoundaryGuard(GLuint scaledTex, GLuint nativeTex, GLuint targetTex, bool secondLayer)
-{
-    glBindFramebuffer(GL_FRAMEBUFFER, ArtCNNOutputFB);
-    glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, targetTex, 0);
-    glDrawBuffer(GL_COLOR_ATTACHMENT0);
-
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, ArtCNNOutputFB);
-
-    glDisable(GL_DEPTH_TEST);
-    glDisable(GL_STENCIL_TEST);
-    glDisable(GL_BLEND);
-    glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    glDepthMask(GL_FALSE);
-
-    glViewport(0, 0, ScreenW, ScreenH);
-    glDisable(GL_SCISSOR_TEST);
-
-    glUseProgram(NativeBoundaryGuardShader);
-
-    GLint scaleLoc = glGetUniformLocation(NativeBoundaryGuardShader, "uScaleFactor");
-    if (scaleLoc >= 0)
-        glUniform1i(scaleLoc, ScaleFactor);
-
-    GLint secondLayerLoc = glGetUniformLocation(NativeBoundaryGuardShader, "uSecondLayer");
-    if (secondLayerLoc >= 0)
-        glUniform1i(secondLayerLoc, secondLayer);
-
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, scaledTex);
-
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D, nativeTex);
-
-    glActiveTexture(GL_TEXTURE2);
-    glBindTexture(GL_TEXTURE_2D, UpscaledCoverageTex);
-
-    glBindBuffer(GL_ARRAY_BUFFER, Parent.RectVtxBuffer);
-    glBindVertexArray(Parent.RectVtxArray);
-    glDrawArrays(GL_TRIANGLES, 0, 2*3);
-}
-
-bool GLRenderer2D::RenderNNEDI32xGuarded(GLuint sourceTex, GLuint targetTex, bool secondLayer)
-{
-    if (!WholeSceneScaleSourceBoundaryGuard)
-        return RenderNNEDI32x(sourceTex, targetTex);
-
-    if (!RenderNNEDI32x(sourceTex, UpscaledGuardColorTex))
-        return false;
-    RenderNativeBoundaryGuard(UpscaledGuardColorTex, sourceTex, targetTex, secondLayer);
-    return true;
-}
-
-bool GLRenderer2D::EnsureXBRZInfoTexture(int width, int height)
-{
-    if (width <= 0 || height <= 0)
-        return false;
-    if (XBRZInfoWidth == static_cast<u32>(width) &&
-        XBRZInfoHeight == static_cast<u32>(height))
-        return true;
-
-    GLint maxTextureSize = 0;
-    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTextureSize);
-    if (width > maxTextureSize || height > maxTextureSize)
-        return false;
-
-    glBindTexture(GL_TEXTURE_2D, XBRZInfoTex);
-    glDefaultTexParams(GL_TEXTURE_2D);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0,
-                 GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-    glBindFramebuffer(GL_FRAMEBUFFER, XBRZInfoFB);
-    glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-                         XBRZInfoTex, 0);
-    glDrawBuffer(GL_COLOR_ATTACHMENT0);
-    XBRZInfoWidth = width;
-    XBRZInfoHeight = height;
-    return true;
-}
-
-bool GLRenderer2D::RenderXBRZAtScale(GLuint sourceTex, GLuint targetTex,
-                                     int sourceWidth, int sourceHeight,
-                                     int sourceScale)
-{
-    if (sourceScale < 2 ||
-        !EnsureXBRZInfoTexture(sourceWidth, sourceHeight))
-        return false;
-
-    RenderFullscreenPass(XBRZPreprocessShader,
-                         XBRZInfoFB,
-                         sourceWidth,
-                         sourceHeight,
-                         sourceTex,
-                         0);
-    RenderFullscreenPassToTexture(XBRZFreescaleShader,
-                                  targetTex,
-                                  sourceWidth * sourceScale,
-                                  sourceHeight * sourceScale,
-                                  sourceTex,
-                                  XBRZInfoTex);
-    return true;
-}
-
-void GLRenderer2D::RenderXBRZ(GLuint sourceTex, GLuint targetTex)
-{
-    RenderXBRZAtScale(sourceTex, targetTex, 256, 192, ScaleFactor);
-}
-
-void GLRenderer2D::RenderXBRZGuarded(GLuint sourceTex, GLuint targetTex, bool secondLayer)
-{
-    if (!WholeSceneScaleSourceBoundaryGuard)
-    {
-        RenderXBRZ(sourceTex, targetTex);
-        return;
-    }
-
-    RenderXBRZ(sourceTex, UpscaledGuardColorTex);
-    RenderNativeBoundaryGuard(UpscaledGuardColorTex, sourceTex, targetTex, secondLayer);
-}
-
 void GLRenderer2D::RenderNativeResolve(int ystart, int yend)
 {
     RenderNativeResolveToTexture(OutputTex,
@@ -19477,249 +12997,6 @@ bool GLRenderer2D::UpdateCaptureBackedHandoff3DSnapshot(GLuint sourceTex)
     return true;
 }
 
-void GLRenderer2D::PoisonWholeSceneDebugTexture(GLuint texture, int width, int height, bool forceAlphaOpaque)
-{
-    if (!texture || width <= 0 || height <= 0)
-        return;
-
-    GLint prevActiveTexture = 0;
-    GLint prevTextureBinding2D = 0;
-    GLint prevPackAlignment = 0;
-    GLint prevUnpackAlignment = 0;
-    glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTexture);
-    glActiveTexture(GL_TEXTURE0);
-    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTextureBinding2D);
-    glGetIntegerv(GL_PACK_ALIGNMENT, &prevPackAlignment);
-    glGetIntegerv(GL_UNPACK_ALIGNMENT, &prevUnpackAlignment);
-
-    std::vector<u8> rgba(width * height * 4);
-    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    glBindTexture(GL_TEXTURE_2D, texture);
-    glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
-
-    const int cell = std::max(8, ScaleFactor * 8);
-    for (int y = 0; y < height; y++)
-    {
-        for (int x = 0; x < width; x++)
-        {
-            const bool checker = (((x / cell) ^ (y / cell)) & 1) != 0;
-            const int offset = (y * width + x) * 4;
-            rgba[offset + 0] = checker ? 255 : 0;
-            rgba[offset + 1] = checker ? 0 : 255;
-            rgba[offset + 2] = checker ? 255 : 0;
-            if (forceAlphaOpaque)
-                rgba[offset + 3] = 255;
-        }
-    }
-
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
-
-    glPixelStorei(GL_PACK_ALIGNMENT, prevPackAlignment);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, prevUnpackAlignment);
-    glBindTexture(GL_TEXTURE_2D, prevTextureBinding2D);
-    glActiveTexture(prevActiveTexture);
-}
-
-namespace
-{
-struct TextureContentStats
-{
-    bool Valid = false;
-    int Width = 0;
-    int Height = 0;
-    int AlphaMin = 0;
-    int AlphaMax = 0;
-    double AlphaAvg = 0.0;
-    double AlphaCoveredPct = 0.0;
-    double IntraNativeCellDiff = 0.0;
-    double NativeEdgeDiff = 0.0;
-    u32 RGBHash = 0;
-};
-
-// Slow diagnostic readback. Keep this out of normal render paths.
-void ReadTextureRGBA8(GLuint texture, int width, int height, std::vector<u8>& rgba)
-{
-    GLint prevActiveTexture = 0;
-    GLint prevTextureBinding2D = 0;
-    GLint prevPackAlignment = 0;
-
-    glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTexture);
-    glActiveTexture(GL_TEXTURE0);
-    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTextureBinding2D);
-    glGetIntegerv(GL_PACK_ALIGNMENT, &prevPackAlignment);
-
-    rgba.resize(width * height * 4);
-    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    glBindTexture(GL_TEXTURE_2D, texture);
-    glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
-
-    glPixelStorei(GL_PACK_ALIGNMENT, prevPackAlignment);
-    glBindTexture(GL_TEXTURE_2D, prevTextureBinding2D);
-    glActiveTexture(prevActiveTexture);
-}
-
-TextureContentStats ReadTextureContentStats(GLuint texture)
-{
-    TextureContentStats stats;
-    if (!texture)
-        return stats;
-
-    GLint prevActiveTexture = 0;
-    GLint prevTextureBinding2D = 0;
-    GLint prevPackAlignment = 0;
-
-    glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTexture);
-    glActiveTexture(GL_TEXTURE0);
-    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTextureBinding2D);
-    glGetIntegerv(GL_PACK_ALIGNMENT, &prevPackAlignment);
-
-    glBindTexture(GL_TEXTURE_2D, texture);
-    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &stats.Width);
-    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &stats.Height);
-
-    if (stats.Width <= 0 || stats.Height <= 0 || stats.Width > 4096 || stats.Height > 4096)
-    {
-        glPixelStorei(GL_PACK_ALIGNMENT, prevPackAlignment);
-        glBindTexture(GL_TEXTURE_2D, prevTextureBinding2D);
-        glActiveTexture(prevActiveTexture);
-        return stats;
-    }
-
-    std::vector<u8> rgba(stats.Width * stats.Height * 4);
-    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
-
-    glPixelStorei(GL_PACK_ALIGNMENT, prevPackAlignment);
-    glBindTexture(GL_TEXTURE_2D, prevTextureBinding2D);
-    glActiveTexture(prevActiveTexture);
-
-    stats.Valid = true;
-    stats.AlphaMin = 255;
-    stats.AlphaMax = 0;
-    u64 alphaSum = 0;
-    u64 covered = 0;
-    u32 hash = 2166136261u;
-    const int pixels = stats.Width * stats.Height;
-    for (int i = 0; i < pixels; i++)
-    {
-        const int offset = i * 4;
-        const int alpha = rgba[offset + 3];
-        stats.AlphaMin = std::min(stats.AlphaMin, alpha);
-        stats.AlphaMax = std::max(stats.AlphaMax, alpha);
-        alphaSum += alpha;
-        if (alpha > 8)
-            covered++;
-
-        hash ^= rgba[offset + 0];
-        hash *= 16777619u;
-        hash ^= rgba[offset + 1];
-        hash *= 16777619u;
-        hash ^= rgba[offset + 2];
-        hash *= 16777619u;
-    }
-    stats.RGBHash = hash;
-    stats.AlphaAvg = double(alphaSum) / double(std::max(pixels, 1));
-    stats.AlphaCoveredPct = (double(covered) * 100.0) / double(std::max(pixels, 1));
-
-    auto rgbDiff = [&](int a, int b)
-    {
-        const int ao = a * 4;
-        const int bo = b * 4;
-        return std::abs(int(rgba[ao + 0]) - int(rgba[bo + 0])) +
-               std::abs(int(rgba[ao + 1]) - int(rgba[bo + 1])) +
-               std::abs(int(rgba[ao + 2]) - int(rgba[bo + 2]));
-    };
-
-    u64 nativeEdgeSum = 0;
-    u64 nativeEdgeCount = 0;
-    for (int y = 0; y < stats.Height; y++)
-    {
-        for (int x = 0; x < stats.Width; x++)
-        {
-            const int i = y * stats.Width + x;
-            if (x + 1 < stats.Width)
-            {
-                nativeEdgeSum += rgbDiff(i, i + 1);
-                nativeEdgeCount++;
-            }
-            if (y + 1 < stats.Height)
-            {
-                nativeEdgeSum += rgbDiff(i, i + stats.Width);
-                nativeEdgeCount++;
-            }
-        }
-    }
-    stats.NativeEdgeDiff = nativeEdgeCount ? double(nativeEdgeSum) / double(nativeEdgeCount * 3) : 0.0;
-
-    if (stats.Width >= 256 && stats.Height >= 192 && (stats.Width % 256) == 0 && (stats.Height % 192) == 0)
-    {
-        const int scaleX = stats.Width / 256;
-        const int scaleY = stats.Height / 192;
-        if (scaleX > 1 || scaleY > 1)
-        {
-            u64 intraSum = 0;
-            u64 intraCount = 0;
-            for (int ny = 0; ny < 192; ny++)
-            {
-                for (int nx = 0; nx < 256; nx++)
-                {
-                    const int baseX = nx * scaleX;
-                    const int baseY = ny * scaleY;
-                    for (int y = 0; y < scaleY; y++)
-                    {
-                        for (int x = 0; x < scaleX; x++)
-                        {
-                            const int px = baseX + x;
-                            const int py = baseY + y;
-                            const int i = py * stats.Width + px;
-                            if (x + 1 < scaleX)
-                            {
-                                intraSum += rgbDiff(i, i + 1);
-                                intraCount++;
-                            }
-                            if (y + 1 < scaleY)
-                            {
-                                intraSum += rgbDiff(i, i + stats.Width);
-                                intraCount++;
-                            }
-                        }
-                    }
-                }
-            }
-            stats.IntraNativeCellDiff = intraCount ? double(intraSum) / double(intraCount * 3) : 0.0;
-        }
-    }
-
-    return stats;
-}
-
-std::string FormatTextureContentStats(const char* label, GLuint texture)
-{
-    TextureContentStats stats = ReadTextureContentStats(texture);
-    std::string out = "\n  ";
-    out += label;
-    out += ": ";
-    if (!stats.Valid)
-        return out + "unavailable";
-
-    char buffer[256];
-    std::snprintf(buffer, sizeof(buffer),
-                  "%dx%d, alpha min/max/avg %d/%d/%.1f, alpha covered %.1f%%, RGB hash %08X, edge %.2f, intra-native-cell %.2f",
-                  stats.Width,
-                  stats.Height,
-                  stats.AlphaMin,
-                  stats.AlphaMax,
-                  stats.AlphaAvg,
-                  stats.AlphaCoveredPct,
-                  stats.RGBHash,
-                  stats.NativeEdgeDiff,
-                  stats.IntraNativeCellDiff);
-    out += buffer;
-    return out;
-}
-}
-
 void GLRenderer2D::RenderOverlay3DEndpoint(GLuint targetTex, GLuint nativeDirect3DTex, bool whiteEndpoint)
 {
     glBindFramebuffer(GL_FRAMEBUFFER, ArtCNNOutputFB);
@@ -19848,8 +13125,8 @@ bool GLRenderer2D::RenderStrictAffineOperandExcludedOverlayBase(
     if (ScaleFactor > 1)
     {
         nativeDirect3DTex = ResolveDirect3DToNative(highResDirect3DTex);
-        WholeSceneTrace.Native3DResolveValid = true;
-        WholeSceneTrace.Native3DSemanticsValid = true;
+        PreparedPresentation.Native3DResolveValid = true;
+        PreparedPresentation.Native3DSemanticsValid = true;
         WholeSceneTrace.Native3DSource =
             WholeSceneNative3DSource::HighResResolved;
     }
@@ -19942,7 +13219,7 @@ bool GLRenderer2D::RenderStrictAffineOperandExcludedOverlayBase(
                            UpscaledOverlayOpaqueWhiteTex,
                            NativeDirect3DSemanticsTex,
                            NativeDirect3DOperatorTex,
-                           true);
+                           OverlayOperator::Direct3D);
     AddWholeSceneUpdateTiming(WholeSceneUpdateTiming.FinalizerComposite,
                               ElapsedUS(phaseStart));
     return true;
@@ -19968,7 +13245,7 @@ void GLRenderer2D::RenderOverlayComposite(GLuint overlayBlackTex,
                                           GLuint overlayOpaqueWhiteTex,
                                           GLuint native3DSemanticsTex,
                                           GLuint native3DOperatorTex,
-                                          bool explicit3DOperator,
+                                          OverlayOperator operation,
                                           int presentationScale,
                                           bool useConfiguredDebugTint)
 {
@@ -19991,6 +13268,29 @@ void GLRenderer2D::RenderOverlayComposite(GLuint overlayBlackTex,
     glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glDepthMask(GL_FALSE);
 
+    if (auto* shadow = LCDRouteShadow::Hybrid())
+    {
+        using H = HybridDemandShadow;
+        shadow->logical = true;
+        const bool selector = conservativeHybrid && !ForceHybridOverlayAssist();
+        const bool tint = forceDebugTint || (useConfiguredDebugTint && WholeSceneScaleDebugTint);
+        for (int y = ystart; y < yend; ++y)
+        {
+            auto& row = shadow->rows[GPU2D.Num][y];
+            const auto& scanline = ScanlineConfig.uScanline[y];
+            const auto route = selector ? H::Selector(scanline.HasDirect3D(), tint)
+                                        : H::Route::EndpointOperator;
+            if (!targetTex)
+            {
+                row.route = route;
+                row.baseEnabled = WholeSceneScaleHybridForeground2DBase;
+                row.legacyWinsBase = useHybridLegacyCandidate;
+            }
+            else if (forceDebugTint || hybridDebugMode)
+                row.diagnostic |= H::Presentation(route, WholeSceneScaleHybridForeground2DBase, useHybridLegacyCandidate);
+        }
+    }
+
     const int outputScale = presentationScale ? presentationScale : ScaleFactor;
     glViewport(0, 0, 256 * outputScale, 192 * outputScale);
     glEnable(GL_SCISSOR_TEST);
@@ -20011,18 +13311,19 @@ void GLRenderer2D::RenderOverlayComposite(GLuint overlayBlackTex,
     {
         glUniform1i(OverlayCompositeStraightDirect3DColorULoc,
                     straightDirect3DColor);
-        glUniform1i(OverlayCompositeExplicit3DOperatorULoc,
-                    explicit3DOperator);
+        glUniform1i(OverlayCompositeOperatorULoc,
+                    static_cast<GLint>(operation));
     }
     if (conservativeHybrid)
     {
-        const u32 dispmode = (DispCnt >> 16) & (GPU2D.Num ? 0x1u : 0x3u);
-        const bool forceOverlayAssist = WholeSceneScaleCaptureBacked && !GPU2D.Num && dispmode == 2;
+        const bool forceOverlayAssist = ForceHybridOverlayAssist();
         glUniform1i(OverlayHybridCompositeConservativeHybridULoc, true);
         glUniform1i(OverlayHybridCompositeWindowEdgeAssistULoc, WholeSceneScaleHybridWindowEdgeAssist);
         glUniform1i(OverlayHybridCompositeTarget2AlphaBlendAssistULoc, WholeSceneScaleHybridTarget2AlphaBlendAssist);
         glUniform1i(OverlayHybridCompositeNativeEffectGuardULoc, WholeSceneScaleHybridNativeEffectGuard);
-        glUniform1i(OverlayHybridCompositeForeground2DBaseULoc, WholeSceneScaleHybridForeground2DBase);
+        glUniform1i(OverlayHybridCompositeForeground2DBaseULoc,
+                    WholeSceneScaleHybridForeground2DBase &&
+                    HybridSelectorUsesLayerCandidates(useHybridLegacyCandidate, forceOverlayAssist));
         glUniform1i(OverlayHybridCompositeLegacyCandidateULoc, useHybridLegacyCandidate);
         glUniform1i(OverlayHybridCompositeForceOverlayAssistULoc, forceOverlayAssist);
         glUniform1i(OverlayHybridCompositeDebugModeULoc, hybridDebugMode);
@@ -20137,22 +13438,31 @@ void GLRenderer2D::RenderOverlayDebugTexture(GLuint targetTex,
     glDrawArrays(GL_TRIANGLES, 0, 2*3);
 }
 
+void GLRenderer2D::RenderScreenCompositorOutput(int ystart, int yend,
+                                                  int layerFilterMode,
+                                                  bool noWrapFilterTaps,
+                                                  bool debugTint)
+{
+    RenderCompositorPass(OutputFB, OBJLayerTex, ScreenW, ScreenH, ystart, yend,
+                         ScaleFactor, layerFilterMode, noWrapFilterTaps, false, debugTint);
+}
+
 void GLRenderer2D::RenderScreenCurrent(int ystart, int yend,
                                        bool currentFragmentationFallback,
                                        WholeSceneCurrentPathReason reason)
 {
-    ResetWholeSceneRenderTrace();
-    RecordWholeSceneRenderTrace(WholeSceneRenderPath::Current, ystart, yend,
+    BeginWholeScenePresentation();
+    RecordWholeScenePresentation(WholeSceneRenderPath::Current, ystart, yend,
                                 false, false, false, Parent.OutputTex3D,
                                 false, currentFragmentationFallback);
     WholeSceneTrace.CurrentReason = reason;
-    RenderCompositorPass(OutputFB, OBJLayerTex, ScreenW, ScreenH, ystart, yend, ScaleFactor, 0, false, false, false);
+    RenderScreenCompositorOutput(ystart, yend, 0, false, false);
 }
 
 void GLRenderer2D::RenderScreenWholeSceneLegacy(int ystart, int yend, bool cleanHybridCandidate)
 {
-    ResetWholeSceneRenderTrace();
-    RecordWholeSceneRenderTrace(WholeSceneRenderPath::LegacyNativeUpscale, ystart, yend,
+    BeginWholeScenePresentation();
+    RecordWholeScenePresentation(WholeSceneRenderPath::LegacyNativeUpscale, ystart, yend,
                                 false, false, false, Parent.OutputTex3D);
     auto phaseStart = std::chrono::steady_clock::now();
     RenderNativePrepass(ystart, yend);
@@ -20162,7 +13472,7 @@ void GLRenderer2D::RenderScreenWholeSceneLegacy(int ystart, int yend, bool clean
         phaseStart = std::chrono::steady_clock::now();
         RenderNativeExactFinal(ystart, yend);
         AddWholeSceneUpdateTiming(WholeSceneUpdateTiming.NativeExactFinal, ElapsedUS(phaseStart));
-        WholeSceneTrace.NativeExactFinalValid = true;
+        PreparedPresentation.NativeExactFinalValid = true;
         RecordWholeSceneNativeProductChunk(
             ystart, yend, WholeScenePlan.SelectedRepresentationProduct);
     }
@@ -20172,27 +13482,28 @@ void GLRenderer2D::RenderScreenWholeSceneLegacy(int ystart, int yend, bool clean
 
 void GLRenderer2D::RenderScreenWholeSceneHighRes(int ystart, int yend)
 {
-    ResetWholeSceneRenderTrace();
-    RecordWholeSceneRenderTrace(WholeSceneRenderPath::HighResCompositor, ystart, yend,
+    BeginWholeScenePresentation();
+    RecordWholeScenePresentation(WholeSceneRenderPath::HighResCompositor, ystart, yend,
                                 ScaleFactor > 1, false, false, Parent.OutputTex3D);
-    RenderCompositorPass(OutputFB, OBJLayerTex, ScreenW, ScreenH, ystart, yend, ScaleFactor,
-                         WholeSceneHighResLayerFilterMode(),
-                         WholeSceneHighResLayerFilterNoWrap(),
-                         false,
-                         WholeSceneScaleDebugTint);
+    const int layerFilterMode = WholeSceneHighResLayerFilterMode();
+    RenderScreenCompositorOutput(ystart, yend, layerFilterMode,
+                                 layerFilterMode != 0 && WholeSceneScaleNoWrapFilterTaps,
+                                 WholeSceneScaleDebugTint);
 }
 
 void GLRenderer2D::RecordStrictAffineConstantBackdropUnderlayProofs(
     int ystart,
     int yend)
 {
+    u32 priorities = 0;
+    for (u32 bg = 0; bg < 4; ++bg) priorities |= (BGCnt[bg] & 3u) << (bg * 2);
     for (int bg = 2; bg <= 3; bg++)
     {
         if ((LayerEnable & (1u << bg)) == 0)
             continue;
 
         const u32 type = LayerConfig.uBGConfig[bg].Type;
-        if (type != 2 && type != 3)
+        if (!IsAffineBGSource(type))
             continue;
 
         WholeSceneTrace.StrictAffineUnderlayCandidateBGMask |= 1u << bg;
@@ -20219,29 +13530,16 @@ void GLRenderer2D::RecordStrictAffineConstantBackdropUnderlayProofs(
             }
         }
 
-        const u32 targetPriority = BGCnt[bg] & 0x3u;
-        for (int other = 0; other < 4; other++)
-        {
-            if (other == bg || (LayerEnable & (1u << other)) == 0)
-                continue;
-
-            const u32 otherPriority = BGCnt[other] & 0x3u;
-            const bool otherIsLower =
-                otherPriority > targetPriority ||
-                (otherPriority == targetPriority && other > bg);
-            if (otherIsLower)
-            {
-                rejectReasons |= StrictAffineUnderlayRejectLowerBG;
-                break;
-            }
-        }
+        if (HasLowerBackground(LayerEnable, priorities, bg))
+            rejectReasons |= StrictAffineUnderlayRejectLowerBG;
 
         if ((LayerEnable & (1u << 4)) && OBJEnable && NumSprites > 0)
         {
             for (int sprite = 0; sprite < NumSprites; sprite++)
             {
                 const auto& source = SpriteConfig.uOAM[sprite];
-                if (source.OBJMode != 2 && source.BGPrio > targetPriority)
+                if (source.OBJMode != 2 &&
+                    !OBJColorPrioritiesAboveBGs(1u << source.BGPrio, 1u << bg, priorities))
                 {
                     rejectReasons |= StrictAffineUnderlayRejectLowerOBJ;
                     break;
@@ -20254,15 +13552,9 @@ void GLRenderer2D::RecordStrictAffineConstantBackdropUnderlayProofs(
         // backdrop have identical Target-1 membership. Semi-transparent OBJ
         // can still force alpha blending, so Target-2 membership must agree
         // independently.
-        const u32 target1Mask = BlendCnt & 0x3Fu;
-        const bool bgIsTarget1 = (target1Mask & (1u << bg)) != 0;
-        const bool backdropIsTarget1 = (target1Mask & (1u << 5)) != 0;
-        if (bgIsTarget1 != backdropIsTarget1)
+        if (!HasEqualBackdropTargetMembership(BlendCnt & 0x3Fu, bg))
             rejectReasons |= StrictAffineUnderlayRejectTarget1Mismatch;
-        const u32 target2Mask = (BlendCnt >> 8) & 0x3Fu;
-        const bool bgIsTarget2 = (target2Mask & (1u << bg)) != 0;
-        const bool backdropIsTarget2 = (target2Mask & (1u << 5)) != 0;
-        if (bgIsTarget2 != backdropIsTarget2)
+        if (!HasEqualBackdropTargetMembership((BlendCnt >> 8) & 0x3Fu, bg))
             rejectReasons |= StrictAffineUnderlayRejectTarget2Mismatch;
 
         if (rejectReasons == StrictAffineUnderlayRejectNone)
@@ -20270,9 +13562,292 @@ void GLRenderer2D::RecordStrictAffineConstantBackdropUnderlayProofs(
     }
 }
 
+bool GLRenderer2D::BoundAlignedSpriteArtwork(LocalizedOBJFootprint& footprint) const
+{
+    footprint={};
+    for (int i=0;i<NumSprites;++i)
+    {
+        const auto& sprite=SpriteConfig.uOAM[i];
+        if (sprite.Rotscale==~0u) continue;
+        if (!IsOrdinaryEquivalentAffineSprite(i)) return false;
+        const int w=sprite.Size[0], h=sprite.Size[1];
+        const int x=int(sprite.Position[0])+(int(sprite.BoundSize[0])-w)/2;
+        const int y=int(sprite.Position[1])+(int(sprite.BoundSize[1])-h)/2;
+        // The artwork cache records palette-index presence in bit 16.
+        const auto& pixels=SpriteArtworkPixels[i];
+        if (pixels.size()!=size_t(w*h)) return false;
+        for (int sy=0;sy<h;++sy)
+        {
+            const int row=(y+sy)&255;
+            if (row>=192) continue;
+            for (int sx=0;sx<w;++sx)
+            {
+                if (!(pixels[sy*w+sx]&0x10000u) || x+sx<0 || x+sx>=256) continue;
+                footprint.Left=std::min(footprint.Left,x+sx);
+                footprint.Right=std::max(footprint.Right,x+sx+1);
+                footprint.Top=std::min(footprint.Top,row);
+                footprint.Bottom=std::max(footprint.Bottom,row+1);
+            }
+        }
+    }
+    return footprint.Left<footprint.Right && footprint.Top<footprint.Bottom;
+}
+
+bool GLRenderer2D::TryRenderLocalizedAffineSprites(int ystart, int yend,
+    StrictAffineSourceEnhancementDecision sourceEnhancement, bool baseReady, bool historicalBG)
+{
+    using Algorithm = RendererSettings::GLScaleAlgorithm;
+    if (ystart!=0 || yend!=192 || (WholeSceneCurrentFramePartialComposites && !historicalBG) ||
+        SpriteBandsInvalid || (SpriteBandCount && FirstSpriteGeneration!=SpriteSourceGeneration) ||
+        WholeSceneBatchedBlend ||
+        CompositionMode()!=RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale ||
+        ScaleFactor<=1 || GPU.CaptureEnable || ComposingBlendedCapture ||
+        (DispCnt&0x6000u) || (!GPU2D.Num && (DispCnt&8u)) || !OBJEnable || !(LayerEnable&16u) ||
+        WholeSceneScaleDebugTint || WholeSceneDebugViewsActive.load(std::memory_order_relaxed) ||
+        WholeSceneScaleHybridStrictAffineOBJSubpixel2x || WholeSceneScaleHybridStrictAffineMaskedOBJMLAA)
+        return false;
+    if (WholeSceneScaleAlgorithm!=Algorithm::Spline36 && WholeSceneScaleAlgorithm!=Algorithm::NNEDI3 &&
+        WholeSceneScaleAlgorithm!=Algorithm::CuNNy4x32) return false;
+
+    u32 text = 0;
+    for (int i=0;i<4;++i)
+    {
+        if (!(LayerEnable&(1u<<i))) continue;
+        if (LayerConfig.uBGConfig[i].Type>1) return false;
+        text|=1u<<i;
+    }
+    // Accept one complete graphics product with no window/mosaic partition.
+    // A configured but empty sprite window is inert only if WINOUT permits
+    // every layer and the effect. Mask sprites are rejected below.
+    const u32 blend=BlendCnt, mode=(blend>>6)&3u;
+    const u32 target1=blend&63u, target2=(blend>>8)&63u;
+    const bool tileBlend=mode==1u && target1 && !(target1&~text) &&
+        (target2&text) && !(target2&16u);
+    if ((mode>=2u && EVY) || (mode==1u && target1 && !tileBlend &&
+        ((target1&~text) || (target2&~48u) || !(target2&16u)))) return false;
+    const u32 permissions=LayerEnable | (mode ? 32u : 0u);
+    const auto& firstRow=ScanlineConfig.uScanline[0];
+    bool constantBackdrop=true;
+    for (const auto& row:ScanlineConfig.uScanline)
+    {
+        constantBackdrop &= row.BackColor==firstRow.BackColor;
+        if (row.WinMask || (row.WinRegs&permissions)!=permissions || row.HasDirect3D() ||
+            !row.EnableOBJ || row.BlendCnt!=blend ||
+            row.BlendCoef[0]!=EVA || row.BlendCoef[1]!=EVB || row.BlendCoef[2]!=EVY)
+            return false;
+        for (int bg=0;bg<4;++bg)
+            if (row.BGPrio[bg]!=firstRow.BGPrio[bg] ||
+                ((text&(1u<<bg)) && row.BGMosaicEnable[bg])) return false;
+    }
+
+    LocalizedOBJFootprint footprint;
+    int start=0;
+    for (unsigned i=0;i<SpriteBandCount;++i)
+    {
+        const auto& band=SpriteBands[i];
+        if (band.End<=start || band.End>=192 ||
+            !footprint.Include(band.Attributes,start,band.End)) return false;
+        start=band.End;
+    }
+    if (!footprint.Include(OAM,start,192) || !(footprint.Ordinary || text)) return false;
+    if (footprint.Left>=footprint.Right || footprint.Top>=footprint.Bottom) return false;
+    const bool reconstructCoverage=AffineAlpha!=RendererSettings::AffineAlphaReconstruction::NativeMask;
+    LocalizedOBJMarker marker;
+    int markerSprite=-1;
+    // A detached foreground marker needs its own stable sprite island.
+    // Keep the completed result if its identity could change between bands.
+    if (reconstructCoverage && !target1 && IsStrictAffineCachedSource(sourceEnhancement))
+    {
+        marker=FindLocalizedOBJMarker(OAM);
+        if (SpriteBandCount && marker.Index>=0) return false;
+        for (unsigned i=0;i<SpriteBandCount;++i)
+            if (FindLocalizedOBJMarker(SpriteBands[i].Attributes).Index>=0) return false;
+        for (int i=0; marker.Index>=0 && i<NumSprites; ++i)
+            if (SpriteOAMIndex[i]==marker.Index && SpriteConfig.uOAM[i].Rotscale==~0u) markerSprite=i;
+    }
+    if (tileBlend)
+    {
+        // A stationary affine icon over a blended tile panel should not
+        // change the filter on the panel. Use the uploaded OAM and VRAM
+        // version only for a single, grid-aligned band.
+        if (SpriteBandCount || !reconstructCoverage || !IsStrictAffineCachedSource(sourceEnhancement) ||
+            !BoundAlignedSpriteArtwork(footprint)) return false;
+    }
+    const int guard=tileBlend ? 1 : 12, collar=tileBlend ? 1 : 4;
+    const int left=std::max(0,footprint.Left-guard), top=std::max(0,footprint.Top-guard);
+    const int right=std::min(256,footprint.Right+guard), bottom=std::min(192,footprint.Bottom+guard);
+    if ((right-left)*(bottom-top)>=256*192/2) return false;
+    const GLuint patch=Parent.ReconstructionPrograms.GetLocalizedAffinePatch();
+    if (!patch) return false;
+
+    // This is the regular pure-2D Hybrid path, with its final-screen filter.
+    // Its native OBJ texture is independent of the enhanced OBJ reraster.
+    if (!baseReady)
+    {
+        RenderNativePrepass(ystart,yend);
+        RenderScreenWholeSceneFinalizeOverlayOperatorFullFrame(true,ystart,yend);
+    }
+
+    const bool spline=sourceEnhancement==StrictAffineSourceEnhancementDecision::Spline36Inline;
+    const int model=RendererSettings::IsGLCuNNyAlgorithm(WholeSceneScaleAlgorithm)
+        ? RendererSettings::GetGLCuNNyModelIndex(WholeSceneScaleAlgorithm) : 0;
+    // Rebuild only the old sprite bands that intersect the local patch.
+    // The native rows and guest OAM stay untouched. Restore the live atlas
+    // and config before the ordinary final band or any subsequent draw.
+    const auto loadSprites=[&](const u16* attributes) {
+        UpdateOAM(attributes);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, VRAMTex_OBJ);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, PalTex_OBJ);
+        PrerenderSprites();
+    };
+    start=0;
+    bool restore=false;
+    for (unsigned i=0;i<SpriteBandCount;++i)
+    {
+        const auto& band=SpriteBands[i];
+        if (start<bottom && band.End>top)
+        {
+            loadSprites(band.Attributes);
+            restore=true;
+            const bool cached=IsStrictAffineCachedSource(sourceEnhancement) &&
+                PrepareStrictAffineEnhancedOBJSources(sourceEnhancement,model);
+            RenderSpritesToLayer(start,band.End,spline ? 1 : 0,true,cached,StrictAffineOBJLayerFB,
+                false,0,false,false,false,0,nullptr,false,nullptr,cached && reconstructCoverage && !target1);
+        }
+        start=band.End;
+    }
+    if (restore) loadSprites(OAM);
+    const bool enhanced=IsStrictAffineCachedSource(sourceEnhancement) &&
+        PrepareStrictAffineEnhancedOBJSources(sourceEnhancement,model,markerSprite);
+    if (!enhanced) markerSprite=-1;
+    u32 historicalMask=0;
+    if (historicalBG)
+        for (unsigned i=0;i<DeferredStrictAffineHistoricalSourceEpochCount;++i)
+            historicalMask|=DeferredStrictAffineHistoricalSourceEpochs[i].NativeBGMask;
+    u32 underlay=0;
+    if (enhanced && constantBackdrop && !target1 && WholeSceneScaleHybridStrictAffineTopTextBG)
+    {
+        u32 priorities=0;
+        for (u32 bg=0;bg<4;++bg) priorities|=(firstRow.BGPrio[bg]&3u)<<(2*bg);
+        const u32 bg=FindLocalizedTextUnderlay(text,priorities);
+        if (bg<4)
+        {
+            const u32 mask=1u<<bg;
+            // A changing underlay cannot use a single live, backdrop-resolved
+            // texture. Let the compositor sample the native version per band.
+            if (!(historicalMask & mask))
+                underlay=PrepareStrictAffineEnhancedBGSources(sourceEnhancement,model,0,true,
+                    mask,mask,mask,firstRow.BackColor);
+        }
+    }
+    u32 markerMask[4] {}, lowerMask[4] {~0u,~0u,~0u,~0u};
+    if (markerSprite>=0)
+    {
+        markerMask[markerSprite>>5]=1u<<(markerSprite&31);
+        lowerMask[markerSprite>>5]&=~markerMask[markerSprite>>5];
+    }
+    // Resolve every OBJ in the main compositor, including a normal affine
+    // OBJ selected as target 2 below text. A foreground-only insertion
+    // cannot recover that operand after the BG has blended with backdrop.
+    const bool ordinary=footprint.Ordinary && enhanced && reconstructCoverage &&
+        !target1 && markerSprite<0 && PrepareLocalizedOrdinaryOBJ(left,top,right,bottom,model);
+    RenderSpritesToLayer(start,yend,spline ? 1 : 0,true,enhanced,ordinary ? OBJLayerFB : StrictAffineOBJLayerFB,
+        false,0,false,false,false,0,markerSprite>=0 ? lowerMask : nullptr,false,nullptr,
+        enhanced && reconstructCoverage && (!target1 || tileBlend));
+    if (ordinary)
+    {
+        // Keep the output-resolution winner and its priority. Only merge
+        // filtered ordinary colour and coverage where the patch consumes it.
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(left*ScaleFactor,top*ScaleFactor,(right-left)*ScaleFactor,(bottom-top)*ScaleFactor);
+        RenderResolvedOBJMerge(OBJLayerTex);
+        glDisable(GL_SCISSOR_TEST);
+        WholeSceneTrace.StrictAffineResolvedOBJMergeExecuted=true;
+    }
+    const auto composite=[&](int first,int end,const GLuint* bg,const GLuint* meta) {
+        if (ordinary)
+        {
+            first=std::max(first,top);
+            end=std::min(end,bottom);
+            if (first>=end) return;
+        }
+        RenderCompositorPass(StrictAffineCandidateFB,StrictAffineOBJLayerTex,ScreenW,ScreenH,
+            first,end,ScaleFactor,0,false,false,false,0,0,false,false,0,0,true,underlay,enhanced,
+            false,false,underlay,0,0,false,0,true,0,bg,meta,nullptr,false,ordinary,enhanced);
+    };
+    // The validated deferred plan already owns the native BG versions.
+    // Only the local sprite region needs another composite, never a neural
+    // upscale of every historical text layer.
+    start=0;
+    if (historicalBG)
+    {
+        for (unsigned i=0;i<DeferredStrictAffineHistoricalSourceEpochCount;++i)
+        {
+            const auto& epoch=DeferredStrictAffineHistoricalSourceEpochs[i];
+            if (markerSprite>=0 || (start<bottom && epoch.YEnd>top))
+            {
+                GLuint bg[4]{},meta[4]{};
+                for (int layer=0;layer<4;++layer)
+                {
+                    if (!(epoch.NativeBGMask & (1u<<layer))) continue;
+                    bg[layer]=DeferredStrictAffineHistoricalBGLayerTex[i][layer];
+                    meta[layer]=DeferredStrictAffineHistoricalBGLayerMetaTex[i][layer];
+                }
+                composite(start,epoch.YEnd,bg,meta);
+            }
+            start=epoch.YEnd;
+        }
+    }
+    composite(start,yend,nullptr,nullptr);
+
+    // Restore the foreground marker over the completed strict underlay, not
+    // over the already-composited screen. Its fixed island also covers it
+    // when the moving affine patch is elsewhere.
+    int mx=0,my=0,mr=0,mb=0;
+    if (markerSprite>=0)
+    {
+        mx=std::max(0,marker.X-guard); my=std::max(0,marker.Y-guard);
+        mr=std::min(256,marker.X+marker.Width+guard); mb=std::min(192,marker.Y+marker.Height+guard);
+        RenderSpritesToLayer(my,mb,0,true,true,AffinePresentationOBJLayerFB,
+            false,ScaleFactor,false,false,true,ChooseAffineOBJOutputGridCoverageMode(false),
+            markerMask,false,nullptr,true);
+        RenderOrdinaryOBJBandPresentation(StrictAffineCandidateTex,AffinePresentationUnderlayFB,
+            my,mb,0,AffinePresentationOBJLayerTex,true,false,false,-1);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER,OutputFB);
+    glDrawBuffer(GL_COLOR_ATTACHMENT0);
+    glViewport(0,0,ScreenW,ScreenH);
+    glEnable(GL_SCISSOR_TEST);
+    const int x0=markerSprite>=0 ? std::min(mx,left) : left;
+    const int y0=markerSprite>=0 ? std::min(my,top) : top;
+    glScissor(x0*ScaleFactor,y0*ScaleFactor,(std::max(right,mr)-x0)*ScaleFactor,(std::max(bottom,mb)-y0)*ScaleFactor);
+    glEnable(GL_BLEND);
+    glBlendEquation(GL_FUNC_ADD);
+    glBlendFuncSeparate(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA,GL_ZERO,GL_ONE);
+    glUseProgram(patch);
+    glUniform1i(glGetUniformLocation(patch,"uStrictImage"),0);
+    glUniform1i(glGetUniformLocation(patch,"uMarkerImage"),1);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D,AffinePresentationUnderlayTex);
+    glUniform4i(glGetUniformLocation(patch,"uRect"),left*ScaleFactor,top*ScaleFactor,right*ScaleFactor,bottom*ScaleFactor);
+    glUniform4i(glGetUniformLocation(patch,"uMarkerRect"),mx*ScaleFactor,my*ScaleFactor,mr*ScaleFactor,mb*ScaleFactor);
+    glUniform2i(glGetUniformLocation(patch,"uExtent"),ScreenW,ScreenH);
+    glUniform1i(glGetUniformLocation(patch,"uCollar"),collar*ScaleFactor);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D,StrictAffineCandidateTex);
+    glBindVertexArray(Parent.RectVtxArray);
+    glDrawArrays(GL_TRIANGLES,0,6);
+    glDisable(GL_BLEND);
+    glDisable(GL_SCISSOR_TEST);
+    WholeSceneTrace.StrictAffineCandidateValid=true;
+    return true;
+}
+
 void GLRenderer2D::RenderScreenWholeSceneStrictAffineHighRes(int ystart, int yend)
 {
-    ResetWholeSceneRenderTrace();
+    BeginWholeScenePresentation();
     WholeSceneTrace.StrictAffineOBJOperandPlanRequested =
         StrictAffineOrderedAssessment.PlannedOrderedRequested;
     WholeSceneTrace.StrictAffineOBJOperandPlanRejectionMask =
@@ -20280,7 +13855,7 @@ void GLRenderer2D::RenderScreenWholeSceneStrictAffineHighRes(int ystart, int yen
     WholeSceneTrace.StrictAffineOBJOperandPlanOperandCount =
         static_cast<u32>(
             StrictAffineOrderedAssessment.OperandPlan.BackToFront.size());
-    RecordWholeSceneRenderTrace(WholeSceneRenderPath::StrictAffineHighRes,
+    RecordWholeScenePresentation(WholeSceneRenderPath::StrictAffineHighRes,
                                 ystart,
                                 yend,
                                 true,
@@ -20293,6 +13868,7 @@ void GLRenderer2D::RenderScreenWholeSceneStrictAffineHighRes(int ystart, int yen
     const StrictAffineSourceEnhancementDecision ordinaryScaling =
         CurrentStrictAffineOrdinaryScalingDecision();
     WholeSceneTrace.StrictAffineSourceEnhancement = sourceEnhancement;
+    if (TryRenderLocalizedAffineSprites(ystart,yend,sourceEnhancement)) return;
     RecordStrictAffineConstantBackdropUnderlayProofs(ystart, yend);
     const bool applySpline36SourceEnhancement =
         sourceEnhancement ==
@@ -20334,7 +13910,8 @@ void GLRenderer2D::RenderScreenWholeSceneStrictAffineHighRes(int ystart, int yen
         (WholeSceneScaleHybridStrictAffineOBJSubpixel2x &&
          (applySpline36SourceEnhancement || applyCachedSourceEnhancement));
     const bool linearSupersampleCachedSource =
-        applyCachedSourceEnhancement && !applyXBRZSourceEnhancement;
+        applyCachedSourceEnhancement && UseLinearCachedArtworkRGB(
+            CachedArtworkPlacement::SpriteSupersample2x, applyXBRZSourceEnhancement);
     const u32 blendEffect = (BlendCnt >> 6) & 0x3u;
     const StrictAffineHighResEligibilityInputs strictEligibilityInputs =
         BuildStrictAffineHighResEligibilityInputs(
@@ -20352,7 +13929,7 @@ void GLRenderer2D::RenderScreenWholeSceneStrictAffineHighRes(int ystart, int yen
         const int type = LayerConfig.uBGConfig[layer].Type;
         if (type == 0 || type == 1)
             ordinaryTextBGMask |= 1u << layer;
-        else if (type == 2 || type == 3)
+        else if (IsAffineBGSource(type))
             affineBGMask |= 1u << layer;
     }
     // Reconstruct every enabled ordinary text BG in the already-admitted
@@ -20382,11 +13959,13 @@ void GLRenderer2D::RenderScreenWholeSceneStrictAffineHighRes(int ystart, int yen
         ChooseStrictAffineConstantBackdropCompositeMask(
             WholeSceneTrace.StrictAffineConstantBackdropProofBGMask,
             applyBilinearAffineBGPresentation,
+            AffineAlpha != RendererSettings::AffineAlphaReconstruction::NativeMask,
             blendEffect,
             target1Mask,
             target2Mask,
             EVY,
-            resolvedTextBGAlphaBlend);
+            resolvedTextBGAlphaBlend,
+            LayerEnable);
     bool enhancedOBJReady = false;
     u32 enhancedBGMask = 0;
     u32 ordinaryEnhancedBGMask = 0;
@@ -20407,7 +13986,7 @@ void GLRenderer2D::RenderScreenWholeSceneStrictAffineHighRes(int ystart, int yen
         // Production Spline36 remains inline. While auxiliary debug products
         // are requested, sample the same bounded source-reconstruction kernel
         // on a regular logical-source grid for inspection before placement.
-        const int debugSourceScale = ScaleFactor >= 4 ? 4 : 2;
+        const int debugSourceScale = CachedArtworkSourceScale(ScaleFactor);
         PrepareStrictAffineEnhancedBGSources(sourceEnhancement,
                                              -1,
                                              debugSourceScale,
@@ -20434,7 +14013,7 @@ void GLRenderer2D::RenderScreenWholeSceneStrictAffineHighRes(int ystart, int yen
             ordinaryScaling,
             ordinarySourceModelIndex,
             applySpline36OrdinaryScaling
-                ? (ScaleFactor >= 4 ? 4 : 2)
+                ? CachedArtworkSourceScale(ScaleFactor)
                 : 0,
             true,
             0,
@@ -20481,7 +14060,16 @@ void GLRenderer2D::RenderScreenWholeSceneStrictAffineHighRes(int ystart, int yen
     WholeSceneTrace.StrictAffineConstantBackdropCompositeBGMask =
         affineConstantBackdropCompositeBGMask;
 
-    if (applyCachedSourceEnhancement &&
+    const bool fractionalWindow = strictEligibilityInputs.OrderedAffineStack &&
+        (LayerEnable & 16u) && OBJEnable && NumSprites > 0 &&
+        std::all_of(SpriteConfig.uOAM, SpriteConfig.uOAM + NumSprites,
+            [](const auto& obj) { return (obj.OBJMode == 2 || obj.OBJMode == 0) && obj.Type < 2 && !obj.Mosaic; }) &&
+        AffineAlpha != RendererSettings::AffineAlphaReconstruction::NativeMask &&
+        std::all_of(ScanlineConfig.uScanline + ystart, ScanlineConfig.uScanline + yend,
+            [&](const auto& row) {
+                return CanFilterOBJWindow(DispCnt, LayerEnable & 15u, row.WinRegs, row.BlendCnt);
+            });
+    if (!fractionalWindow && applyCachedSourceEnhancement &&
         (LayerEnable & (1u << 4)) && OBJEnable && NumSprites > 0)
     {
         enhancedOBJReady = PrepareStrictAffineEnhancedOBJSources(
@@ -20493,9 +14081,9 @@ void GLRenderer2D::RenderScreenWholeSceneStrictAffineHighRes(int ystart, int yen
         (LayerEnable & (1u << 4)) && OBJEnable && NumSprites > 0;
 
     bool affineOBJPresentationCandidateReady = false;
-    if (enhancedOBJReady ||
+    if (!fractionalWindow && (enhancedOBJReady ||
         (applyAffineOBJSubpixel2x &&
-         (applySpline36SourceEnhancement || enhancedOBJReady)))
+         (applySpline36SourceEnhancement || enhancedOBJReady))))
     {
         // Build one complete transformed affine-OBJ presentation surface.
         // It is inserted later over a resolved no-affine underlay rather than
@@ -20521,6 +14109,8 @@ void GLRenderer2D::RenderScreenWholeSceneStrictAffineHighRes(int ystart, int yen
     bool hasOrdinaryEquivalentAffineOBJ = false;
     bool hasTransformedAffineOBJ = false;
     bool hasSemiTransparentAffineOBJ = false;
+    bool bitmapNeedsUnderlay = false;
+    u32 lowestAffinePriority = 0;
     if (objVisible)
     {
         for (int sprite = 0; sprite < NumSprites; sprite++)
@@ -20539,6 +14129,12 @@ void GLRenderer2D::RenderScreenWholeSceneStrictAffineHighRes(int ystart, int yen
                 hasUnmergeableOrdinaryOBJ |=
                     source.Type >= 2 || source.Mosaic;
             }
+            if (source.Rotscale != static_cast<u32>(-1) && source.OBJMode != 2)
+            {
+                lowestAffinePriority = std::max(lowestAffinePriority, source.BGPrio);
+                bitmapNeedsUnderlay |= source.OBJMode == 3 && source.PalOffset < 16 &&
+                    (target2Mask & (LayerEnable | 32u));
+            }
             hasOrdinaryEquivalentAffineOBJ |=
                 IsOrdinaryEquivalentAffineSprite(sprite);
             hasTransformedAffineOBJ |=
@@ -20552,8 +14148,8 @@ void GLRenderer2D::RenderScreenWholeSceneStrictAffineHighRes(int ystart, int yen
     // identity crossing; it must not be the sole way the role is admitted.
     const bool hasSemanticAffineOBJ =
         hasTransformedAffineOBJ ||
-        SemanticAffineOBJRoleMask[0] != 0 ||
-        SemanticAffineOBJRoleMask[1] != 0;
+        SemanticAffineOBJRoles.Mask[0] != 0 ||
+        SemanticAffineOBJRoles.Mask[1] != 0;
     if (WholeSceneDebugViewsActive.load(std::memory_order_relaxed) &&
         objVisible && (DispCnt & 0xE000u) == 0)
     {
@@ -20581,7 +14177,7 @@ void GLRenderer2D::RenderScreenWholeSceneStrictAffineHighRes(int ystart, int yen
 
         const u32 type = LayerConfig.uBGConfig[layer].Type;
         hasDirect3D |= type == 6;
-        hasAffineBG |= type == 2 || type == 3;
+        hasAffineBG |= IsAffineBGSource(type);
         if (type <= 1)
             nativeStackBGMask |= 1u << layer;
     }
@@ -20591,7 +14187,7 @@ void GLRenderer2D::RenderScreenWholeSceneStrictAffineHighRes(int ystart, int yen
     const bool activeOBJWindow = HasActiveOBJWindowParticipant();
     const bool resolvedOBJSurfaceRequested = ShouldResolveOrdinaryOBJSurface(
         objVisible, hasOrdinaryOBJ, applyOrdinaryScaling,
-        activeOBJWindow, ystart, yend);
+        activeOBJWindow && !fractionalWindow, ystart, yend);
     WholeSceneTrace.StrictAffineResolvedOBJRequested =
         resolvedOBJSurfaceRequested;
     const bool resolvedOBJSurfaceReady =
@@ -20599,7 +14195,8 @@ void GLRenderer2D::RenderScreenWholeSceneStrictAffineHighRes(int ystart, int yen
         RenderResolvedOrdinaryOBJProduct(ystart,
                                          yend,
                                          ordinaryScaling,
-                                         ordinarySourceModelIndex);
+                                         ordinarySourceModelIndex,
+                                         fractionalWindow);
     WholeSceneTrace.StrictAffineResolvedOBJOrdinaryProductReady =
         resolvedOBJSurfaceReady;
 
@@ -20652,8 +14249,14 @@ void GLRenderer2D::RenderScreenWholeSceneStrictAffineHighRes(int ystart, int yen
     const bool ordinaryOBJNoAffineOperandPlanRequested =
         !resolvedOBJSurfaceReady &&
         StrictAffineOrderedAssessment.NoAffineExtensionEligible;
+    // Both flattened and ordered overlay passes draw sprites on top
+    // of their base. A nearer polygon needs the priority compositor.
+    bool behind3D = false;
+    if (hasDirect3D && lowestAffinePriority)
+        for (int y = ystart; y < yend; ++y)
+            behind3D |= ScanlineConfig.uScanline[y].BGPrio[0] < lowestAffinePriority;
     const bool ordinaryOBJOperandPlanRequested =
-        StrictAffineOrderedAssessment.Assessed &&
+        !behind3D && StrictAffineOrderedAssessment.Assessed &&
         (hasSemanticAffineOBJ || ordinaryOBJNoAffineOperandPlanRequested) &&
         StrictAffineOrderedAssessment.OrderedRecipe.Ready;
     // A resolved ordinary-OBJ product is not a substitute for the ordered
@@ -20808,7 +14411,7 @@ void GLRenderer2D::RenderScreenWholeSceneStrictAffineHighRes(int ystart, int yen
         orderedPresentationExecutionOutcome.EffectiveRecipe;
 
     const bool affineOBJAtomicPresentationRequested =
-        affineOBJPresentationCandidateReady &&
+        affineOBJPresentationCandidateReady && !behind3D && !bitmapNeedsUnderlay &&
         !hasSemiTransparentAffineOBJ &&
         blendEffect == 0 &&
         (DispCnt & 0xE000u) == 0;
@@ -20939,7 +14542,10 @@ void GLRenderer2D::RenderScreenWholeSceneStrictAffineHighRes(int ystart, int yen
             false,
             true,
             ChooseAffineOBJSubpixelCoverageMode(useScalerAlpha));
-        if (!ordinaryOBJOperandPlanReady)
+        // The normal-only premultiplied union drops both forced and bitmap
+        // alpha. Keep the material and coverage of the ordered samples.
+        if (!ordinaryOBJOperandPlanReady && !hasSemiTransparentAffineOBJ &&
+            !strictEligibilityInputs.HasBitmapAffineOBJ)
         {
             u32 assemblyMask[4] = {~0u, ~0u, ~0u, ~0u};
             int assembledSlots[128];
@@ -21014,12 +14620,15 @@ void GLRenderer2D::RenderScreenWholeSceneStrictAffineHighRes(int ystart, int yen
         // affine source treatment, then substitute the one reconstructed
         // ordinary-only OAM resolve without changing flags, priority, mode or
         // semantic presence.
-        if (applySpline36SourceEnhancement)
-            RenderSpritesToLayer(ystart, yend, 1, true);
-        else if (enhancedOBJReady)
-            RenderSpritesToLayer(ystart, yend, 0, true, true);
-        else
-            RenderSpritesToLayer(ystart, yend, 0, true, false);
+        if (!fractionalWindow)
+        {
+            if (applySpline36SourceEnhancement)
+                RenderSpritesToLayer(ystart, yend, 1, true);
+            else if (enhancedOBJReady)
+                RenderSpritesToLayer(ystart, yend, 0, true, true);
+            else
+                RenderSpritesToLayer(ystart, yend, 0, true, false);
+        }
         RenderResolvedOBJMerge(OBJLayerTex);
         WholeSceneTrace.StrictAffineResolvedOBJMergeExecuted = true;
         strictAffineOBJTex = StrictAffineOBJLayerTex;
@@ -21062,7 +14671,7 @@ void GLRenderer2D::RenderScreenWholeSceneStrictAffineHighRes(int ystart, int yen
         }
         strictAffineOBJTex = StrictAffineOBJLayerTex;
     }
-    else if (applySpline36SourceEnhancement && objVisible)
+    else if (!fractionalWindow && applySpline36SourceEnhancement && objVisible)
     {
         RenderSpritesToLayer(ystart, yend, 1, true);
     }
@@ -21176,6 +14785,11 @@ void GLRenderer2D::RenderScreenWholeSceneStrictAffineHighRes(int ystart, int yen
     // compositor presentation fallback.
     if (!operandExcludedOverlayBaseReady)
     {
+        if (fractionalWindow)
+        {
+            glUseProgram(Compositor->Shader);
+            SetUniform1iIfPresent(Compositor->Shader, "uWindowBackground", LayerEnable & 15u);
+        }
         RenderCompositorPass(StrictAffineCandidateFB,
                              semanticCompositorOBJTex,
                              ScreenW,
@@ -21218,7 +14832,10 @@ void GLRenderer2D::RenderScreenWholeSceneStrictAffineHighRes(int ystart, int yen
                              nullptr,
                              nullptr,
                              nullptr,
-                             affineOBJSubpixelPresentationPremultiplied);
+                             affineOBJSubpixelPresentationPremultiplied,
+                             semanticResolvedOBJ && !ordinaryOBJOperandPlanReady, enhancedOBJReady);
+        if (fractionalWindow)
+            SetUniform1iIfPresent(Compositor->Shader, "uWindowBackground", 0);
         ObserveWholeSceneOutputPlanCompositorRecipeExecution(
             WholeSceneRecipePreparation.Compositor,
             WholeSceneExecutionTrace,
@@ -21598,6 +15215,153 @@ void GLRenderer2D::ApplyRouteProductLookupToSourceAChoice(SourceACaptureReplacem
     choice.RouteProductProof = CaptureProofKindForRouteLookup(lookup.Source);
 }
 
+// A movie texture can replace the engine output only while an opaque, identity-mapped
+// bitmap supplies every displayed pixel. Leave windows, overlays and blending to Hybrid.
+// Resolve a completed physical image against the geometry of this draw band.
+int GLRenderer2D::MoviePlane(unsigned bank, u32 base, int height, int first, int end, int &top, int &firstSprite) const
+{
+    if (!UnitEnabled || ForcedBlank || first < 0 || first >= end || end > 192 ||
+        ((DispCnt >> 16) & 3) != 1 || (!GPU2D.Num && (DispCnt & 0x108) == 0x108 && GPU.GPU3D.RenderNumPolygons)) return 0;
+    auto mapped = [&](const u32 *pages, u32 mask, u32 address)
+    {
+        for (u32 i = address >> 14; i <= (address + height * 512 - 1) >> 14; ++i)
+            if (pages[i & mask] != (1u << bank)) return false;
+        return true;
+    };
+    for (int layer = 2; layer <= 3; ++layer)
+    {
+        const auto &bg = LayerConfig.uBGConfig[layer];
+        if (!(LayerEnable & (1 << layer)) || (bg.Type != 5 && bg.Type != 8) || bg.Size[0] != 256) continue;
+        const u32 map = ((GPU2D.BGCnt[layer] >> 8) & 31) << 14;
+        const int sourceY = int((base - map) & 0x1ffff) / 512;
+        if (sourceY + height > bg.Size[1]) continue;
+        if (!mapped(GPU2D.Num ? GPU.VRAMMap_BBG : GPU.VRAMMap_ABG, GPU2D.Num ? 7 : 31, map + sourceY * 512)) continue;
+        const auto &firstRow = ScanlineConfig.uScanline[first];
+        const int scroll = firstRow.BGOffset[layer][1] - first * 256;
+        if (scroll % 256) continue;
+        top = sourceY - scroll / 256;
+        if (top >= end || top + height <= first) continue;
+        bool identity = true;
+        for (int y = first; y < end; ++y)
+        {
+            const auto &row = ScanlineConfig.uScanline[y];
+            const auto &m = row.BGRotscale[layer - 2];
+            if (s16(m[0]) != 256 || s16(m[1]) || s16(m[2]) || s16(m[3]) != 256 ||
+                row.BGMosaicEnable[layer] || row.BGOffset[layer][0] || int(row.BGOffset[layer][1]) != y * 256 + scroll)
+                identity = false;
+        }
+        if (identity) return 1 << layer;
+    }
+    if ((DispCnt & 0x1060) != 0x1020) return 0;
+    const int numCells = 4 * ((height + 63) / 64);
+    const auto *pages = GPU2D.Num ? GPU.VRAMMap_BOBJ : GPU.VRAMMap_AOBJ;
+    unsigned cells = 0;
+    firstSprite = -1;
+    int origin = 0;
+    for (int i = 0; i < NumSprites; ++i)
+    {
+        const auto &sprite = SpriteConfig.uOAM[i];
+        if (sprite.Type < 2 || sprite.Size[0] != 64 || sprite.Size[1] != 64 ||
+            sprite.Rotscale < 32 || sprite.Mosaic) continue;
+        const int x = sprite.Position[0], y = sprite.Position[1] & 255;
+        // Validate DS tile addresses against screen positions; a grid alone is insufficient.
+        const u16 *obj = OAM + SpriteOAMIndex[i] * 4;
+        if ((obj[0] & 0xff00) != 0x0c00 || (obj[1] & 0xfe00) != 0xc000 || obj[2] >> 12 != 15) continue;
+        const u32 tile = obj[2] & 1023;
+        const u32 addr = 16 * (tile & 31) + 4096 * (tile >> 5);
+        const int relative = int(addr) - int(base);
+        if (relative < 0 || x < 0 || x > 192 || x % 64 || (relative % 512) != 2 * x) return 0;
+        const int sy = relative / 512;
+        if (sy >= height || sy % 64) return 0;
+        const int cell = sy / 64 * 4 + x / 64;
+        if (firstSprite < 0) { firstSprite = i - cell; origin = y - sy; }
+        if (firstSprite < 0 || i != firstSprite + cell || y - sy != origin) return 0;
+        cells |= 1u << cell;
+    }
+    if (cells != (1u << numCells) - 1 || !mapped(pages, GPU2D.Num ? 7 : 15, base)) return 0;
+    top = origin;
+    return top < end && top + height > first ? 16 : 0;
+}
+
+int GLRenderer2D::MovieBitmapBank(int ystart, int yend) const
+{
+    constexpr int layer = 3;
+    if (ystart < 0 || yend > 192 || yend <= ystart || (LayerEnable & 15) != (1 << layer) ||
+        ((DispCnt & 0x1000) && NumSprites) || (DispCnt & 0xe080)) return -1;
+    const auto &bg = LayerConfig.uBGConfig[layer];
+    if ((bg.Type != 5 && bg.Type != 8) || bg.Size[0] != 256 || bg.Size[1] < 192 || bg.MapOffset ||
+        !IsStrictAffineBGIdentityEquivalentForRange(layer, ystart, yend)) return -1;
+    const auto *pages = GPU2D.Num ? GPU.VRAMMap_BBG : GPU.VRAMMap_ABG;
+    const u32 mask = pages[0];
+    if (!mask || mask >= 16 || (mask & (mask - 1))) return -1;
+    for (int page = 1; page < 6; ++page)
+        if (pages[page] != mask) return -1;
+    for (int y = ystart; y < yend; ++y)
+    {
+        const auto &row = ScanlineConfig.uScanline[y];
+        if (row.BGOffset[layer][0] || row.BGOffset[layer][1] != y * 256 || row.WinMask ||
+            (row.OBJWindowEnabled & 1u) || ((row.BlendCnt & 0xc0) && (row.BlendCnt & 8))) return -1;
+        for (int i = 0; i < 4; ++i)
+            if ((row.BGPrio[i] < 4) != (i == layer)) return -1;
+    }
+    return mask == 1 ? 0 : mask == 2 ? 1 : mask == 4 ? 2 : 3;
+}
+
+// Both direct presentation and overlay reconstruction bypass the bitmap
+// sampler. Prove the same bank, texel coordinates and coverage on each row.
+bool GLRenderer2D::CanUseCaptureBitmap(int bank, bool overlay, int ystart, int yend) const
+{
+    if (ystart < 0 || ystart >= yend || yend > 192)
+        return false;
+
+    const u32 layers = LayerEnable & 15u;
+    if (bank < 0 || bank >= 4 ||
+        (layers != (1u << 2) && layers != (1u << 3)) || (DispCnt & 0xE000u))
+        return false;
+
+    const int layer = layers == (1u << 2) ? 2 : 3;
+    const auto& bg = LayerConfig.uBGConfig[layer];
+    if (bg.Type != 8 || bg.TileOffset != static_cast<u32>(bank) || bg.MapOffset != 0 ||
+        bg.Size[0] != 256 || bg.Size[1] < 192)
+        return false;
+
+    int pages[32];
+    GPU2D.GetCaptureInfo_BG(pages);
+    const auto* mapping = GPU2D.Num ? GPU.VRAMMap_BBG : GPU.VRAMMap_ABG;
+    const int first = (BGCnt[layer] >> 8) & (GPU2D.Num ? 7 : 31);
+    if (first & 7) return false; // Full display captures start on a bank boundary.
+    for (int page = first; page < first + 6; ++page) // 192 RGB555 rows, 16 KiB per page
+        if (pages[page] != bank * 4 || mapping[page] != (1u << bank))
+            return false;
+
+    // Partial screen draws only replace this band. Later rows may not
+    // have been latched yet and earlier rows may use a different BG.
+    for (int y = ystart; y < yend; ++y)
+    {
+        const auto& row = ScanlineConfig.uScanline[y];
+        for (int bgLayer = 0; bgLayer < 4; ++bgLayer)
+            if ((row.BGPrio[bgLayer] < 4) != (bgLayer == layer))
+                return false;
+        const auto& m = row.BGRotscale[layer - 2];
+        if (row.WinMask || (row.OBJWindowEnabled & 1u) ||
+            !CapturePresentation::IdentityBitmapRow(y, row.BGOffset[layer][0], row.BGOffset[layer][1],
+                s16(m[0]), s16(m[1]), s16(m[2]), s16(m[3]), row.BGMosaicEnable[layer]))
+            return false;
+
+        // Direct presentation skips the compositor. Overlay reconstruction
+        // uses real scanline effects on ordinary OBJ above one bitmap BG.
+        using namespace CapturePresentation;
+        const auto effect = [&](u32 tag, u32 behind) {
+            return ClassifyEffect(tag, behind, row.BlendCnt,
+                row.BlendCoef[0], row.BlendCoef[1], row.BlendCoef[2]);
+        };
+        const auto foreground = overlay ? effect(16u, layers | 32u) : Effect::None;
+        if (Select(overlay, effect(layers, 32u), foreground, false, false) == Product::Native)
+            return false;
+    }
+    return true;
+}
+
 GLRenderer2D::SourceACaptureReplacementExecutionInput
 GLRenderer2D::PrepareSourceACaptureReplacementExecutionInput(int ystart,
                                                              int yend)
@@ -21656,7 +15420,7 @@ GLRenderer2D::PrepareSourceACaptureReplacementExecutionInput(int ystart,
         (((activeCapCnt >> 24) & 0x1u) == 0);
     choice.ActiveFullDisplayCaptureSourceA =
         choice.ActiveDisplayCaptureSourceA2D &&
-        Parent.IsFullDisplayCaptureFromSourceAOnly(activeCapCnt);
+        DisplayCaptureLayout::IsFullSourceAOnly(activeCapCnt);
 
     if (choice.CaptureBank >= 0 && choice.CaptureBank < 4)
     {
@@ -21681,6 +15445,8 @@ GLRenderer2D::PrepareSourceACaptureReplacementExecutionInput(int ystart,
     const u32 visibleBGMask = LayerEnable & 0x0Fu;
     const u32 sourceAOnlyCaptureBGMask = VisibleSourceAOnlyFullDisplayCaptureBGLayerMask();
     const bool objVisible = (LayerEnable & (1 << 4)) && OBJEnable && NumSprites > 0;
+    // A retained full-screen product bypasses the bitmap sampler. Even
+    // without sprites the consumer can pan, rotate or mask the capture.
     const bool mainEngineCapturedBGOnly =
         !GPU2D.Num &&
         choice.DirectFinalDisplayConsumer &&
@@ -21688,7 +15454,7 @@ GLRenderer2D::PrepareSourceACaptureReplacementExecutionInput(int ystart,
         choice.CaptureBank < 4 &&
         visibleBGMask != 0 &&
         (visibleBGMask & ~sourceAOnlyCaptureBGMask) == 0 &&
-        !objVisible;
+        !objVisible && CanUseCaptureBitmap(choice.CaptureBank, false, ystart, yend);
     const bool subEngineFullFrameCaptureConsumer =
         GPU2D.Num &&
         ystart == 0 &&
@@ -21696,31 +15462,15 @@ GLRenderer2D::PrepareSourceACaptureReplacementExecutionInput(int ystart,
         choice.CaptureBank >= 0;
     const bool subEngineCapturedBGOnly =
         subEngineFullFrameCaptureConsumer &&
-        (LayerEnable & (1 << 4)) == 0;
-    const VisibleOBJCaptureDebug objCaptureDebug = BuildVisibleOBJCaptureDebug();
-    const bool fullFrameRange = ystart == 0 && yend == 192;
-    const bool trackedVRAMDisplayRoute =
-        fullFrameRange &&
-        Parent.IsMainVRAMDisplayFinalRouteForRange(ystart, yend);
-    const bool fullWidthSourceAProduct =
-        objCaptureDebug.FullWidthTopStrip &&
-        objCaptureDebug.CurrentFullSourceA &&
-        objCaptureDebug.EventRejectReason == 0 &&
-        objCaptureDebug.ProductAvailable &&
-        trackedVRAMDisplayRoute;
-    const bool exactOBJReplacement =
-        objCaptureDebug.NonCaptureSpriteCount == 0 &&
-        (objCaptureDebug.FullScreen || fullWidthSourceAProduct);
+        ((LayerEnable & (1 << 4)) == 0 ||
+         (choice.DirectFinalDisplayConsumer && choice.FullProductEventValid && choice.FullProductTex &&
+          choice.FullProductEventMainFinalBottom == choice.DirectFinalBottomConsumer &&
+          NumSprites == 0)) &&
+        CanUseCaptureBitmap(choice.CaptureBank, false);
     const bool subEngineCapturedOBJOnly =
         subEngineFullFrameCaptureConsumer &&
-        (LayerEnable & 0x0Fu) == 0 &&
-        (LayerEnable & (1 << 4)) &&
-        OBJEnable &&
-        objCaptureDebug.Found &&
-        !objCaptureDebug.MixedBank &&
-        objCaptureDebug.CurrentSourceAOnly &&
-        exactOBJReplacement &&
-        objCaptureDebug.ProductAvailable;
+        (LayerEnable & 0x1fu) == 16u && OBJEnable &&
+        HasWholeSceneHighResCaptureBackedOBJReplacement(ystart, yend);
     choice.SubEngineCapturedSourceAOnly =
         subEngineCapturedBGOnly || subEngineCapturedOBJOnly;
 
@@ -22282,11 +16032,7 @@ void GLRenderer2D::ExecuteCaptureEpochCurrentOverlay(
             (static_cast<u32>(EVB) << 21) |
             (static_cast<u32>(EVY) << 26);
         observedEvidence.OutputPreMaster = !outputMasterBrightnessApplied;
-        const u32 captureMode = (captureRequest >> 29) & 0x3u;
-        const u32 captureEVB =
-            std::min<u32>((captureRequest >> 8) & 0x1Fu, 16u);
-        observedEvidence.CaptureUsesSourceB =
-            captureMode == 1 || (captureMode == 2 && captureEVB > 0);
+        observedEvidence.CaptureUsesSourceB = DisplayCaptureLayout::DecodeSources(captureRequest).UsesB();
         observedEvidence.CaptureCnt = captureRequest;
         observedEvidence.CaptureConsumesSelectedPresentation =
             GPU.CaptureEnable &&
@@ -22526,7 +16272,8 @@ bool GLRenderer2D::ExecuteHandoffBackgroundOverlay(
                                                            yend,
                                                            false,
                                                            &rawRouteProductTex,
-                                                           &outputMasterBrightnessApplied))
+                                                           &outputMasterBrightnessApplied,
+                                                           background.BitmapOverlay))
     {
         if (outputMasterBrightnessApplied)
         {
@@ -22636,8 +16383,8 @@ void GLRenderer2D::RenderHandoffHybridComposite(const WholeSceneCaptureRequest& 
     if (highRes3D)
     {
         nativeDirect3DTex = ResolveDirect3DToNative(highResDirect3DTex);
-        WholeSceneTrace.Native3DResolveValid = true;
-        WholeSceneTrace.Native3DSemanticsValid = true;
+        PreparedPresentation.Native3DResolveValid = true;
+        PreparedPresentation.Native3DSemanticsValid = true;
         WholeSceneTrace.Native3DSource = WholeSceneNative3DSource::HighResResolved;
     }
     else
@@ -22687,7 +16434,7 @@ void GLRenderer2D::RenderHandoffHybridComposite(const WholeSceneCaptureRequest& 
     RenderNativeExactFinalToTexture(NativeOutputTex, ystart, yend, false,
                                     NativeOverlayWhite3DTex, nativeDirect3DTex, true);
     AddWholeSceneUpdateTiming(WholeSceneUpdateTiming.OverlayWhiteExactFinal, ElapsedUS(phaseStart));
-    WholeSceneTrace.NativeExactFinalValid = true;
+    PreparedPresentation.NativeExactFinalValid = true;
 
     phaseStart = std::chrono::steady_clock::now();
     RenderNativeFinalUpscaleToTexture(NativeExactFinalTex, UpscaledExactFinalTex);
@@ -22739,8 +16486,8 @@ void GLRenderer2D::PrepareFinalUpscaleNative3DInput(GLuint& direct3DTex,
             PoisonWholeSceneDebugTexture(NativeDirect3DSemanticsTex, 256, 192, WholeSceneDebugPoison.Native3DResolveAlpha);
             PoisonWholeSceneDebugTexture(NativeDirect3DCompositorTex, 256, 192, WholeSceneDebugPoison.Native3DResolveAlpha);
         }
-        WholeSceneTrace.Native3DResolveValid = true;
-        WholeSceneTrace.Native3DSemanticsValid = true;
+        PreparedPresentation.Native3DResolveValid = true;
+        PreparedPresentation.Native3DSemanticsValid = true;
         WholeSceneTrace.Native3DSource = WholeSceneNative3DSource::HighResResolved;
     }
     else
@@ -22749,14 +16496,14 @@ void GLRenderer2D::PrepareFinalUpscaleNative3DInput(GLuint& direct3DTex,
 
 void GLRenderer2D::RenderScreenPhysicalFinalPostprocessNativeInput(int ystart, int yend)
 {
-    ResetWholeSceneRenderTrace();
+    BeginWholeScenePresentation();
 
     GLuint direct3DTex = 0;
     GLuint direct3DCoverageTex = 0;
     bool highRes3D = false;
     PrepareFinalUpscaleNative3DInput(direct3DTex, direct3DCoverageTex, highRes3D);
 
-    RecordWholeSceneRenderTrace(WholeSceneRenderPath::PhysicalFinalPostprocessInput, ystart, yend,
+    RecordWholeScenePresentation(WholeSceneRenderPath::PhysicalFinalPostprocessInput, ystart, yend,
                                 highRes3D, false, highRes3D, direct3DTex);
 
     auto phaseStart = std::chrono::steady_clock::now();
@@ -22771,12 +16518,12 @@ void GLRenderer2D::RenderScreenPhysicalFinalPostprocessNativeInput(int ystart, i
     RenderNativeExactFinalToTexture(NativeOutputTex, ystart, yend, WholeSceneScaleDebugTint,
                                     direct3DTex, direct3DCoverageTex);
     AddWholeSceneUpdateTiming(WholeSceneUpdateTiming.NativeExactFinal, ElapsedUS(phaseStart));
-    WholeSceneTrace.PhysicalFinalNativeInputValid = true;
+    PreparedPresentation.PhysicalFinalNativeInputValid = true;
 }
 
 void GLRenderer2D::RenderScreenWholeSceneFinalUpscale(int ystart, int yend, bool hybridFragmentationFallback)
 {
-    ResetWholeSceneRenderTrace();
+    BeginWholeScenePresentation();
 
     auto phaseStart = std::chrono::steady_clock::now();
     RenderNativePrepass(ystart, yend);
@@ -22787,21 +16534,22 @@ void GLRenderer2D::RenderScreenWholeSceneFinalUpscale(int ystart, int yend, bool
     bool highRes3D = false;
     PrepareFinalUpscaleNative3DInput(direct3DTex, direct3DCoverageTex, highRes3D);
 
-    RecordWholeSceneRenderTrace(WholeSceneRenderPath::FinalNativeUpscale, ystart, yend,
+    RecordWholeScenePresentation(WholeSceneRenderPath::FinalNativeUpscale, ystart, yend,
                                 highRes3D, false, highRes3D, direct3DTex,
                                 hybridFragmentationFallback);
 
     phaseStart = std::chrono::steady_clock::now();
-    RenderNativeExactFinal(ystart, yend, WholeSceneScaleDebugTint, direct3DTex, direct3DCoverageTex);
+    RenderNativeExactFinal(ystart, yend, WholeSceneScaleDebugTint, direct3DTex, direct3DCoverageTex,
+                           hybridFragmentationFallback && HasWindowedAffineFilterInput(ystart, yend));
     AddWholeSceneUpdateTiming(WholeSceneUpdateTiming.NativeExactFinal, ElapsedUS(phaseStart));
-    WholeSceneTrace.NativeExactFinalValid = true;
+    PreparedPresentation.NativeExactFinalValid = true;
     RecordWholeSceneNativeProductChunk(
         ystart, yend, WholeScenePlan.SelectedRepresentationProduct);
 }
 
 void GLRenderer2D::RenderScreenWholeSceneNativeExactFloor(int ystart, int yend)
 {
-    ResetWholeSceneRenderTrace();
+    BeginWholeScenePresentation();
 
     auto phaseStart = std::chrono::steady_clock::now();
     RenderNativePrepass(ystart, yend);
@@ -22814,7 +16562,7 @@ void GLRenderer2D::RenderScreenWholeSceneNativeExactFloor(int ystart, int yend)
     PrepareFinalUpscaleNative3DInput(direct3DTex,
                                      direct3DCoverageTex,
                                      highRes3D);
-    RecordWholeSceneRenderTrace(WholeSceneRenderPath::NativeExactFloor,
+    RecordWholeScenePresentation(WholeSceneRenderPath::NativeExactFloor,
                                 ystart,
                                 yend,
                                 highRes3D,
@@ -22830,7 +16578,7 @@ void GLRenderer2D::RenderScreenWholeSceneNativeExactFloor(int ystart, int yend)
                            direct3DCoverageTex);
     AddWholeSceneUpdateTiming(WholeSceneUpdateTiming.NativeExactFinal,
                               ElapsedUS(phaseStart));
-    WholeSceneTrace.NativeExactFinalValid = true;
+    PreparedPresentation.NativeExactFinalValid = true;
 
     glBindFramebuffer(GL_READ_FRAMEBUFFER, NativeExactFinalFB);
     glFramebufferTexture(GL_READ_FRAMEBUFFER,
@@ -22860,7 +16608,7 @@ void GLRenderer2D::RenderScreenWholeSceneNativeExactFloor(int ystart, int yend)
 
 void GLRenderer2D::RenderScreenWholeSceneOverlayOperator(int ystart, int yend)
 {
-    ResetWholeSceneRenderTrace();
+    BeginWholeScenePresentation();
     const WholeSceneOutputSelectorPlan& selector = WholeScenePlan.Selector;
 
     auto phaseStart = std::chrono::steady_clock::now();
@@ -22882,8 +16630,8 @@ void GLRenderer2D::RenderScreenWholeSceneOverlayOperator(int ystart, int yend)
             PoisonWholeSceneDebugTexture(NativeDirect3DSemanticsTex, 256, 192, WholeSceneDebugPoison.Native3DResolveAlpha);
             PoisonWholeSceneDebugTexture(NativeDirect3DCompositorTex, 256, 192, WholeSceneDebugPoison.Native3DResolveAlpha);
         }
-        WholeSceneTrace.Native3DResolveValid = true;
-        WholeSceneTrace.Native3DSemanticsValid = true;
+        PreparedPresentation.Native3DResolveValid = true;
+        PreparedPresentation.Native3DSemanticsValid = true;
         WholeSceneTrace.Native3DSource = WholeSceneNative3DSource::HighResResolved;
     }
     else
@@ -22913,15 +16661,36 @@ void GLRenderer2D::RenderScreenWholeSceneOverlayOperator(int ystart, int yend)
         }
     }
 
-    RecordWholeSceneRenderTrace(WholeScenePlan.SelectedPath, ystart, yend,
+    RecordWholeScenePresentation(WholeScenePlan.SelectedPath, ystart, yend,
                                 highRes3D, false, highRes3D, nativeDirect3DTex);
 
+    if (auto* shadow = LCDRouteShadow::Hybrid())
+    {
+        using H = HybridDemandShadow;
+        for (int y = ystart; y < yend; ++y)
+        {
+            auto& row = shadow->rows[GPU2D.Num][y];
+            row.checked |= H::Base | H::Foreground;
+            if (selector.RenderForegroundCandidate) row.offered |= H::Foreground;
+            if (selector.RenderForeground2DBase) row.offered |= H::Base;
+        }
+    }
     if (selector.RenderNativeFallback)
     {
+        const bool windowedFilter = selector.EffectiveConservativeHybrid && HasWindowedAffineFilterInput(ystart, yend);
         phaseStart = std::chrono::steady_clock::now();
-        RenderNativeExactFinal(ystart, yend);
+        RenderNativeExactFinal(ystart, yend, false, 0, 0, windowedFilter);
         AddWholeSceneUpdateTiming(WholeSceneUpdateTiming.NativeExactFinal, ElapsedUS(phaseStart));
-        WholeSceneTrace.NativeExactFinalValid = true;
+        PreparedPresentation.NativeExactFinalValid = true;
+
+        // Pure 2D backgrounds need no enhanced capture operand. Keep the
+        // complete pre-scaler image available even when blend writes split it
+        // into several compositor ranges.
+        if (!GPU2D.Num && GPU.CaptureEnable && selector.EffectiveConservativeHybrid &&
+            !windowedFilter && ystart == NativeBGCaptureEnd && ((DispCnt >> 16) & 3u) == 1 &&
+            !(DispCnt & 8u) && !(LayerEnable & 16u) && !VisibleBitmapBGLayerMask() &&
+            !WholeSceneScaleDebugTint && !WholeSceneDebugViewsActive.load(std::memory_order_relaxed))
+            NativeBGCaptureEnd = yend;
     }
 
     RecordWholeSceneNativeProductChunk(
@@ -22947,6 +16716,14 @@ void GLRenderer2D::RenderScreenWholeSceneOverlayOperator(int ystart, int yend)
 
         if (selector.RenderForegroundCandidate)
         {
+            UpdateCompositorConfig(ystart, yend);
+            const u64 revision = CompositorInputRevision(true, ystart, yend);
+            if (revision && revision == RetainedForegroundInput)
+            {
+                ++ForegroundReuseCount;
+                return;
+            }
+            RetainedForegroundInput = revision;
             auto phaseStart = std::chrono::steady_clock::now();
             glBindFramebuffer(GL_FRAMEBUFFER, ArtCNNOutputFB);
             glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, HybridForegroundTex, 0);
@@ -22957,7 +16734,7 @@ void GLRenderer2D::RenderScreenWholeSceneOverlayOperator(int ystart, int yend)
                                  false,
                                  WholeSceneScaleDebugTint,
                                  highResDirect3DTex,
-                                 0);
+                                 0, false, true);
             AddWholeSceneUpdateTiming(WholeSceneUpdateTiming.HybridForegroundCandidate, ElapsedUS(phaseStart));
         }
     }
@@ -22967,7 +16744,7 @@ void GLRenderer2D::RenderScreenWholeSceneOverlayOperator(int ystart, int yend)
 GLRenderer2D::PreparedCaptureBackedExecution
 GLRenderer2D::PrepareCaptureBackedHandoffExecution(int ystart, int yend)
 {
-    ResetWholeSceneRenderTrace();
+    BeginWholeScenePresentation();
 
     auto phaseStart = std::chrono::steady_clock::now();
     RenderNativePrepass(ystart, yend);
@@ -23004,8 +16781,44 @@ void GLRenderer2D::RenderScreenWholeSceneFinalizeFinalUpscaleFullFrame()
     const auto phaseStart = std::chrono::steady_clock::now();
     RenderNativeFinalUpscale(NativeExactFinalTex);
     AddWholeSceneUpdateTiming(WholeSceneUpdateTiming.FinalizerUpscale, ElapsedUS(phaseStart));
-    WholeSceneTrace.YStart = 0;
-    WholeSceneTrace.YEnd = 192;
+    PreparedPresentation.YStart = 0;
+    PreparedPresentation.YEnd = 192;
+}
+
+// The prepass excludes 3D. When both the bitmap and the backdrop are
+// second targets everywhere, the same 3D blend applies over either one.
+// A single scaled background then suffices, even at transparent edges.
+bool GLRenderer2D::CanCompositeDirect3DOverBitmap() const
+{
+    if (GPU2D.Num || !WholeScenePlan.Selector.OverlaySuppressedDirect3D ||
+        ScaleFactor <= 1 || WholeSceneScaleFinalUpscaleRender3DNative ||
+        WholeSceneScaleDebugTint || WholeSceneScaleOverlayLegacyUnderlay ||
+        ForcedBlank || !UnitEnabled || WholeSceneCurrentFramePartialComposites ||
+        NativeProducts.State().ChunkPasses != 1 || (DispCnt & 0xe000u))
+        return false;
+
+    const u32 bitmap = VisibleBitmapBGLayerMask();
+    if ((bitmap != (1u << 2) && bitmap != (1u << 3)) || LayerEnable != (1u | bitmap))
+        return false;
+
+    const int bg = bitmap == (1u << 2) ? 2 : 3;
+    const int otherBG = bg == 2 ? 3 : 2;
+    const u32 secondTargets = bitmap | (1u << 5); // bitmap and backdrop
+    for (const auto& row : ScanlineConfig.uScanline)
+    {
+        if (!row.HasDirect3D() || row.EnableOBJ || row.WinMask || row.BGMosaicEnable[0] ||
+            (row.WinRegs & (secondTargets | 1u)) != (secondTargets | 1u) ||
+            row.BGPrio[bg] >= 4 || row.BGPrio[0] >= row.BGPrio[bg] ||
+            row.BGPrio[1] < 4 || row.BGPrio[otherBG] < 4)
+            return false;
+
+        // Only BG0 as the first target, alpha mode, zero EVA/EVB. In
+        // particular, 0/16 is a different operation that hides opaque 3D.
+        if ((row.BlendCnt & 0xffu) != 0x41u || ((row.BlendCnt >> 8) & secondTargets) != secondTargets ||
+            row.BlendCoef[0] || row.BlendCoef[1])
+            return false;
+    }
+    return true;
 }
 
 void GLRenderer2D::RenderScreenWholeSceneFinalizeOverlayOperatorFullFrame(bool conservativeHybrid,
@@ -23014,15 +16827,40 @@ void GLRenderer2D::RenderScreenWholeSceneFinalizeOverlayOperatorFullFrame(bool c
 {
     const bool fullFrame = ystart == 0 && yend == 192;
     const GLuint highResDirect3DTex = Parent.OutputTex3D;
-    GLuint nativeDirect3DTex = static_cast<GLuint>(WholeSceneTrace.NativeStage3D);
+    GLuint nativeDirect3DTex = PreparedPresentation.NativeStage3D;
     if (nativeDirect3DTex == 0)
         nativeDirect3DTex = Parent.OutputTex3D;
 
+    const bool debugViews = WholeSceneDebugViewsActive.load(std::memory_order_relaxed);
+    if (fullFrame && !conservativeHybrid && highResDirect3DTex && !debugViews &&
+        CanCompositeDirect3DOverBitmap())
+    {
+        auto start = std::chrono::steady_clock::now();
+        RenderNativeFinalUpscaleToTexture(NativeTopColorTex, UpscaledExactFinalTex);
+        AddWholeSceneUpdateTiming(WholeSceneUpdateTiming.FinalizerUpscale, ElapsedUS(start));
+        start = std::chrono::steady_clock::now();
+        RenderOverlayComposite(UpscaledExactFinalTex, UpscaledExactFinalTex, highResDirect3DTex,
+            false, 0, 0, 0, 0, false, 0, 0, false, 0, ystart, yend, false, false, 0, 0, 0,
+            OverlayOperator::Direct3DOverBitmap);
+        AddWholeSceneUpdateTiming(WholeSceneUpdateTiming.FinalizerComposite, ElapsedUS(start));
+        PreparedPresentation.YStart = ystart;
+        PreparedPresentation.YEnd = yend;
+        return;
+    }
+    const bool liveHybrid = conservativeHybrid && !ForceHybridOverlayAssist();
+    // Keep both operands for partial finalizers. A later consumer can filter
+    // across the chunk boundary. Raw diagnostic surfaces also consume them.
+    const bool inspectRows = fullFrame && liveHybrid && !debugViews && !WholeSceneScaleDebugTint;
+    const bool mayUseDirect3D = !inspectRows || std::any_of(std::begin(ScanlineConfig.uScanline),
+        std::end(ScanlineConfig.uScanline), [](const auto& row) { return row.HasDirect3D(); });
+    const auto selectorPath = ChooseHybridSelectorPath(liveHybrid, mayUseDirect3D, WholeSceneScaleDebugTint);
+    const bool endpoints = selectorPath != HybridSelectorPath::NativeFallback;
+    const bool nativeFallback = conservativeHybrid && (debugViews || selectorPath != HybridSelectorPath::OverlayOperator);
     const bool useAccumulatedNativeHybridFallback =
-        conservativeHybrid &&
+        nativeFallback &&
         !(DispCnt & (1 << 3)) &&
-        WholeSceneTrace.NativeExactFinalValid &&
-        WholeSceneNativeChunkAccumulationPasses > 1;
+        PreparedPresentation.NativeExactFinalValid &&
+        (NativeProducts.State().ChunkPasses > 1 || WholeSceneBatchedBlend);
     if (useAccumulatedNativeHybridFallback)
     {
         auto phaseStart = std::chrono::steady_clock::now();
@@ -23030,36 +16868,53 @@ void GLRenderer2D::RenderScreenWholeSceneFinalizeOverlayOperatorFullFrame(bool c
         AddWholeSceneUpdateTiming(WholeSceneUpdateTiming.FinalizerUpscale, ElapsedUS(phaseStart));
     }
 
-    EnsureWholeSceneOverlayEndpoints(nativeDirect3DTex);
-
-    const bool useCompositorExactEndpoints = ShouldUseCompositorExactOverlayEndpoints();
-    const GLuint nativeDirect3DCoverageTex = WholeSceneTrace.Native3DResolveValid ? NativeDirect3DTex : 0;
-    WholeSceneTrace.OverlayEndpointFinalMode = useCompositorExactEndpoints
-        ? WholeSceneOverlayEndpointFinalMode::ExactCompositor
-        : WholeSceneOverlayEndpointFinalMode::MetadataResolve;
+    const auto endpointMode = ChooseWholeSceneOverlayEndpointFinalMode(
+        NativeProducts.State().ChunkPasses, WholeSceneCurrentFramePartialComposites, BlendCnt);
+    const bool useCompositorExactEndpoints =
+        endpointMode == WholeSceneOverlayEndpointFinalMode::ExactCompositor;
+    const GLuint nativeDirect3DCoverageTex = PreparedPresentation.Native3DResolveValid ? NativeDirect3DTex : 0;
+    WholeSceneTrace.OverlayEndpointFinalMode = endpoints ? endpointMode : WholeSceneOverlayEndpointFinalMode::None;
 
     auto phaseStart = std::chrono::steady_clock::now();
-    if (useCompositorExactEndpoints)
-        RenderNativeExactFinalToTexture(NativeExactFinalTex, ystart, yend, false, NativeOverlayBlack3DTex, nativeDirect3DCoverageTex);
-    else
-        RenderNativeResolvedExactFinalToTexture(NativeExactFinalTex, NativeOverlayBlack3DTex);
-    AddWholeSceneUpdateTiming(WholeSceneUpdateTiming.OverlayBlackExactFinal, ElapsedUS(phaseStart));
-    phaseStart = std::chrono::steady_clock::now();
-    if (useCompositorExactEndpoints)
-        RenderNativeExactFinalToTexture(NativeOutputTex, ystart, yend, false, NativeOverlayWhite3DTex, nativeDirect3DCoverageTex);
-    else
-        RenderNativeResolvedExactFinalToTexture(NativeOutputTex, NativeOverlayWhite3DTex);
-    AddWholeSceneUpdateTiming(WholeSceneUpdateTiming.OverlayWhiteExactFinal, ElapsedUS(phaseStart));
-    phaseStart = std::chrono::steady_clock::now();
-    if (useCompositorExactEndpoints)
-        RenderNativeExactFinalToTexture(NativeOverlayTrueFinalTex, ystart, yend, false, nativeDirect3DTex, nativeDirect3DCoverageTex);
-    else
-        RenderNativeResolvedExactFinalToTexture(NativeOverlayTrueFinalTex, nativeDirect3DTex);
-    AddWholeSceneUpdateTiming(WholeSceneUpdateTiming.OverlayTrueExactFinal, ElapsedUS(phaseStart));
-    WholeSceneTrace.NativeExactFinalValid = true;
-    WholeSceneTrace.OverlayTrueFinalValid = true;
+    if (endpoints)
+    {
+        EnsureWholeSceneOverlayEndpoints(nativeDirect3DTex);
+        phaseStart = std::chrono::steady_clock::now();
+        if (useCompositorExactEndpoints)
+            RenderNativeExactFinalToTexture(NativeExactFinalTex, ystart, yend, false, NativeOverlayBlack3DTex, nativeDirect3DCoverageTex);
+        else
+            RenderNativeResolvedExactFinalToTexture(NativeExactFinalTex, NativeOverlayBlack3DTex);
+        AddWholeSceneUpdateTiming(WholeSceneUpdateTiming.OverlayBlackExactFinal, ElapsedUS(phaseStart));
+        // Only the substituted 3D colour changes across these draws. The UBO and
+        // its physical row range (including bitmap-row offsets) remain bound.
+        EndpointScanlinesBound = true;
+        phaseStart = std::chrono::steady_clock::now();
+        if (useCompositorExactEndpoints)
+            RenderNativeExactFinalToTexture(NativeOutputTex, ystart, yend, false, NativeOverlayWhite3DTex, nativeDirect3DCoverageTex);
+        else
+            RenderNativeResolvedExactFinalToTexture(NativeOutputTex, NativeOverlayWhite3DTex);
+        AddWholeSceneUpdateTiming(WholeSceneUpdateTiming.OverlayWhiteExactFinal, ElapsedUS(phaseStart));
+    }
+    const bool needsTrueFallback = nativeFallback && !useAccumulatedNativeHybridFallback;
+    const bool drawTrueFinal = needsTrueFallback || debugViews;
+    const GLuint trueFinal = endpoints ? NativeOverlayTrueFinalTex : NativeExactFinalTex;
+    if (drawTrueFinal)
+    {
+        phaseStart = std::chrono::steady_clock::now();
+        const bool windowedAffineInput = needsTrueFallback && liveHybrid && !mayUseDirect3D &&
+            HasWindowedAffineFilterInput(ystart, yend);
+        if (useCompositorExactEndpoints || windowedAffineInput)
+            RenderNativeExactFinalToTexture(trueFinal, ystart, yend, false, nativeDirect3DTex, nativeDirect3DCoverageTex,
+                                           false, 0, 0, false, 0, 0, windowedAffineInput);
+        else
+            RenderNativeResolvedExactFinalToTexture(trueFinal, nativeDirect3DTex, nativeDirect3DCoverageTex);
+        AddWholeSceneUpdateTiming(WholeSceneUpdateTiming.OverlayTrueExactFinal, ElapsedUS(phaseStart));
+    }
+    EndpointScanlinesBound = false;
+    PreparedPresentation.NativeExactFinalValid = true;
+    WholeSceneTrace.OverlayTrueFinalValid = drawTrueFinal && endpoints;
 
-    if (fullFrame && WholeSceneDebugViewsActive.load(std::memory_order_relaxed))
+    if (fullFrame && debugViews)
     {
         RenderOverlayDebugTexture(NativeOverlayReconstructedTex, 256, 192,
                                   NativeExactFinalTex, NativeOutputTex,
@@ -23073,8 +16928,20 @@ void GLRenderer2D::RenderScreenWholeSceneFinalizeOverlayOperatorFullFrame(bool c
         WholeSceneDebugProducts.OverlayNative = true;
     }
 
+    if (auto* shadow = LCDRouteShadow::Hybrid())
+    {
+        using H = HybridDemandShadow;
+        for (int y = ystart; y < yend; ++y)
+        {
+            auto& row = shadow->rows[GPU2D.Num][y];
+            row.checked |= H::Black | H::White | H::Fallback;
+            if (endpoints) row.offered |= H::Black | H::White;
+            if (needsTrueFallback || useAccumulatedNativeHybridFallback) row.offered |= H::Fallback;
+        }
+    }
+
     const bool useHybridLegacyCandidate =
-        conservativeHybrid && CanUseWholeSceneHybridCleanLegacyCandidatePath();
+        endpoints && conservativeHybrid && CanUseWholeSceneHybridCleanLegacyCandidatePath();
     if (useHybridLegacyCandidate)
     {
         phaseStart = std::chrono::steady_clock::now();
@@ -23091,20 +16958,23 @@ void GLRenderer2D::RenderScreenWholeSceneFinalizeOverlayOperatorFullFrame(bool c
         AddWholeSceneUpdateTiming(WholeSceneUpdateTiming.HybridLegacyCandidate, ElapsedUS(phaseStart));
     }
 
-    phaseStart = std::chrono::steady_clock::now();
-    RenderNativeFinalUpscaleToTexture(NativeExactFinalTex, UpscaledExactFinalTex);
-    AddWholeSceneUpdateTiming(WholeSceneUpdateTiming.FinalizerUpscale, ElapsedUS(phaseStart));
-    phaseStart = std::chrono::steady_clock::now();
-    RenderNativeFinalUpscaleToTexture(NativeOutputTex, UpscaledCoverageTex);
-    AddWholeSceneUpdateTiming(WholeSceneUpdateTiming.FinalizerUpscale, ElapsedUS(phaseStart));
-    if (conservativeHybrid && !useAccumulatedNativeHybridFallback)
+    if (endpoints)
     {
         phaseStart = std::chrono::steady_clock::now();
-        RenderNativeFinalUpscaleToTexture(NativeOverlayTrueFinalTex, HybridNativeFallbackTex);
+        RenderNativeFinalUpscaleToTexture(NativeExactFinalTex, UpscaledExactFinalTex);
+        AddWholeSceneUpdateTiming(WholeSceneUpdateTiming.FinalizerUpscale, ElapsedUS(phaseStart));
+        phaseStart = std::chrono::steady_clock::now();
+        RenderNativeFinalUpscaleToTexture(NativeOutputTex, UpscaledCoverageTex);
+        AddWholeSceneUpdateTiming(WholeSceneUpdateTiming.FinalizerUpscale, ElapsedUS(phaseStart));
+    }
+    if (needsTrueFallback)
+    {
+        phaseStart = std::chrono::steady_clock::now();
+        RenderNativeFinalUpscaleToTexture(trueFinal, HybridNativeFallbackTex);
         AddWholeSceneUpdateTiming(WholeSceneUpdateTiming.FinalizerUpscale, ElapsedUS(phaseStart));
     }
 
-    if (fullFrame && WholeSceneDebugViewsActive.load(std::memory_order_relaxed))
+    if (fullFrame && debugViews)
     {
         RenderOverlayDebugTexture(UpscaledOverlayUnderlayWeightTex, ScreenW, ScreenH,
                                   UpscaledExactFinalTex, UpscaledCoverageTex,
@@ -23116,11 +16986,11 @@ void GLRenderer2D::RenderScreenWholeSceneFinalizeOverlayOperatorFullFrame(bool c
     }
 
     GLuint nativeRole3DTex = nativeDirect3DTex;
-    if (WholeSceneTrace.Native3DSemanticsValid)
+    if (PreparedPresentation.Native3DSemanticsValid)
         nativeRole3DTex = NativeDirect3DSemanticsTex;
     phaseStart = std::chrono::steady_clock::now();
-    RenderOverlayComposite(UpscaledExactFinalTex,
-                           UpscaledCoverageTex,
+    RenderOverlayComposite(endpoints ? UpscaledExactFinalTex : HybridNativeFallbackTex,
+                           endpoints ? UpscaledCoverageTex : HybridNativeFallbackTex,
                            highResDirect3DTex,
                            conservativeHybrid,
                            conservativeHybrid ? HybridForegroundTex : 0,
@@ -23135,7 +17005,7 @@ void GLRenderer2D::RenderScreenWholeSceneFinalizeOverlayOperatorFullFrame(bool c
                            ystart,
                            yend);
     AddWholeSceneUpdateTiming(WholeSceneUpdateTiming.FinalizerComposite, ElapsedUS(phaseStart));
-    if (fullFrame && conservativeHybrid && WholeSceneDebugViewsActive.load(std::memory_order_relaxed))
+    if (fullFrame && conservativeHybrid && debugViews)
     {
         phaseStart = std::chrono::steady_clock::now();
         RenderOverlayComposite(UpscaledExactFinalTex,
@@ -23211,68 +17081,69 @@ void GLRenderer2D::RenderScreenWholeSceneFinalizeOverlayOperatorFullFrame(bool c
         WholeSceneDebugProducts.HybridFinalSource = true;
     }
 
-    WholeSceneTrace.YStart = ystart;
-    WholeSceneTrace.YEnd = yend;
+    PreparedPresentation.YStart = ystart;
+    PreparedPresentation.YEnd = yend;
 }
 
 void GLRenderer2D::RenderScreenWholeSceneFinalizeFullFrame()
 {
     const auto start = std::chrono::steady_clock::now();
 
-    WholeSceneFullFrameFinalizerPasses++;
-    WholeSceneNativeProductsFrameComplete = AreWholeSceneNativeProductsComplete();
+    NativeProducts.RecordFinalizerPass();
     UpdateWholeSceneTraceFrameSplitState();
 
-    if (!WholeSceneNativeProductFinalizerPathSeen)
+    const auto& products = NativeProducts.State();
+    using Action = WholeSceneFrameFinalizationAction;
+    const auto finalization = ChooseWholeSceneFrameFinalization({
+        PreparedPresentation.Path,
+        products.FinalizerPathSeen,
+        NativeProducts.CanFinalize(),
+        products.PixelsComplete(),
+        products.IdentityComplete(),
+        CompositionMode() == RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale,
+        IsWholeSceneCaptureBackedHandoffGuardActive(),
+        WholeSceneFullFrameFinalizerUnsafeFrame,
+        WholeScenePlan.Selector.EffectiveConservativeHybrid,
+    });
+    if (finalization.Action == Action::None)
         return;
 
-    const bool allowCaptureBackedCadenceFinalize =
-        WholeSceneScaleMode == RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale &&
-        IsWholeSceneCaptureBackedHandoffGuardActive() &&
-        WholeSceneTrace.Path == WholeSceneRenderPath::ConservativeHybridUpscale &&
-        WholeSceneNativeProductsFrameComplete &&
-        WholeSceneNativeProductRowIdentityValid &&
-        WholeSceneNativeProductIdentityRows == 192 &&
-        WholeSceneNativeProductFrameIdentity != 0 &&
-        !WholeSceneFullFrameFinalizerUnsafeFrame;
-
-    if (!CanFinalizeWholeSceneNativeProducts() && !allowCaptureBackedCadenceFinalize)
+    if (finalization.Action == Action::IncompleteNativeProduct)
     {
-        WholeSceneCaptureBackedPlan capturePlan =
-            ChooseWholeSceneCaptureBackedPlan(LastLine, 192);
-        if (capturePlan.Stage == WholeSceneCaptureBackedPlanStage::AfterGeneralFallbacks)
+        const auto capturePlan = ChooseWholeSceneCaptureBackedPlan(LastLine, 192);
+        const auto fallback = ChooseWholeSceneIncompleteFinalization({
+            LastLine,
+            WholeSceneFullFrameFinalizerUnsafeFrame ||
+                IsWholeSceneCurrentFragmentationGuardActive(),
+        }, capturePlan);
+        if (fallback.Path != WholeSceneRenderPath::Current)
         {
             const SourceACaptureReplacementExecutionInput sourceAInput =
                 capturePlan.Kind ==
                         WholeSceneCaptureBackedPlanKind::SourceACaptureReplacement
-                    ? PrepareSourceACaptureReplacementExecutionInput(LastLine,
+                    ? PrepareSourceACaptureReplacementExecutionInput(fallback.YStart,
                                                                      192)
                     : SourceACaptureReplacementExecutionInput{};
             const CaptureEpochOverlayExecutionInput captureEpochInput =
                 capturePlan.Kind ==
                         WholeSceneCaptureBackedPlanKind::CaptureEpochOverlay
                     ? PrepareCaptureEpochOverlayExecutionInput(capturePlan,
-                                                               LastLine,
+                                                               fallback.YStart,
                                                                192)
                     : CaptureEpochOverlayExecutionInput{};
             const PreparedCaptureBackedExecution execution =
                 PrepareCaptureBackedExecution(capturePlan,
                                               sourceAInput,
                                               captureEpochInput,
-                                              LastLine,
+                                              fallback.YStart,
                                               192);
             ExecutePreparedCaptureBackedExecution(execution,
-                                                  LastLine,
+                                                  fallback.YStart,
                                                   192);
         }
         else
         {
-            const int currentStart = ChooseIncompleteFinalizerCurrentStart({
-                LastLine,
-                WholeSceneFullFrameFinalizerUnsafeFrame ||
-                    IsWholeSceneCurrentFragmentationGuardActive(),
-            });
-            RenderScreenCurrent(currentStart, 192, true,
+            RenderScreenCurrent(fallback.YStart, 192, true,
                                 WholeSceneCurrentPathReason::NativeProductFinalizerIncomplete);
         }
 
@@ -23283,26 +17154,10 @@ void GLRenderer2D::RenderScreenWholeSceneFinalizeFullFrame()
         return;
     }
 
-    switch (WholeSceneTrace.Path)
-    {
-    case WholeSceneRenderPath::FinalNativeUpscale:
+    if (finalization.Action == Action::FinalNativeUpscale)
         RenderScreenWholeSceneFinalizeFinalUpscaleFullFrame();
-        break;
-    case WholeSceneRenderPath::OverlayOperatorUpscale:
-        RenderScreenWholeSceneFinalizeOverlayOperatorFullFrame(false);
-        break;
-    case WholeSceneRenderPath::ConservativeHybridUpscale:
-        // The selected path records the requested whole-scene mode, while
-        // the selector records whether hybrid operands are actually valid
-        // for this presentation.  Active 3D can deliberately suppress the
-        // hybrid branch; in that case its candidate textures were not
-        // rendered and must not be sampled by the full-frame finalizer.
-        RenderScreenWholeSceneFinalizeOverlayOperatorFullFrame(
-            WholeScenePlan.Selector.EffectiveConservativeHybrid);
-        break;
-    default:
-        break;
-    }
+    else if (finalization.Action == Action::OverlayOperatorUpscale)
+        RenderScreenWholeSceneFinalizeOverlayOperatorFullFrame(finalization.UseHybridOperands);
 
     const DeferredScanlineStrictAffinePlan deferredStrictPlan =
         BuildDeferredScanlineStrictAffinePlan();
@@ -23353,29 +17208,12 @@ void GLRenderer2D::RenderScreenWholeSceneFinalizeFullFrame()
         deferredStrictPlan.LiveSourceGeneration;
     if (deferredStrictPlan.Assessment.Eligible)
     {
-        const WholeSceneOutputPlan outputPlan =
-            BuildDeferredScanlineStrictAffineOutputPlan(deferredStrictPlan);
+        auto outputPlan = BuildDeferredScanlineStrictAffineOutputPlan(deferredStrictPlan);
         if (outputPlan.Valid &&
-            outputPlan.SelectedPath ==
-                WholeSceneRenderPath::StrictAffineHighRes &&
-            outputPlan.ExecutionKind ==
-                WholeSceneOutputExecutionKind::SelectedRepresentation)
+            outputPlan.SelectedPath == WholeSceneRenderPath::StrictAffineHighRes &&
+            outputPlan.ExecutionKind == WholeSceneOutputExecutionKind::SelectedRepresentation)
         {
-            const WholeSceneOutputPlan previousPlan = WholeScenePlan;
-            WholeScenePlan = outputPlan;
-            if (RenderDeferredScanlineStrictAffine(deferredStrictPlan))
-            {
-                ObserveWholeSceneOutputPlanExecution(
-                    WholeScenePlan,
-                    WholeSceneExecutionTrace,
-                    WholeSceneTrace.Path,
-                    WholeSceneTrace.CurrentReason,
-                    WholeSceneOutputExecutionKind::SelectedRepresentation);
-            }
-            else
-            {
-                WholeScenePlan = previousPlan;
-            }
+            PromoteDeferredScanlineStrictAffine(std::move(outputPlan), deferredStrictPlan);
         }
     }
 
@@ -23388,78 +17226,93 @@ void GLRenderer2D::RenderScreenWholeSceneFinalizeFullFrame()
 WholeSceneOutputPlan GLRenderer2D::BuildDeferredScanlineStrictAffineOutputPlan(
     const DeferredScanlineStrictAffinePlan& deferredPlan) const
 {
-    WholeSceneOutputPlanInputs inputs = {};
-    inputs.YStart = 0;
-    inputs.YEnd = 192;
-    inputs.SelectPathFromFacts = true;
-    inputs.PathDecisionInputs.CanUseScalePath = true;
-    inputs.HasScaleDecision = true;
-    inputs.SelectScaleFromFacts = true;
-    inputs.ScaleCandidateInputs.StrictAffineHighResAvailable = true;
-    inputs.ScaleCandidateInputs.StrictAffineBlockReason =
-        StrictAffineHighResBlockReason::None;
-    inputs.ScaleCandidateInputs.ConservativeHybridMode = true;
-    inputs.ScaleCandidateInputs.FinalNativeAvailable = true;
-    inputs.ConsideredRepresentationMask =
-        WholeSceneOutputRepresentationBit(
-            WholeSceneOutputRepresentationKind::StrictAffineHighRes) |
-        WholeSceneOutputRepresentationBit(
-            WholeSceneOutputRepresentationKind::FinalNative);
-    inputs.OutputScale = ScaleFactor;
-    inputs.RequiredChannels = deferredPlan.RequiredChannels;
-    inputs.RepresentationSourceGeneration =
-        deferredPlan.Assessment.SourceGeneration;
-    inputs.RepresentationRowEpochIdentity =
-        BuildWholeSceneRowEpochIdentity(0, 192);
-    inputs.BlendCnt = BlendCnt;
-    inputs.EVA = EVA;
-    inputs.EVB = EVB;
-    inputs.EVY = EVY;
-    if (deferredPlan.OBJVisible)
-    {
-        for (int i = 0; i < NumSprites; i++)
-        {
-            const u32 mode = SpriteConfig.uOAM[i].OBJMode;
-            if (mode == 1)
-                inputs.SemiTransparentOBJModeMask |= 1u << 0;
-            else if (mode == 3)
-                inputs.SemiTransparentOBJModeMask |= 1u << 1;
-        }
-    }
-    inputs.MasterBrightness = GPU2D.Num
-        ? Parent.MasterBrightnessB
-        : Parent.MasterBrightnessA;
-    const u16 frameStartMasterBrightness = GPU2D.Num
-        ? Parent.FrameStartMasterBrightnessB
-        : Parent.FrameStartMasterBrightnessA;
-    if (frameStartMasterBrightness == inputs.MasterBrightness)
-    {
-        inputs.MasterBrightnessYStart = 0;
-        inputs.MasterBrightnessYEnd = 192;
-    }
-    inputs.CaptureCnt = Parent.CaptureCnt;
-    inputs.DisplayMode =
-        (DispCnt >> 16) & (GPU2D.Num ? 0x1u : 0x3u);
-    bool screenSwap = GPU.ScreenSwap;
-    if (!Parent.GetFinalPassScreenSwapForRange(0, 192, screenSwap))
-    {
-        inputs.PhysicalTarget = WholeScenePhysicalTarget::Mixed;
-    }
-    else
-    {
-        const bool finalBottom = GPU2D.Num == (screenSwap ? 1u : 0u);
-        inputs.PhysicalTarget = finalBottom
-            ? WholeScenePhysicalTarget::Bottom
-            : WholeScenePhysicalTarget::Top;
-    }
-    return ::melonDS::BuildWholeSceneOutputPlan(inputs);
+    auto frame = GatherWholeScenePlanRangeFacts(0, 192, deferredPlan.OBJVisible);
+    frame.RequiredChannels = deferredPlan.RequiredChannels;
+    frame.SourceGeneration = deferredPlan.Assessment.SourceGeneration;
+    frame.RowEpochIdentity = BuildWholeSceneRowEpochIdentity(0, 192);
+    return CoordinateDeferredStrictAffineOutput(frame);
 }
 
-bool GLRenderer2D::RenderDeferredScanlineStrictAffine(
+void GLRenderer2D::PromoteDeferredScanlineStrictAffine(
+    WholeSceneOutputPlan outputPlan,
     const DeferredScanlineStrictAffinePlan& deferredPlan)
 {
+    // Candidate draws use scratch textures. Only the final blit publishes
+    // pixels, so a rejected attempt can keep the previous presentation.
+    auto previousPlan = std::exchange(WholeScenePlan, std::move(outputPlan));
+    auto previousRecipes = std::move(WholeSceneRecipePreparation);
+    auto previousExecution = std::move(WholeSceneExecutionTrace);
+    auto previousOrderedAssessment = std::move(StrictAffineOrderedAssessment);
+    const auto previousPresentation = PreparedPresentation;
+    const auto previousTrace = WholeSceneTrace;
+    const auto previousDebugProducts = WholeSceneDebugProducts;
+    auto previousOBJProducts = std::move(OrdinaryOBJBandProducts);
+    const auto previousOBJPlanHash = OrdinaryOBJOperandPlanHash;
+    const bool previousOBJValid = OrdinaryOBJBandProductsValid;
+    const bool previousOBJScaledValid = OrdinaryOBJBandScaledProductsValid;
+    const bool previousOBJConsumed = OrdinaryOBJBandPresentationConsumed;
+    const auto previousRoles = SemanticAffineOBJRoles;
+    const auto previousVisibleBGs = StrictAffineVisibleBGMask;
+    const auto previousTransformedBGs = StrictAffineTransformedBGMask;
+    const auto previousIdentityBGs = StrictAffineIdentityEquivalentBGMask;
+    const bool previousAffineOBJ = StrictAffineHasAffineOBJ;
+    const bool previousGeometryDemand = StrictAffineHighResolutionGeometryRequired;
+
+    const auto failure = RenderDeferredScanlineStrictAffine(deferredPlan);
+    if (failure == DeferredStrictAffinePromotionFailure::None)
+    {
+        ObserveWholeSceneOutputPlanExecution(
+            WholeScenePlan, WholeSceneExecutionTrace, PreparedPresentation.Path,
+            WholeSceneTrace.CurrentReason, WholeSceneOutputExecutionKind::SelectedRepresentation);
+        return;
+    }
+
+    WholeScenePlan = std::move(previousPlan);
+    WholeSceneRecipePreparation = std::move(previousRecipes);
+    WholeSceneExecutionTrace = std::move(previousExecution);
+    StrictAffineOrderedAssessment = std::move(previousOrderedAssessment);
+    PreparedPresentation = previousPresentation;
+    WholeSceneTrace = previousTrace;
+    WholeSceneDebugProducts = previousDebugProducts;
+    OrdinaryOBJBandProducts = std::move(previousOBJProducts);
+    OrdinaryOBJOperandPlanHash = previousOBJPlanHash;
+    OrdinaryOBJBandProductsValid = previousOBJValid;
+    OrdinaryOBJBandScaledProductsValid = previousOBJScaledValid;
+    OrdinaryOBJBandPresentationConsumed = previousOBJConsumed;
+    SemanticAffineOBJRoles = previousRoles;
+    StrictAffineVisibleBGMask = previousVisibleBGs;
+    StrictAffineTransformedBGMask = previousTransformedBGs;
+    StrictAffineIdentityEquivalentBGMask = previousIdentityBGs;
+    StrictAffineHasAffineOBJ = previousAffineOBJ;
+    StrictAffineHighResolutionGeometryRequired = previousGeometryDemand;
+
+    WholeSceneTrace.DeferredPromotionFailure = failure;
+    if (failure == DeferredStrictAffinePromotionFailure::OrderedPresentation)
+        WholeSceneTrace.StrictAffineCandidateValid = false; // Candidate scratch was overwritten.
+}
+
+DeferredStrictAffinePromotionFailure GLRenderer2D::RenderDeferredScanlineStrictAffine(
+    const DeferredScanlineStrictAffinePlan& deferredPlan)
+{
+    using Failure = DeferredStrictAffinePromotionFailure;
     const StrictAffineSourceEnhancementDecision sourceEnhancement =
         CurrentStrictAffineSourceEnhancementDecision(true);
+    // The deferred finalizer has already published the completed-screen
+    // base. Never reconstruct its historical BG epochs from live textures.
+    if (PreparedPresentation.Path==WholeSceneRenderPath::ConservativeHybridUpscale &&
+        TryRenderLocalizedAffineSprites(0,192,sourceEnhancement,true,deferredPlan.Assessment.HistoricalSourceUsed))
+    {
+        WholeSceneRecipePreparation={};
+        WholeSceneExecutionTrace={};
+        WholeSceneTrace.StrictAffineSourceEnhancement=sourceEnhancement;
+        RecordWholeScenePresentation(WholeSceneRenderPath::StrictAffineHighRes,
+            0,192,true,false,false,Parent.OutputTex3D);
+        return Failure::None;
+    }
+    // The full-screen promotion below uses a single live sprite set.
+    // Keep the completed rows if that would move a late OAM write earlier.
+    if (deferredPlan.OBJVisible && (SpriteBandCount || SpriteBandsInvalid))
+        return Failure::HistoricalSources;
     const StrictAffineSourceEnhancementDecision ordinaryScaling =
         CurrentStrictAffineOrdinaryScalingDecision(true);
     const int sourceModelIndex = sourceEnhancement ==
@@ -23493,20 +17346,20 @@ bool GLRenderer2D::RenderDeferredScanlineStrictAffine(
         resolvedOrdinaryOBJRejectionMask =
             WholeSceneTrace.StrictAffineResolvedOBJRejectionMask;
         if (!resolvedOrdinaryOBJReady)
-            return false;
+            return Failure::ResolvedOrdinaryOBJ;
     }
 
     WholeSceneRecipePreparation = {};
     WholeSceneExecutionTrace = {};
-    const bool nativeExactFinalValid = WholeSceneTrace.NativeExactFinalValid;
+    const bool nativeExactFinalValid = PreparedPresentation.NativeExactFinalValid;
     StrictAffineVisibleBGMask = deferredPlan.AffineBGMask;
     StrictAffineTransformedBGMask = deferredPlan.AffineBGMask;
     StrictAffineIdentityEquivalentBGMask = 0;
     StrictAffineHasAffineOBJ = deferredPlan.HasAffineOBJ;
     StrictAffineHighResolutionGeometryRequired = true;
 
-    ResetWholeSceneRenderTrace();
-    WholeSceneTrace.NativeExactFinalValid = nativeExactFinalValid;
+    BeginWholeScenePresentation();
+    PreparedPresentation.NativeExactFinalValid = nativeExactFinalValid;
     WholeSceneTrace.StrictAffineDebugClass =
         StrictAffineDebugProductClass::ProductionEligible;
     WholeSceneTrace.DeferredScanlineStrictAffineEvaluated = true;
@@ -23565,14 +17418,6 @@ bool GLRenderer2D::RenderDeferredScanlineStrictAffine(
         deferredPlan.RequiresResolvedOrdinaryOBJ;
     WholeSceneTrace.StrictAffineDeferredOrdinaryOBJCandidateProductReady =
         resolvedOrdinaryOBJReady;
-    RecordWholeSceneRenderTrace(WholeSceneRenderPath::StrictAffineHighRes,
-                                0,
-                                192,
-                                true,
-                                false,
-                                false,
-                                Parent.OutputTex3D);
-
     WholeSceneTrace.StrictAffineSourceEnhancement = sourceEnhancement;
     const bool spline36 = sourceEnhancement ==
         StrictAffineSourceEnhancementDecision::Spline36Inline;
@@ -23584,7 +17429,7 @@ bool GLRenderer2D::RenderDeferredScanlineStrictAffine(
     const bool affineOBJSubpixel2x =
         WholeSceneScaleHybridStrictAffineOBJSubpixel2x &&
         (spline36 || cached);
-    const bool linearSupersampleCachedSource = cached && !xbrz;
+    const bool linearSupersampleCachedSource = cached && UseLinearCachedArtworkRGB(CachedArtworkPlacement::SpriteSupersample2x, xbrz);
     const u32 companionTextBGMask =
         WholeSceneScaleHybridStrictAffineTopTextBG
             ? deferredPlan.TextBGMask
@@ -23605,21 +17450,39 @@ bool GLRenderer2D::RenderDeferredScanlineStrictAffine(
         (spline36 ? companionTextBGMask : 0u);
     const u32 enhancedTextBGMask =
         compositorEnhancedBGMask & companionTextBGMask;
-    const u32 establishedTextCoverageMask =
-        xbrz
-            ? (enhancedTextBGMask & 0x3u)
-            : 0u;
-    const u32 reconstructedTextCandidateMask =
-        enhancedTextBGMask;
-    const u32 reconstructedTextCoverageMask =
-        establishedTextCoverageMask | reconstructedTextCandidateMask;
-    const u32 directionalTextBGMask =
-        enhancedTextBGMask & ~reconstructedTextCoverageMask;
-    const bool applyDeferredDirectionalTextBGAA =
-        WholeSceneScaleHybridStrictAffineMaskedOBJMLAA &&
-        directionalTextBGMask != 0;
-    WholeSceneTrace.StrictAffineDeferredTextBGAARequested =
-        applyDeferredDirectionalTextBGAA;
+
+    const bool historicalSourceUsed =
+        deferredPlan.Assessment.HistoricalSourceUsed;
+    if (historicalSourceUsed)
+    {
+        WholeSceneTrace.DeferredStrictAffineHistoricalEnhancedBGMask = 0;
+        if (DeferredStrictAffineHistoricalSourceEpochOverflow ||
+            deferredPlan.Assessment.HistoricalSourceEpochCount !=
+                DeferredStrictAffineHistoricalSourceEpochCount)
+        {
+            return Failure::HistoricalSources;
+        }
+        for (u32 epochIndex = 0;
+             epochIndex < DeferredStrictAffineHistoricalSourceEpochCount;
+             epochIndex++)
+        {
+            const auto& historicalEpoch =
+                DeferredStrictAffineHistoricalSourceEpochs[epochIndex];
+            if (!historicalEpoch.Valid ||
+                historicalEpoch.SpriteGeneration != SpriteSourceGeneration ||
+                historicalEpoch.SourceEnhancement != sourceEnhancement ||
+                historicalEpoch.SourceModelIndex != sourceModelIndex)
+            {
+                return Failure::HistoricalSources;
+            }
+        }
+    }
+
+    HistoricalTextBatch batch;
+    const bool packed = historicalSourceUsed &&
+        sourceEnhancement == StrictAffineSourceEnhancementDecision::ArtCNNCachedAffineSources &&
+        enhancedTextBGMask && enhancedTextBGMask == compositorEnhancedBGMask &&
+        PrepareHistoricalTextBatch(enhancedTextBGMask, sourceModelIndex, batch);
 
     bool enhancedOBJReady = false;
     if (cached && deferredPlan.OBJVisible)
@@ -23629,8 +17492,7 @@ bool GLRenderer2D::RenderDeferredScanlineStrictAffine(
             sourceModelIndex);
     }
 
-    // Source history is row-local, but the frame still owns one stable OAM
-    // epoch. Build the same semantic OBJ order used by the ordinary strict
+    // With stable OAM, build the same semantic OBJ order as the ordinary strict
     // executor and apply it after the historical/live BG rows have formed one
     // completed OBJ-free base.
     UpdateSemanticAffineOBJRoleContinuity();
@@ -23706,8 +17568,7 @@ bool GLRenderer2D::RenderDeferredScanlineStrictAffine(
         }
     }
 
-    // A scanline-split frame still owns one stable OAM/source epoch. Preserve
-    // the selected affine-OBJ presentation used by the ordinary strict
+    // Preserve the selected affine-OBJ presentation used by the ordinary strict
     // executor instead of silently dropping it while the deferred compositor
     // reconstructs per-row BG/effect state. The output-grid bilinear product
     // is the cheaper peer of the localized 2x product and uses the same
@@ -23806,47 +17667,25 @@ bool GLRenderer2D::RenderDeferredScanlineStrictAffine(
 
     const bool bilinearAffineBGPresentation =
         (spline36 || cached);
-    const bool historicalSourceUsed =
-        deferredPlan.Assessment.HistoricalSourceUsed;
-    if (historicalSourceUsed)
+    // All versions use one shader and the same frame state. Window, layer,
+    // and blend changes still come from the original per-scanline records.
+    const bool sharedUniforms = historicalSourceUsed && !deferredOrderedAffineOBJReady &&
+        !BitmapRowRendering && !EndpointScanlinesBound;
+    if (sharedUniforms)
     {
-        // Eligibility is now authoritative and current-source preparation
-        // identified the exact enhanced operands. Finish any missing historical
-        // operands from their frozen native textures before drawing this frame.
-        // Existing cache hits were already copied at the original boundary.
-        if (cached && !PrepareDeferredStrictAffineHistoricalEnhancedBGs(
-                compositorEnhancedBGMask, sourceEnhancement, sourceModelIndex)) return false;
-        WholeSceneTrace.DeferredStrictAffineHistoricalEnhancedBGMask = 0;
-        for (u32 i = 0; i < DeferredStrictAffineHistoricalSourceEpochCount; ++i)
-            WholeSceneTrace.DeferredStrictAffineHistoricalEnhancedBGMask |=
-                DeferredStrictAffineHistoricalSourceEpochs[i].EnhancedBGMask;
-        if (DeferredStrictAffineHistoricalSourceEpochOverflow ||
-            deferredPlan.Assessment.HistoricalSourceEpochCount !=
-                DeferredStrictAffineHistoricalSourceEpochCount)
+        if (packed)
         {
-            return false;
+            auto rows = ScanlineConfig;
+            const int start = DeferredStrictAffineHistoricalSourceEpochs[batch.First].YStart;
+            for (int j = 0; j < batch.Count; ++j)
+                rows.uScanline[start + j].BGOffset[batch.Layer][1] =
+                    j * HistoricalTextBatch::Strip + HistoricalTextBatch::Strip / 2;
+            glBindBuffer(GL_UNIFORM_BUFFER, ScanlineConfigUBO);
+            glBufferData(GL_UNIFORM_BUFFER, sizeof(rows), &rows, GL_STREAM_DRAW);
         }
-        for (u32 epochIndex = 0;
-             epochIndex < DeferredStrictAffineHistoricalSourceEpochCount;
-             epochIndex++)
-        {
-            const auto& historicalEpoch =
-                DeferredStrictAffineHistoricalSourceEpochs[epochIndex];
-            const u32 requiredHistoricalEnhancedMask =
-                cached
-                    ? (compositorEnhancedBGMask &
-                       historicalEpoch.NativeBGMask)
-                    : 0u;
-            if (!historicalEpoch.Valid ||
-                historicalEpoch.SpriteGeneration != SpriteSourceGeneration ||
-                historicalEpoch.SourceEnhancement != sourceEnhancement ||
-                historicalEpoch.SourceModelIndex != sourceModelIndex ||
-                (requiredHistoricalEnhancedMask &
-                 ~historicalEpoch.EnhancedBGMask) != 0)
-            {
-                return false;
-            }
-        }
+        else
+            UploadCompositorScanlines(0, 192);
+        UpdateCompositorConfig(0, 192);
     }
 
     auto renderBand = [&](int ystart,
@@ -23886,17 +17725,18 @@ bool GLRenderer2D::RenderDeferredScanlineStrictAffine(
                              false,
                              bilinearAffineBGPresentation,
                              0,
-                             reconstructedTextCoverageMask,
+                             enhancedTextBGMask,
                              deferredPresentationTex,
                              false,
                              0,
                              true,
-                             reconstructedTextCandidateMask,
+                             enhancedTextBGMask,
                              bgOverride,
                              bgMetaOverride,
                              enhancedBGOverride,
                              affineOBJOutputGridPresentationReady ||
-                                 affineOBJSubpixelPresentationPremultiplied);
+                                 affineOBJSubpixelPresentationPremultiplied,
+                             resolvedOrdinaryOBJReady && !deferredOrderedAffineOBJReady, enhancedOBJReady, sharedUniforms);
     };
 
     if (historicalSourceUsed)
@@ -23908,6 +17748,31 @@ bool GLRenderer2D::RenderDeferredScanlineStrictAffine(
         {
             const auto& historicalEpoch =
                 DeferredStrictAffineHistoricalSourceEpochs[epochIndex];
+            if (packed && sharedUniforms && epochIndex == batch.First)
+            {
+                GLuint color[4] {}, meta[4] {}, enhanced[4] {};
+                color[batch.Layer] = HistoricalTextStripTex[0];
+                meta[batch.Layer] = HistoricalTextStripTex[1];
+                enhanced[batch.Layer] =
+                    DeferredStrictAffineHistoricalEnhancedBGLayerTex[CachedHistoricalEpochs][batch.Layer];
+                liveYStart = historicalEpoch.YStart + batch.Count;
+                renderBand(historicalEpoch.YStart, liveYStart, color, meta, enhanced);
+                for (int j = 0; j < batch.Count; ++j)
+                    WholeSceneTrace.DeferredStrictAffineHistoricalEnhancedBGMask |=
+                        DeferredStrictAffineHistoricalSourceEpochs[epochIndex + j].NativeBGMask;
+                epochIndex += batch.Count - 1;
+                continue;
+            }
+            const int enhancedSlot = std::min(static_cast<int>(epochIndex), CachedHistoricalEpochs);
+            u32 scratchMask = 0;
+            u32& enhancedMask = epochIndex < CachedHistoricalEpochs
+                ? DeferredStrictAffineHistoricalSourceEpochs[epochIndex].EnhancedBGMask
+                : scratchMask;
+            if (cached && !PrepareDeferredStrictAffineHistoricalEnhancedBGs(
+                    epochIndex, enhancedSlot, enhancedMask, compositorEnhancedBGMask,
+                    sourceEnhancement, sourceModelIndex))
+                return Failure::HistoricalSources;
+            WholeSceneTrace.DeferredStrictAffineHistoricalEnhancedBGMask |= enhancedMask;
             GLuint historicalBGOverride[4] = {};
             GLuint historicalBGMetaOverride[4] = {};
             GLuint historicalEnhancedBGOverride[4] = {};
@@ -23923,11 +17788,11 @@ bool GLRenderer2D::RenderDeferredScanlineStrictAffine(
                         DeferredStrictAffineHistoricalBGLayerMetaTex
                             [epochIndex][layer];
                 }
-                if ((historicalEpoch.EnhancedBGMask & layerBit) != 0)
+                if ((enhancedMask & layerBit) != 0)
                 {
                     historicalEnhancedBGOverride[layer] =
                         DeferredStrictAffineHistoricalEnhancedBGLayerTex
-                            [epochIndex][layer];
+                            [enhancedSlot][layer];
                 }
             }
             renderBand(historicalEpoch.YStart,
@@ -23962,7 +17827,7 @@ bool GLRenderer2D::RenderDeferredScanlineStrictAffine(
                                               0,
                                               192))
         {
-            return false;
+            return Failure::OrderedPresentation;
         }
         WholeSceneExecutionTrace.StrictAffineProductAssessment.
             OrderedOperandsReady = true;
@@ -23984,38 +17849,15 @@ bool GLRenderer2D::RenderDeferredScanlineStrictAffine(
                       0, 0, ScreenW, ScreenH,
                       GL_COLOR_BUFFER_BIT, GL_NEAREST);
 
-    if (applyDeferredDirectionalTextBGAA)
-    {
-        // NativeTop/Second/Meta were accumulated with the actual per-row
-        // scanline history before deferred strict execution. Upscale only the
-        // semantic metadata, then apply the same thin owner-masked contour
-        // pass as the ordinary full-frame strict path. The completed strict
-        // RGB remains the source, so high-resolution affine BG placement is
-        // not replaced by a native whole-scene upscale.
-        RenderNativeMetaCoverage(0, 192);
-        RenderStrictAffineMaskedOBJMask(0, 192, directionalTextBGMask);
-        RenderStrictAffineMaskedOBJMLAA(0,
-                                        192,
-                                        OutputTex,
-                                        StrictAffineCandidateFB);
-
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, StrictAffineCandidateFB);
-        glReadBuffer(GL_COLOR_ATTACHMENT0);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, OutputFB);
-        glDrawBuffer(GL_COLOR_ATTACHMENT0);
-        glDisable(GL_DEPTH_TEST);
-        glDisable(GL_STENCIL_TEST);
-        glDisable(GL_BLEND);
-        glDisable(GL_SCISSOR_TEST);
-        glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-        glDepthMask(GL_FALSE);
-        glBlitFramebuffer(0, 0, ScreenW, ScreenH,
-                          0, 0, ScreenW, ScreenH,
-                          GL_COLOR_BUFFER_BIT, GL_NEAREST);
-        WholeSceneTrace.StrictAffineDeferredTextBGAAExecuted = true;
-    }
+    RecordWholeScenePresentation(WholeSceneRenderPath::StrictAffineHighRes,
+                                0,
+                                192,
+                                true,
+                                false,
+                                false,
+                                Parent.OutputTex3D);
     WholeSceneTrace.StrictAffineCandidateValid = true;
-    return true;
+    return Failure::None;
 }
 
 void GLRenderer2D::RenderScreenWholeScene(int ystart, int yend)
@@ -24066,17 +17908,12 @@ void GLRenderer2D::RenderScreenWholeScene(int ystart, int yend)
 
 void GLRenderer2D::ResetStrictAffineGeometryDemand()
 {
-    StrictAffineBGRoleValidMask = 0;
+    GeometryHistory = {};
     StrictAffineVisibleBGMask = 0;
     StrictAffineIdentityEquivalentBGMask = 0;
     StrictAffineTransformedBGMask = 0;
-    memset(StrictAffineIdentityStableFrames,
-           0,
-           sizeof(StrictAffineIdentityStableFrames));
     StrictAffineHasAffineOBJ = false;
     StrictAffineHighResolutionGeometryRequired = true;
-    for (auto& key : StrictAffineBGRoleKeys)
-        key = {};
 }
 
 bool GLRenderer2D::IsStrictAffineBGIdentityEquivalentForRange(
@@ -24094,13 +17931,11 @@ bool GLRenderer2D::IsStrictAffineBGIdentityEquivalentForRange(
     for (int y = ystart; y < yend; y++)
     {
         const auto& scanline = ScanlineConfig.uScanline[y];
-        if (static_cast<s16>(scanline.BGRotscale[rotIndex][0]) != 0x100 ||
-            static_cast<s16>(scanline.BGRotscale[rotIndex][1]) != 0 ||
-            static_cast<s16>(scanline.BGRotscale[rotIndex][2]) != 0 ||
-            static_cast<s16>(scanline.BGRotscale[rotIndex][3]) != 0x100 ||
-            (scanline.BGOffset[layer][0] & 0xFF) != 0 ||
-            (scanline.BGOffset[layer][1] & 0xFF) != 0 ||
-            scanline.BGMosaicEnable[layer] != 0)
+        const auto& matrix = scanline.BGRotscale[rotIndex];
+        if (!IsIdentityAffineScanline(static_cast<s16>(matrix[0]), static_cast<s16>(matrix[1]),
+                                      static_cast<s16>(matrix[2]), static_cast<s16>(matrix[3]),
+                                      scanline.BGOffset[layer][0], scanline.BGOffset[layer][1],
+                                      scanline.BGMosaicEnable[layer] != 0))
         {
             return false;
         }
@@ -24114,98 +17949,42 @@ void GLRenderer2D::UpdateStrictAffineGeometryDemand(int ystart, int yend)
     if (ystart != 0 || yend != 192)
         return;
 
-    u32 visibleAffineBGMask = 0;
-    u32 identityEquivalentBGMask = 0;
-    u32 settledIdentityBGMask = 0;
-    u32 previousTransformedBGMask = StrictAffineTransformedBGMask;
-    constexpr u8 IdentitySettleFrames = 4;
-
-    for (int layer = 0; layer < 4; layer++)
+    StrictAffineFrameGeometry frame;
+    for (int layer = 2; layer < 4; ++layer)
     {
-        const u32 layerBit = 1u << layer;
-        if ((LayerEnable & layerBit) == 0)
-            continue;
-
+        const u32 bit = 1u << layer;
         const auto& cfg = LayerConfig.uBGConfig[layer];
-        if (cfg.Type != 2 && cfg.Type != 3)
+        if (!(LayerEnable & bit) || !IsAffineBGSource(cfg.Type))
             continue;
-
-        visibleAffineBGMask |= layerBit;
-        StrictAffineBGRoleKey role = {};
-        role.Size[0] = cfg.Size[0];
-        role.Size[1] = cfg.Size[1];
-        role.Type = cfg.Type;
-        role.PalOffset = cfg.PalOffset;
-        role.TileOffset = cfg.TileOffset;
-        role.MapOffset = cfg.MapOffset;
-        role.Clamp = cfg.Clamp;
-
-        if ((StrictAffineBGRoleValidMask & layerBit) == 0 ||
-            !(StrictAffineBGRoleKeys[layer] == role))
-        {
-            // A disabled or structurally repurposed BG starts a new lifetime.
-            previousTransformedBGMask &= ~layerBit;
-            StrictAffineIdentityStableFrames[layer] = 0;
-            StrictAffineBGRoleKeys[layer] = role;
-        }
-        StrictAffineBGRoleValidMask |= layerBit;
-
-        if (IsStrictAffineBGIdentityEquivalentForRange(layer, ystart, yend))
-        {
-            identityEquivalentBGMask |= layerBit;
-            if ((previousTransformedBGMask & layerBit) != 0)
-            {
-                StrictAffineIdentityStableFrames[layer] = std::min<u8>(
-                    IdentitySettleFrames,
-                    StrictAffineIdentityStableFrames[layer] + 1);
-                if (StrictAffineIdentityStableFrames[layer] >=
-                    IdentitySettleFrames)
-                {
-                    settledIdentityBGMask |= layerBit;
-                }
-            }
-        }
-        else
-        {
-            StrictAffineIdentityStableFrames[layer] = 0;
-        }
+        const bool identity = IsStrictAffineBGIdentityEquivalentForRange(layer, ystart, yend);
+        // Keep the ordinary native scaling and movie routes for untransformed bitmaps.
+        if (cfg.Type >= 4 && identity)
+            continue;
+        frame.VisibleBGs |= bit;
+        frame.Roles[layer - 2] = {cfg.Size[0], cfg.Size[1], cfg.Type, cfg.PalOffset,
+                                  cfg.TileOffset, cfg.MapOffset, cfg.Clamp};
+        if (!identity)
+            frame.TransformedBGs |= bit;
     }
 
-    StrictAffineBGRoleValidMask &= visibleAffineBGMask;
-    for (int layer = 0; layer < 4; layer++)
-    {
-        if ((visibleAffineBGMask & (1u << layer)) == 0)
-            StrictAffineIdentityStableFrames[layer] = 0;
-    }
-
-    bool hasAffineOBJ = false;
     if ((LayerEnable & (1u << 4)) != 0 && OBJEnable && NumSprites > 0)
     {
         for (int sprite = 0; sprite < NumSprites; sprite++)
         {
             if (SpriteConfig.uOAM[sprite].Rotscale != static_cast<u32>(-1))
             {
-                hasAffineOBJ = true;
+                frame.HasAffineOBJ = true;
                 break;
             }
         }
     }
 
-    StrictAffineGeometryDemandInputs inputs = {};
-    inputs.VisibleAffineBGMask = visibleAffineBGMask;
-    inputs.IdentityEquivalentAffineBGMask = identityEquivalentBGMask;
-    inputs.PreviousTransformedAffineBGMask = previousTransformedBGMask;
-    inputs.SettledIdentityAffineBGMask = settledIdentityBGMask;
-    inputs.HasAffineOBJ = hasAffineOBJ;
-    const StrictAffineGeometryDemandResult result =
-        ::melonDS::UpdateStrictAffineGeometryDemand(inputs);
-
-    StrictAffineVisibleBGMask = visibleAffineBGMask;
-    StrictAffineIdentityEquivalentBGMask = identityEquivalentBGMask;
+    const auto result = GeometryHistory.Update(frame, StrictAffineTransformedBGMask);
+    StrictAffineVisibleBGMask = frame.VisibleBGs;
+    StrictAffineIdentityEquivalentBGMask = frame.VisibleBGs & ~frame.TransformedBGs;
     StrictAffineTransformedBGMask = result.TransformedAffineBGMask;
-    StrictAffineHasAffineOBJ = hasAffineOBJ;
-    StrictAffineHighResolutionGeometryRequired =
-        result.HighResolutionGeometryRequired;
+    StrictAffineHasAffineOBJ = frame.HasAffineOBJ;
+    StrictAffineHighResolutionGeometryRequired = result.HighResolutionGeometryRequired;
 }
 
 StrictAffineHighResEligibilityInputs
@@ -24217,7 +17996,7 @@ GLRenderer2D::BuildStrictAffineHighResEligibilityInputs(
     StrictAffineHighResEligibilityInputs inputs = {};
     inputs.FeatureEnabled = WholeSceneScaleHybridStrictAffineHighRes;
     inputs.ConservativeHybridMode =
-        WholeSceneScaleMode ==
+        CompositionMode() ==
         RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale;
     inputs.ScalePathAvailable = CanUseWholeSceneScalePath();
     inputs.OutputScale = ScaleFactor;
@@ -24245,6 +18024,9 @@ GLRenderer2D::BuildStrictAffineHighResEligibilityInputs(
             inputs.TiledAffineBGMask |= 1u << layer;
         else if (type == 3)
             inputs.ExtendedTiledAffineBGMask |= 1u << layer;
+        else if ((type == 4 || type == 5) && (StrictAffineVisibleBGMask & (1u << layer)) &&
+                 ystart == 0 && yend == 192 && !JoinedTextBGRows && !BitmapRowEnd)
+            inputs.BitmapAffineBGMask |= 1u << layer;
         else if (type <= 1)
             inputs.TextTiledBGMask |= 1u << layer;
         else if (type == 6)
@@ -24258,6 +18040,8 @@ GLRenderer2D::BuildStrictAffineHighResEligibilityInputs(
     inputs.ColorEffectMode = (BlendCnt >> 6) & 0x3u;
     inputs.ColorEffectFactor = std::min<u32>(EVY, 16u);
     inputs.AlphaBlendOrdinaryOBJPrioritySafe = true;
+    u32 blendBGRowPriorities=0;
+    for(u32 bg=0;bg<4;++bg)blendBGRowPriorities|=(BGCnt[bg]&3u)<<(bg*2u);
     if ((inputs.VisibleLayerMask & (1u << 4)) != 0)
     {
         const u32 visibleTarget1BGs =
@@ -24300,22 +18084,80 @@ GLRenderer2D::BuildStrictAffineHighResEligibilityInputs(
             }
 
             inputs.HasOrdinaryOBJ = true;
-            for (int bg = 0; bg < 4; bg++)
-            {
-                if ((visibleTarget1BGs & (1u << bg)) == 0)
-                    continue;
-
-                // At equal DS priority OBJ is evaluated after BG and wins.
-                // A numerically larger OBJ priority could instead sit below
-                // the target-1 BG, which the affine-only OBJ candidate does
-                // not yet model as an alpha-blend operand.
-                if (source.BGPrio > (BGCnt[bg] & 0x3u))
-                    inputs.AlphaBlendOrdinaryOBJPrioritySafe = false;
-            }
+            if(!OBJColorPrioritiesAboveBGs(1u<<source.BGPrio,visibleTarget1BGs,blendBGRowPriorities))
+                inputs.AlphaBlendOrdinaryOBJPrioritySafe=false;
         }
     }
 
+    // A single background and the backdrop are sufficient to resolve
+    // forced OBJ alpha without flattening another participant into them.
+    const u32 backgrounds = inputs.VisibleLayerMask & 0xFu;
+    inputs.OrderedAffineOBJMaterialAvailable =
+        backgrounds && !(backgrounds & (backgrounds - 1)) &&
+        (backgrounds & inputs.AlphaBlendTarget2Mask) &&
+        (inputs.TextTiledBGMask == backgrounds ||
+         (inputs.Direct3DLayerMask == backgrounds && Parent.OutputTex3D != 0)) &&
+        inputs.ColorEffectMode == 0 && !GPU.CaptureEnable;
     inputs.RequiredChannels = requiredChannels;
+    const bool live = inputs.Direct3DLayerMask == 1 && !GPU2D.Num && Parent.OutputTex3D;
+    if ((GPU2D.Num || !GPU.CaptureEnable) &&
+        ((DispCnt & 0xe000u) || (live && !(inputs.VisibleLayerMask & 16u))) &&
+        !inputs.HasBitmapAffineOBJ && !inputs.HasSemiTransparentAffineOBJ &&
+        !inputs.HasUnsupportedSemiTransparentOBJ)
+    {
+        const bool window = (requiredChannels & static_cast<u64>(WholeSceneOutputChannel::OBJWindow)) != 0;
+        bool color = (inputs.VisibleLayerMask & 16u) && (!window ||
+            std::any_of(SpriteConfig.uOAM, SpriteConfig.uOAM + NumSprites,
+                [](const auto& obj) { return obj.OBJMode != 2; }));
+        if (inputs.HasOrdinaryOBJ)
+        {
+            if (!window || live || (DispCnt & 0x6000u) ||
+                AffineAlpha == RendererSettings::AffineAlphaReconstruction::NativeMask ||
+                !std::all_of(ScanlineConfig.uScanline + ystart, ScanlineConfig.uScanline + yend,
+                    [&](const auto& row) {
+                        return CanFilterOBJWindow(DispCnt, backgrounds, row.WinRegs, row.BlendCnt);
+                    }))
+                return inputs;
+            for (int n = 0; n < NumSprites; ++n)
+            {
+                const auto& obj = SpriteConfig.uOAM[n];
+                if (obj.Mosaic || obj.Type >= 2) return inputs;
+                if (obj.OBJMode == 2) continue;
+                if (obj.OBJMode != 0 || obj.Rotscale != static_cast<u32>(-1)) return inputs;
+                for (int j = 0; j < NumSprites; ++j)
+                {
+                    const auto& mask = SpriteConfig.uOAM[j];
+                    if (mask.OBJMode != 2) continue;
+                    auto separate = [&](int k) {
+                        return SeparateWindowSpans(obj.Position[k], obj.Position[k] + obj.BoundSize[k],
+                            mask.Position[k], mask.Position[k] + mask.BoundSize[k]);
+                    };
+                    if (!separate(0) && !separate(1)) return inputs;
+                }
+            }
+            color = false;
+        }
+        const u32 affine = inputs.TiledAffineBGMask | inputs.ExtendedTiledAffineBGMask |
+            (live ? 0u : inputs.BitmapAffineBGMask);
+        inputs.OrderedAffineStack = SupportsAffineLayerStack(backgrounds, affine, inputs.TextTiledBGMask,
+            live, DispCnt & 0x6000u, window, color);
+        if (inputs.OrderedAffineStack && affine && !live)
+        {
+            const int bg = (affine & 4u) ? 2 : 3;
+            for (int line = ystart + 1; line < yend; ++line)
+            {
+                const auto& before = ScanlineConfig.uScanline[line-1];
+                const auto& from = before.BGOffset[bg];
+                const auto& to = ScanlineConfig.uScanline[line].BGOffset[bg];
+                const auto& m = before.BGRotscale[bg-2];
+                if (DiscontinuousWindowStep(from[0], from[1], to[0], to[1], m[1], m[3]))
+                {
+                    inputs.OrderedAffineStack = false;
+                    break;
+                }
+            }
+        }
+    }
     return inputs;
 }
 
@@ -24326,9 +18168,8 @@ WholeSceneScaleCandidateInputs GLRenderer2D::BuildWholeSceneScaleCandidateInputs
     u64 requiredChannels) const
 {
     WholeSceneScaleCandidateInputs inputs = {};
-    const bool canUseScalePath = CanUseWholeSceneScalePath();
     inputs.ConservativeHybridMode =
-        WholeSceneScaleMode ==
+        CompositionMode() ==
         RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale;
     inputs.HighResCompositorAvailable = CanUseWholeSceneHighResPath();
     const StrictAffineHighResEligibilityInputs strictAffineInputs =
@@ -24338,18 +18179,36 @@ WholeSceneScaleCandidateInputs GLRenderer2D::BuildWholeSceneScaleCandidateInputs
             requiredChannels);
     inputs.StrictAffineBlockReason =
         ChooseStrictAffineHighResBlockReason(strictAffineInputs);
+    // Batching must not turn a split frame into a draw using only the
+    // last sprite table. The deferred finalizer can replay OAM bands for
+    // local patches and otherwise keeps the completed sprite rows.
+    const bool joinedSpriteBands = JoinedTextBGRows && OBJEnable && (LayerEnable & 16u) &&
+        (SpriteBandCount || SpriteBandsInvalid);
+    if ((WholeSceneBatchedBlend || joinedSpriteBands) &&
+        (inputs.StrictAffineBlockReason == StrictAffineHighResBlockReason::None ||
+         inputs.StrictAffineBlockReason == StrictAffineHighResBlockReason::HighResolutionGeometryNotRequired))
+        inputs.StrictAffineBlockReason = StrictAffineHighResBlockReason::IncompleteRange;
     inputs.StrictAffineHighResAvailable =
         inputs.StrictAffineBlockReason == StrictAffineHighResBlockReason::None;
+    // Identity geometry says nothing about the resolution of the source.
+    // A retained full-resolution capture must not enter the native scaler.
+    const bool mixedCapture = inputs.ConservativeHybridMode &&
+        CanUseWholeSceneMixedSourceACaptureBGPath();
+    const bool mixedMainCapture = mixedCapture && !GPU2D.Num && ystart == 0 && yend == 192;
+    if (mixedMainCapture)
+    {
+        const auto mask = VisibleSourceAOnlyFullDisplayCaptureBGLayerMask();
+        inputs.SourceACaptureWindowMask = mask == 4u || mask == 8u;
+    }
     inputs.IdentityEquivalentAffineWholeSceneAvailable =
+        !mixedMainCapture &&
         inputs.StrictAffineBlockReason ==
             StrictAffineHighResBlockReason::
                 HighResolutionGeometryNotRequired &&
         StrictAffineVisibleBGMask != 0 &&
         StrictAffineVisibleBGMask == StrictAffineIdentityEquivalentBGMask;
     inputs.SourceACaptureReplacementAvailable =
-        canUseScalePath &&
-        ((inputs.ConservativeHybridMode &&
-          CanUseWholeSceneMixedSourceACaptureBGPath()) ||
+        (mixedCapture ||
          CanUseWholeSceneMixedCaptureBackedOBJOverlayPath() ||
          CanUseWholeSceneCaptureOnlyHighResPath(ystart, yend));
     inputs.OverlayOperatorAvailable = CanUseWholeSceneOverlayOperatorPath();
@@ -24407,16 +18266,12 @@ GLRenderer2D::WholeSceneCaptureBackedPlan GLRenderer2D::ChooseWholeSceneCaptureB
         currentInputs.CaptureRequestConsumesCurrentComposite =
             !GPU2D.Num &&
             (captureRequest & (1u << 31)) &&
-            Parent.IsSourceAOnlyFullDisplayCapture(captureRequest);
+            DisplayCaptureLayout::IsFullCompositeAOnly(captureRequest);
         currentInputs.CaptureRequestBank = (captureRequest >> 16) & 0x3u;
         const CaptureEpochOverlayCurrentPlan currentPlan =
             MakeCaptureEpochOverlayCurrentPlan(currentInputs);
 
-        const u32 captureMode = (captureRequest >> 29) & 0x3u;
-        const u32 captureEVB =
-            std::min<u32>((captureRequest >> 8) & 0x1Fu, 16u);
-        const bool captureUsesSourceB =
-            captureMode == 1 || (captureMode == 2 && captureEVB > 0);
+        const bool captureUsesSourceB = DisplayCaptureLayout::DecodeSources(captureRequest).UsesB();
         const bool captureConsumesSelectedPresentation =
             GPU.CaptureEnable &&
             (captureRequest & (1u << 31)) &&
@@ -24494,8 +18349,8 @@ WholeScenePathDecisionInputs GLRenderer2D::BuildWholeScenePathDecisionInputs(
     const bool rowOwnedDeferredFinalizer =
         CanUseWholeSceneRowOwnedDeferredFinalizerPath() &&
         CanDeferWholeSceneNativeProductEpoch(
-            WholeSceneNativeProductEpochValid,
-            WholeSceneNativeProductEpochInvalidReason);
+            NativeProducts.State().EpochValid,
+            NativeProducts.State().EpochInvalidReason);
     inputs.CurrentFallbackAvailable =
         inputs.CanUseScalePath &&
         ((WholeSceneFullFrameFinalizerUnsafeFrame &&
@@ -24507,51 +18362,6 @@ WholeScenePathDecisionInputs GLRenderer2D::BuildWholeScenePathDecisionInputs(
         IsWholeSceneHybridPresentationGuardActive(ystart, yend);
     inputs.SplitLegacyFallbackAvailable = CanUseWholeSceneSplitLegacyFallbackPath();
     return inputs;
-}
-
-u32 GLRenderer2D::BuildWholeSceneConsideredRepresentationMask(
-    const WholeSceneCaptureBackedPlan& pathCapturePlan,
-    const WholeSceneCaptureBackedPlan& scaleCapturePlan,
-    bool strictAffineAvailable) const
-{
-    u32 mask = WholeSceneOutputRepresentationBit(
-        WholeSceneOutputRepresentationKind::Current);
-    auto addPath = [&](WholeSceneRenderPath path)
-    {
-        mask |= WholeSceneOutputRepresentationBit(
-            WholeSceneOutputRepresentationForPath(path));
-    };
-    auto addCapturePlan = [&](const WholeSceneCaptureBackedPlan& plan)
-    {
-        addPath(WholeSceneRenderPathForCaptureBackedPlanKind(plan.Kind));
-    };
-
-    if (CanUseWholeSceneScalePath())
-        addPath(WholeSceneRenderPath::LegacyNativeUpscale);
-    if (CanUseWholeSceneHighResPath())
-        addPath(WholeSceneRenderPath::HighResCompositor);
-    if (strictAffineAvailable)
-        addPath(WholeSceneRenderPath::StrictAffineHighRes);
-    // The exact native compositor product is a producible later-stage
-    // candidate for every ordinary whole-scene scale path, not only when the
-    // user selected Final Native Upscale as the initial preference.
-    if (CanUseWholeSceneScalePath())
-        addPath(WholeSceneRenderPath::FinalNativeUpscale);
-    if (CanUseWholeSceneOverlayOperatorPath())
-    {
-        addPath(WholeSceneScaleMode == RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale
-            ? WholeSceneRenderPath::ConservativeHybridUpscale
-            : WholeSceneRenderPath::OverlayOperatorUpscale);
-    }
-    if (CanUsePhysicalFinalPostprocessNativeInputPath())
-        addPath(WholeSceneRenderPath::PhysicalFinalPostprocessInput);
-    if (CanUseWholeSceneNativeExactFloorPath())
-        addPath(WholeSceneRenderPath::NativeExactFloor);
-
-    addCapturePlan(pathCapturePlan);
-    addCapturePlan(scaleCapturePlan);
-
-    return mask;
 }
 
 bool GLRenderer2D::HasActiveOBJWindowParticipant() const
@@ -24573,110 +18383,48 @@ bool GLRenderer2D::HasActiveOBJWindowParticipant() const
 
 u64 GLRenderer2D::BuildWholeSceneRequiredChannelMask(int ystart, int yend) const
 {
-    auto channel = [](WholeSceneOutputChannel value)
-    {
-        return static_cast<u64>(value);
-    };
+    WholeSceneRequiredChannelFacts facts;
+    facts.YStart = ystart;
+    facts.YEnd = yend;
+    facts.MainEngine = GPU2D.Num == 0;
+    facts.CaptureEnabled = GPU.CaptureEnable;
+    facts.CaptureCnt = Parent.CaptureCnt;
+    facts.DisplayMode = (DispCnt >> 16) & (facts.MainEngine ? 0x3u : 0x1u);
+    facts.WindowsEnabled = (DispCnt & ((1u << 13) | (1u << 14))) != 0;
+    facts.ActiveOBJWindow = HasActiveOBJWindowParticipant();
+    facts.BlendCnt = BlendCnt;
+    facts.EVY = EVY;
+    facts.MasterBrightness = facts.MainEngine
+        ? Parent.MasterBrightnessA : Parent.MasterBrightnessB;
 
-    u64 required = 0;
-    u32 participantCount = 0;
-    bool paletteSource = false;
-    bool mosaicActive = false;
-
+    using BG = WholeSceneBackgroundGeometry;
     for (int layer = 0; layer < 4; layer++)
     {
         if ((LayerEnable & (1u << layer)) == 0)
             continue;
 
-        participantCount++;
         const u32 type = LayerConfig.uBGConfig[layer].Type;
-        if (type == 6)
-            required |= channel(WholeSceneOutputChannel::Direct3D);
-        else if (type <= 1)
-        {
-            required |= channel(WholeSceneOutputChannel::TextBGGeometry);
-            paletteSource = true;
-        }
-        else
-        {
-            required |= channel(WholeSceneOutputChannel::AffineBGGeometry);
-            if (type <= 4)
-                paletteSource = true;
-        }
-
-        mosaicActive = mosaicActive ||
-            ((BGCnt[layer] & (1u << 6)) != 0 && GPU2D.BGMosaicSize[0] > 0);
+        auto& background = facts.Backgrounds[layer];
+        background.Geometry = type == 6 ? BG::Direct3D
+            : (type <= 1 ? BG::Text : BG::Affine);
+        background.Paletted = type <= 4;
+        background.Mosaic = (BGCnt[layer] & (1u << 6)) != 0 &&
+            GPU2D.BGMosaicSize[0] > 0;
     }
 
-    if ((LayerEnable & (1u << 4)) && OBJEnable && NumSprites > 0)
+    facts.OBJVisible = (LayerEnable & (1u << 4)) && OBJEnable && NumSprites > 0;
+    if (facts.OBJVisible)
     {
-        required |= channel(WholeSceneOutputChannel::OBJGeometry);
-        participantCount++;
-
+        facts.OBJMosaic = SpriteUseMosaic;
         for (int i = 0; i < NumSprites; i++)
         {
             const auto& sprite = SpriteConfig.uOAM[i];
-            if (sprite.Rotscale != static_cast<u32>(-1))
-                required |= channel(WholeSceneOutputChannel::AffineOBJGeometry);
-            if (sprite.OBJMode == 1 || sprite.OBJMode == 3)
-                required |= channel(WholeSceneOutputChannel::SemiTransparentOBJ);
-            if (sprite.Type <= 1)
-                paletteSource = true;
+            facts.AffineOBJ |= sprite.Rotscale != static_cast<u32>(-1);
+            facts.SemiTransparentOBJ |= sprite.OBJMode == 1 || sprite.OBJMode == 3;
+            facts.PalettedOBJ |= sprite.Type <= 1;
         }
-        mosaicActive = mosaicActive || SpriteUseMosaic;
     }
-
-    if (participantCount > 1)
-        required |= channel(WholeSceneOutputChannel::Priority);
-    if (DispCnt & ((1u << 13) | (1u << 14)))
-        required |= channel(WholeSceneOutputChannel::Windows);
-    if (HasActiveOBJWindowParticipant())
-        required |= channel(WholeSceneOutputChannel::OBJWindow);
-    if (mosaicActive)
-        required |= channel(WholeSceneOutputChannel::Mosaic);
-    if (paletteSource)
-        required |= channel(WholeSceneOutputChannel::Palette);
-
-    const u32 blendMode = (BlendCnt >> 6) & 0x3u;
-    const u32 target1 = BlendCnt & 0x3Fu;
-    if ((blendMode == 2 || blendMode == 3) && EVY > 0 && target1 != 0)
-        required |= channel(WholeSceneOutputChannel::ColorEffect);
-    if (blendMode == 1 && target1 != 0 && ((BlendCnt >> 8) & 0x3Fu) != 0)
-        required |= channel(WholeSceneOutputChannel::AlphaBlend);
-
-    const u32 displayMode = (DispCnt >> 16) & (GPU2D.Num ? 0x1u : 0x3u);
-    const u32 captureSize = (Parent.CaptureCnt >> 20) & 0x3u;
-    const int captureHeight = captureSize == 0
-        ? 128
-        : static_cast<int>(64 * captureSize);
-    const bool captureRangeActive = ystart < captureHeight && yend > 0;
-    if (!GPU2D.Num && GPU.CaptureEnable && captureRangeActive)
-    {
-        required |= channel(WholeSceneOutputChannel::DisplayCapture);
-        const u32 captureMode = (Parent.CaptureCnt >> 29) & 0x3u;
-        const bool usesSourceB =
-            captureMode == 1 ||
-            (captureMode == 2 && ((Parent.CaptureCnt >> 8) & 0x1Fu) != 0);
-        if (usesSourceB && ((Parent.CaptureCnt >> 25) & 0x1u) == 0)
-            required |= channel(WholeSceneOutputChannel::CaptureFeedback);
-    }
-    if (!GPU2D.Num && displayMode == 2)
-        required |= channel(WholeSceneOutputChannel::VRAMDisplay);
-
-    // These stages are explicit even when their selected state is the normal
-    // no-op route. This keeps their line/chunk ownership visible in the plan.
-    required |= channel(WholeSceneOutputChannel::DisplaySelection);
-    required |= channel(WholeSceneOutputChannel::PhysicalRouting);
-
-    const u16 masterBrightness = GPU2D.Num
-        ? Parent.MasterBrightnessB
-        : Parent.MasterBrightnessA;
-    const u32 brightnessMode = (masterBrightness >> 14) & 0x3u;
-    const u32 brightnessFactor = std::min<u32>(masterBrightness & 0x1Fu, 16u);
-    if ((brightnessMode == 1 || brightnessMode == 2) && brightnessFactor > 0)
-        required |= channel(WholeSceneOutputChannel::MasterBrightness);
-
-    return required;
+    return RequiredWholeSceneOutputChannels(facts);
 }
 
 u64 GLRenderer2D::BuildWholeSceneRepresentationSourceGeneration() const
@@ -24846,116 +18594,50 @@ GLRenderer2D::BuildStrictAffineSemanticRecipeIntent(
     bool includeOBJ,
     bool strictPathSelectedOverride) const
 {
-    WholeSceneSemanticCompositorRecipeInputs inputs;
-    inputs.YStart = ystart;
-    inputs.YEnd = yend;
-    inputs.OutputScale = ScaleFactor;
-    inputs.RowEpochIdentity =
-        BuildWholeSceneRowEpochIdentity(ystart, yend);
-    inputs.EnabledBGMask = LayerEnable & 0xFu;
+    WholeSceneStrictAffineRecipeFacts facts;
+    facts.YStart = ystart;
+    facts.YEnd = yend;
+    facts.OutputScale = ScaleFactor;
+    facts.RowEpochIdentity = BuildWholeSceneRowEpochIdentity(ystart, yend);
+    facts.LayerEnable = LayerEnable;
+    facts.BlendCnt = BlendCnt;
+    facts.TopTextBGEnabled = WholeSceneScaleHybridStrictAffineTopTextBG;
+    facts.SourceEnhancement = CurrentStrictAffineSourceEnhancementDecision(strictPathSelectedOverride);
+    facts.OrdinaryScaling = CurrentStrictAffineOrdinaryScalingDecision(strictPathSelectedOverride);
+    facts.Eligibility = BuildStrictAffineHighResEligibilityInputs(
+        ystart, yend, WholeScenePlan.RequiredChannels);
+    facts.EffectState = WholeScenePlan.CompositorEffectState;
 
-    u32 affineBGMask = 0;
-    u32 ordinaryTextBGMask = 0;
     for (int layer = 0; layer < 4; layer++)
     {
         const u32 layerBit = 1u << layer;
-        if ((inputs.EnabledBGMask & layerBit) == 0)
+        if ((LayerEnable & layerBit) == 0)
             continue;
 
         const int type = LayerConfig.uBGConfig[layer].Type;
         if (type == 6)
-            inputs.Direct3DBGMask |= layerBit;
-        else
-            inputs.BGProductsAvailableMask |= layerBit;
-        if (type == 2 || type == 3)
-            affineBGMask |= layerBit;
+            facts.Direct3DBGMask |= layerBit;
+        if (IsAffineBGSource(type))
+            facts.AffineBGMask |= layerBit;
         if (type == 0 || type == 1)
-            ordinaryTextBGMask |= layerBit;
-        inputs.BGSourceGeneration[layer] = BGLayerSourceGeneration[layer];
+            facts.TextBGMask |= layerBit;
+        facts.BGSourceGeneration[layer] = BGLayerSourceGeneration[layer];
     }
-    inputs.Direct3DProductAvailable = true;
 
-    const StrictAffineSourceEnhancementDecision sourceEnhancement =
-        CurrentStrictAffineSourceEnhancementDecision(
-            strictPathSelectedOverride);
-    const StrictAffineSourceEnhancementDecision ordinaryScaling =
-        CurrentStrictAffineOrdinaryScalingDecision(
-            strictPathSelectedOverride);
-    const bool ordinarySpline36 = ordinaryScaling ==
-        StrictAffineSourceEnhancementDecision::Spline36Inline;
-    const bool ordinaryArtCNN = ordinaryScaling ==
-        StrictAffineSourceEnhancementDecision::ArtCNNCachedAffineSources;
-    const bool ordinaryCuNNy = ordinaryScaling ==
-        StrictAffineSourceEnhancementDecision::CuNNyCachedAffineSources;
-    const bool ordinaryNNEDI3 = ordinaryScaling ==
-        StrictAffineSourceEnhancementDecision::NNEDI3CachedAffineSources;
-    const bool ordinaryXBRZ = ordinaryScaling ==
-        StrictAffineSourceEnhancementDecision::XBRZCachedAffineSources;
-    const bool ordinaryScaled = ordinarySpline36 || ordinaryArtCNN ||
-        ordinaryCuNNy || ordinaryNNEDI3 || ordinaryXBRZ;
-    const bool cached = IsStrictAffineCachedSource(sourceEnhancement);
-    const u32 blendEffect = (BlendCnt >> 6) & 0x3u;
-    const StrictAffineHighResEligibilityInputs strictEligibilityInputs =
-        BuildStrictAffineHighResEligibilityInputs(
-            ystart, yend, WholeScenePlan.RequiredChannels);
-    const bool resolvedBitmapOBJMaterial =
-        HasStrictAffineResolvedBitmapOBJMaterial(strictEligibilityInputs);
-    const bool resolvedTextBGAlphaBlend =
-        HasStrictAffineResolvedTextBGAlphaBlend(strictEligibilityInputs);
-    const bool inertAlphaBlend =
-        HasStrictAffineInertAlphaBlend(strictEligibilityInputs);
-    const u32 companionTextBGMask =
-        ChooseStrictAffineCompanionTextBGMask(
-            LayerEnable,
-            ordinaryTextBGMask,
-            WholeSceneScaleHybridStrictAffineTopTextBG,
-            blendEffect,
-            resolvedBitmapOBJMaterial,
-            resolvedTextBGAlphaBlend,
-            inertAlphaBlend);
-    inputs.EnhancedBGMask = (cached ? affineBGMask : 0u) |
-        (ordinaryScaled ? companionTextBGMask : 0u);
-    const u32 enhancedTextBGMask =
-        inputs.EnhancedBGMask & companionTextBGMask;
-    const u32 reconstructedCoverageEligibleTextBGMask =
-        blendEffect == 1 ? 0u : enhancedTextBGMask;
-    const u32 bilinearResolvedTextBGCoverageMask =
-        ChooseStrictAffineResolvedTextBGBilinearCoverageMask(
-            enhancedTextBGMask,
-            strictEligibilityInputs.AlphaBlendTarget1Mask,
-            ordinaryScaled,
-            resolvedTextBGAlphaBlend);
-    const u32 establishedTextCoverageMask =
-        (ordinaryXBRZ
-            ? (reconstructedCoverageEligibleTextBGMask & 0x3u)
-            : 0u) |
-        bilinearResolvedTextBGCoverageMask;
-    const u32 reconstructedTextCandidateMask =
-        reconstructedCoverageEligibleTextBGMask;
-    inputs.ReconstructedBGCoverageMask =
-        establishedTextCoverageMask | reconstructedTextCandidateMask;
-
-    bool hasOrdinaryOBJ = false;
-    if (includeOBJ &&
-        (LayerEnable & (1u << 4)) && OBJEnable && NumSprites > 0)
+    facts.OBJEnabled = includeOBJ &&
+        (LayerEnable & (1u << 4)) && OBJEnable && NumSprites > 0;
+    if (facts.OBJEnabled)
     {
-        inputs.OBJEnabled = true;
         for (int sprite = 0; sprite < NumSprites; sprite++)
         {
             const auto& source = SpriteConfig.uOAM[sprite];
-            hasOrdinaryOBJ |=
-                source.OBJMode != 2 &&
-                source.Rotscale == static_cast<u32>(-1);
+            facts.HasOrdinaryOBJ |=
+                source.OBJMode != 2 && source.Rotscale == static_cast<u32>(-1);
         }
     }
-    const bool activeOBJWindow = HasActiveOBJWindowParticipant();
-    inputs.ResolvedOBJProduct = ShouldResolveOrdinaryOBJSurface(
-        inputs.OBJEnabled, hasOrdinaryOBJ, ordinaryScaled,
-        activeOBJWindow, ystart, yend);
-    inputs.OBJProductAvailable = inputs.OBJEnabled;
-    inputs.OBJSourceGeneration = SpriteSourceGeneration;
-    inputs.EffectState = WholeScenePlan.CompositorEffectState;
-    return BuildWholeSceneSemanticCompositorRecipe(inputs);
+    facts.ActiveOBJWindow = HasActiveOBJWindowParticipant();
+    facts.OBJSourceGeneration = SpriteSourceGeneration;
+    return CoordinateStrictAffineSemanticRecipe(facts);
 }
 
 StrictAffineOrderedRecipeIntent
@@ -24965,264 +18647,83 @@ GLRenderer2D::BuildStrictAffineOrderedRecipeIntent(
     bool strictPathSelectedOverride,
     bool allowNoopBrightness) const
 {
-    StrictAffineOrderedRecipeIntent intent;
-    intent.Assessed = true;
-    intent.SemanticBaseRecipe =
-        BuildStrictAffineSemanticRecipeIntent(
-            ystart, yend, false, strictPathSelectedOverride);
+    auto semanticBase = BuildStrictAffineSemanticRecipeIntent(
+        ystart, yend, false, strictPathSelectedOverride);
 
-    const StrictAffineSourceEnhancementDecision sourceEnhancement =
-        CurrentStrictAffineSourceEnhancementDecision(
-            strictPathSelectedOverride);
-    const StrictAffineSourceEnhancementDecision ordinaryScaling =
-        CurrentStrictAffineOrdinaryScalingDecision(
-            strictPathSelectedOverride);
-    const bool spline36 = sourceEnhancement ==
-        StrictAffineSourceEnhancementDecision::Spline36Inline;
-    const bool cached = IsStrictAffineCachedSource(sourceEnhancement);
-    const bool sourceEnhanced = spline36 || cached;
-    const bool ordinaryScaled =
-        ordinaryScaling ==
-            StrictAffineSourceEnhancementDecision::Spline36Inline ||
-        ordinaryScaling ==
-            StrictAffineSourceEnhancementDecision::ArtCNNCachedAffineSources ||
-        ordinaryScaling ==
-            StrictAffineSourceEnhancementDecision::CuNNyCachedAffineSources ||
-        ordinaryScaling ==
-            StrictAffineSourceEnhancementDecision::NNEDI3CachedAffineSources ||
-        ordinaryScaling ==
-            StrictAffineSourceEnhancementDecision::XBRZCachedAffineSources;
-    const bool geometryOnlyOrderedPresentation =
-        strictPathSelectedOverride &&
-        sourceEnhancement ==
-            StrictAffineSourceEnhancementDecision::Disabled;
-    // Resolve the ordered sprite band once after composing its subpixels.
-    const bool affineSubpixel2x = sourceEnhanced &&
-        WholeSceneScaleHybridStrictAffineOBJSubpixel2x;
-
-    const bool objVisible =
-        (LayerEnable & (1u << 4)) && OBJEnable && NumSprites > 0;
-    bool hasOrdinaryOBJ = false;
-    bool hasUnsupportedOrdinaryOBJ = false;
-    bool hasUnmergeableOrdinaryOBJ = false;
-    bool hasOrdinaryEquivalentAffineOBJ = false;
-    bool hasTransformedAffineOBJ = false;
-    if (objVisible)
+    WholeSceneOrderedOBJRecipeFacts facts;
+    facts.YStart = ystart;
+    facts.YEnd = yend;
+    facts.OutputScale = ScaleFactor;
+    facts.LayerEnable = LayerEnable;
+    facts.DispCnt = DispCnt;
+    facts.BlendCnt = BlendCnt;
+    facts.EVY = EVY;
+    facts.OBJSourceGeneration = SpriteSourceGeneration;
+    facts.EffectState = WholeScenePlan.CompositorEffectState;
+    facts.SourceEnhancement = CurrentStrictAffineSourceEnhancementDecision(strictPathSelectedOverride);
+    facts.OrdinaryScaling = CurrentStrictAffineOrdinaryScalingDecision(strictPathSelectedOverride);
+    facts.StrictPathSelectedOverride = strictPathSelectedOverride;
+    facts.AllowNoopBrightness = allowNoopBrightness;
+    facts.OBJSubpixel2xEnabled = WholeSceneScaleHybridStrictAffineOBJSubpixel2x;
+    facts.OBJVisible = (LayerEnable & (1u << 4)) && OBJEnable && NumSprites > 0;
+    if (facts.OBJVisible)
     {
         for (int sprite = 0; sprite < NumSprites; sprite++)
         {
             const auto& source = SpriteConfig.uOAM[sprite];
-            if (source.OBJMode != 2 &&
-                source.Rotscale == static_cast<u32>(-1))
+            const bool affine = source.Rotscale != static_cast<u32>(-1);
+            if (source.OBJMode != 2 && !affine)
             {
-                hasOrdinaryOBJ = true;
-                hasUnsupportedOrdinaryOBJ |= source.OBJMode != 0;
-                hasUnmergeableOrdinaryOBJ |=
-                    source.Type >= 2 || source.Mosaic;
+                facts.HasOrdinaryOBJ = true;
+                facts.HasSpecialOrdinaryOBJ |= source.OBJMode != 0;
+                facts.HasUnmergeableOrdinaryOBJ |= source.Type >= 2 || source.Mosaic;
             }
-            hasOrdinaryEquivalentAffineOBJ |=
-                IsOrdinaryEquivalentAffineSprite(sprite);
-            hasTransformedAffineOBJ |=
-                source.OBJMode != 2 &&
-                source.Rotscale != static_cast<u32>(-1) &&
-                !IsOrdinaryEquivalentAffineSprite(sprite);
+            const bool ordinaryEquivalent = IsOrdinaryEquivalentAffineSprite(sprite);
+            facts.HasOrdinaryEquivalentAffineOBJ |= ordinaryEquivalent;
+            facts.HasTransformedAffineOBJ |= source.OBJMode != 2 && affine && !ordinaryEquivalent;
+            facts.HasSemiTransparentAffineOBJ |= source.OBJMode == 1 && affine;
         }
     }
-    const bool hasSemanticAffineOBJ =
-        hasTransformedAffineOBJ ||
-        SemanticAffineOBJRoleMask[0] != 0 ||
-        SemanticAffineOBJRoleMask[1] != 0;
-    const bool activeOBJWindow = HasActiveOBJWindowParticipant();
+    facts.HasSemanticAffineOBJ = facts.HasTransformedAffineOBJ ||
+        SemanticAffineOBJRoles.Mask[0] != 0 || SemanticAffineOBJRoles.Mask[1] != 0;
+    facts.ActiveOBJWindow = HasActiveOBJWindowParticipant();
 
-    bool hasDirect3D = false;
-    bool hasAffineBG = false;
-    u32 enabledBGMask = 0;
-    u32 bgPriority[4] {};
     for (int layer = 0; layer < 4; layer++)
     {
+        facts.BGSourceGeneration[layer] = BGLayerSourceGeneration[layer];
         if ((LayerEnable & (1u << layer)) == 0)
             continue;
-        enabledBGMask |= 1u << layer;
-        bgPriority[layer] = BGCnt[layer] & 0x3u;
+
+        facts.BGPriority[layer] = BGCnt[layer] & 0x3u;
         const u32 type = LayerConfig.uBGConfig[layer].Type;
-        hasDirect3D |= type == 6;
-        hasAffineBG |= type == 2 || type == 3;
+        facts.HasDirect3D |= type == 6;
+        facts.HasAffineBG |= IsAffineBGSource(type);
     }
 
-    const bool resolvedOBJExpected = ShouldResolveOrdinaryOBJSurface(
-        objVisible, hasOrdinaryOBJ, ordinaryScaled,
-        activeOBJWindow, ystart, yend);
-    const u32 target1Mask = BlendCnt & 0x3Fu;
-    const u32 blendEffect = (BlendCnt >> 6) & 0x3u;
-    const bool orderedOBJEffectSupported =
-        (target1Mask & (1u << 4)) == 0 ||
-        blendEffect == 0 || blendEffect == 2 || blendEffect == 3;
-    intent.OrdinaryBandEligible =
-        objVisible && hasOrdinaryOBJ && hasAffineBG &&
-        !hasUnmergeableOrdinaryOBJ &&
-        !hasOrdinaryEquivalentAffineOBJ && !hasTransformedAffineOBJ &&
-        ystart == 0 && yend == 192 &&
-        !activeOBJWindow &&
-        orderedOBJEffectSupported && ordinaryScaled;
-    intent.NoAffineExtensionEligible =
-        intent.OrdinaryBandEligible &&
-        hasUnsupportedOrdinaryOBJ && !hasSemanticAffineOBJ;
-    const bool orderedEligible =
-        objVisible && (hasOrdinaryOBJ || hasSemanticAffineOBJ) &&
-        (hasSemanticAffineOBJ || intent.NoAffineExtensionEligible) &&
-        !hasUnmergeableOrdinaryOBJ &&
-        ystart == 0 && yend == 192 &&
-        // WIN0/WIN1 are retained per row by the presentation operators.
-        // OBJ-window still needs the semantic OBJ-window mask as an operand.
-        !activeOBJWindow &&
-        orderedOBJEffectSupported &&
-        (ordinaryScaled || geometryOnlyOrderedPresentation);
-    intent.PlannedOrderedRequested =
-        orderedEligible &&
-        (hasSemanticAffineOBJ || !resolvedOBJExpected);
-    if (!orderedEligible)
+    const auto gate = AssessWholeSceneOrderedOBJRecipe(facts);
+    WholeSceneOBJBandClassification classification;
+    if (gate.NeedsBandClassification)
     {
-        if (!objVisible || !hasSemanticAffineOBJ)
-            intent.OperandPlan.RejectionMask |=
-                OBJOperandPlanRejectNoAffineOBJ;
-        if (hasUnmergeableOrdinaryOBJ ||
-            activeOBJWindow ||
-            !orderedOBJEffectSupported)
-        {
-            intent.OperandPlan.RejectionMask |=
-                OBJOperandPlanRejectUnsupportedSpecial;
-        }
-        if (ystart != 0 || yend != 192 ||
-            (!ordinaryScaled && !geometryOnlyOrderedPresentation))
-            intent.OperandPlan.RejectionMask |=
-                OBJOperandPlanRejectClassification;
-        return intent;
+        WholeScene2DAffineOBJDebugEvidence evidence;
+        CaptureAffineOBJDebugEvidence(evidence);
+        classification = std::move(evidence.OrdinaryBands);
     }
-
-    WholeScene2DAffineOBJDebugEvidence evidence;
-    CaptureAffineOBJDebugEvidence(evidence);
-    WholeSceneOBJOperandPlanOptions options;
-    options.AllowNoAffineOBJ = intent.NoAffineExtensionEligible;
-    options.SpecialIsolationMargin = 8;
-    intent.OperandPlan =
-        BuildWholeSceneOBJForegroundOperandPlan(
-            evidence.OrdinaryBands, enabledBGMask, bgPriority, options);
-    intent.Classification = evidence.OrdinaryBands;
-    intent.AtomicRecipe = IsWholeSceneOBJBandSingleForegroundRecipe(
-        intent.Classification, enabledBGMask, bgPriority);
-    intent.PreservedBehindRecipe =
-        IsWholeSceneOBJBandSingleForegroundPreservedBehindRecipe(
-            intent.Classification, enabledBGMask, bgPriority);
-
-    WholeSceneCompositorRecipeInputs recipeInputs;
-    recipeInputs.YStart = ystart;
-    recipeInputs.YEnd = yend;
-    recipeInputs.OutputScale = ScaleFactor;
-    recipeInputs.RowEpochIdentity =
-        intent.SemanticBaseRecipe.RowEpochIdentity;
-    recipeInputs.Capabilities.CompletedBase = true;
-    recipeInputs.Capabilities.OrdinaryOBJBand = true;
-    recipeInputs.Capabilities.AffineOBJGroup = true;
-    recipeInputs.AffineOBJSubpixel2x = affineSubpixel2x;
-    // The special-OBJ operator validates the actual native underlay mask at
-    // each output pixel, so support does not require every possible DS layer
-    // (including an unreachable backdrop) to be configured as Target 2.
-    recipeInputs.Capabilities.SemiTransparentOBJ = true;
-    recipeInputs.CompletedBaseIdentity =
-        intent.OperandPlan.PlanHash ^
-        (static_cast<u64>(LayerEnable) << 32) ^ DispCnt;
-    recipeInputs.CompletedBaseRecipeHash =
-        intent.SemanticBaseRecipe.RecipeHash;
-    for (int layer = 0; layer < 4; layer++)
-    {
-        recipeInputs.CompletedBaseIdentity *= 1099511628211ull;
-        recipeInputs.CompletedBaseIdentity ^=
-            BGLayerSourceGeneration[layer];
-    }
-    recipeInputs.SourceGeneration = SpriteSourceGeneration;
-    recipeInputs.EffectState = WholeScenePlan.CompositorEffectState;
-    intent.OrderedRecipe = BuildWholeSceneOBJCompositorRecipe(
-        intent.OperandPlan, recipeInputs);
-
-    WholeSceneOperandExcludedOverlayInputs overlayInputs;
-    overlayInputs.Requested =
-        intent.PlannedOrderedRequested && hasDirect3D && !hasAffineBG;
-    overlayInputs.OrderedProductsAvailable = intent.OrderedRecipe.Ready;
-    overlayInputs.Direct3D = hasDirect3D;
-    overlayInputs.AffineBG = hasAffineBG;
-    overlayInputs.WindowActive = (DispCnt & 0xE000u) != 0;
-    bool hasSemiTransparentAffineOBJ = false;
-    for (int sprite = 0; sprite < NumSprites; sprite++)
-    {
-        const auto& source = SpriteConfig.uOAM[sprite];
-        hasSemiTransparentAffineOBJ |=
-            source.OBJMode == 1 &&
-            source.Rotscale != static_cast<u32>(-1);
-    }
-    const bool noopBrightness = allowNoopBrightness &&
-        (blendEffect == 2 || blendEffect == 3) && EVY == 0;
-    overlayInputs.EffectActive =
-        (blendEffect != 0 && !noopBrightness) ||
-        hasSemiTransparentAffineOBJ;
-    overlayInputs.YStart = ystart;
-    overlayInputs.YEnd = yend;
-    overlayInputs.OutputScale = ScaleFactor;
-    intent.OverlayRecipe = BuildWholeSceneOperandExcludedOverlayRecipe(
-        intent.OrderedRecipe, overlayInputs);
-    return intent;
+    return CoordinateStrictAffineOrderedRecipe(
+        facts, gate, std::move(semanticBase), std::move(classification));
 }
 
-WholeSceneOutputPlan GLRenderer2D::BuildWholeSceneOutputPlan(
-    int ystart,
-    int yend,
-    const WholeScenePathDecisionInputs& pathInputs) const
+WholeScenePlanRangeFacts GLRenderer2D::GatherWholeScenePlanRangeFacts(
+    int ystart, int yend, bool objVisible) const
 {
-    WholeSceneOutputPlanInputs inputs = {};
+    WholeScenePlanRangeFacts inputs = {};
     inputs.YStart = ystart;
     inputs.YEnd = yend;
-    inputs.SelectPathFromFacts = true;
-    inputs.PathDecisionInputs = pathInputs;
-    inputs.RequiredChannels = BuildWholeSceneRequiredChannelMask(ystart, yend);
-    inputs.RepresentationSourceGeneration =
-        BuildWholeSceneRepresentationSourceGeneration();
-    inputs.RepresentationRowEpochIdentity =
-        BuildWholeSceneRowEpochIdentity(ystart, yend);
-
-    if (pathInputs.CanUseScalePath)
-    {
-        inputs.HasScaleDecision = true;
-        inputs.SelectScaleFromFacts = true;
-        inputs.ScaleCandidateInputs = BuildWholeSceneScaleCandidateInputs(
-            ystart,
-            yend,
-            pathInputs.CapturePlan,
-            inputs.RequiredChannels);
-    }
-
-    inputs.ConsideredRepresentationMask =
-        BuildWholeSceneConsideredRepresentationMask(
-            pathInputs.CapturePlan,
-            inputs.ScaleCandidateInputs.CapturePlan,
-            inputs.ScaleCandidateInputs.StrictAffineHighResAvailable);
-    inputs.SelectorConfigured =
-        CanUseWholeSceneOverlayOperatorPath() ||
-        pathInputs.CapturePlan.Kind != WholeSceneCaptureBackedPlanKind::None ||
-        (inputs.HasScaleDecision &&
-         inputs.ScaleCandidateInputs.CapturePlan.Kind !=
-             WholeSceneCaptureBackedPlanKind::None);
-    inputs.HybridDecision = ChooseHybridSourceDecision();
-    inputs.WindowEdgeAssist = WholeSceneScaleHybridWindowEdgeAssist;
-    inputs.Target2AlphaBlendAssist = WholeSceneScaleHybridTarget2AlphaBlendAssist;
-    inputs.NativeEffectGuard = WholeSceneScaleHybridNativeEffectGuard;
-    inputs.CleanLegacyCandidateEnabled = WholeSceneScaleHybridCleanLegacyCandidate;
-    inputs.CleanLegacyBlockReason = ChooseHybridCleanLegacyBlockReason(
-        BuildHybridCleanLegacyEligibilityInputs());
     inputs.OutputScale = ScaleFactor;
     inputs.BlendCnt = BlendCnt;
     inputs.EVA = EVA;
     inputs.EVB = EVB;
     inputs.EVY = EVY;
-    if ((LayerEnable & (1u << 4)) && OBJEnable && NumSprites > 0)
+    if (objVisible)
     {
         for (int i = 0; i < NumSprites; i++)
         {
@@ -25236,41 +18737,64 @@ WholeSceneOutputPlan GLRenderer2D::BuildWholeSceneOutputPlan(
     inputs.MasterBrightness = GPU2D.Num
         ? Parent.MasterBrightnessB
         : Parent.MasterBrightnessA;
-    const u16 frameStartMasterBrightness = GPU2D.Num
+    inputs.FrameStartMasterBrightness = GPU2D.Num
         ? Parent.FrameStartMasterBrightnessB
         : Parent.FrameStartMasterBrightnessA;
-    if (frameStartMasterBrightness == inputs.MasterBrightness)
-    {
-        inputs.MasterBrightnessYStart = 0;
-        inputs.MasterBrightnessYEnd = 192;
-    }
     inputs.CaptureCnt = Parent.CaptureCnt;
     inputs.DisplayMode =
         (DispCnt >> 16) & (GPU2D.Num ? 0x1u : 0x3u);
-    bool screenSwap = GPU.ScreenSwap;
-    const bool routeUniform =
-        Parent.GetFinalPassScreenSwapForRange(ystart, yend, screenSwap);
-    if (!routeUniform)
-        inputs.PhysicalTarget = WholeScenePhysicalTarget::Mixed;
-    else
-    {
-        const bool finalBottom = GPU2D.Num == (screenSwap ? 1u : 0u);
-        inputs.PhysicalTarget = finalBottom
-            ? WholeScenePhysicalTarget::Bottom
-            : WholeScenePhysicalTarget::Top;
-    }
-
-    inputs.HasPhysicalPresentationBrightness =
-        WholeScenePhysicalPresentationBrightnessActive;
-    inputs.PhysicalPresentationBrightness =
-        WholeScenePhysicalPresentationBrightnessState;
-    inputs.PhysicalPresentationBrightnessYStart = 0;
-    inputs.PhysicalPresentationBrightnessYEnd = 192;
-
-    return ::melonDS::BuildWholeSceneOutputPlan(inputs);
+    inputs.MainEngine = GPU2D.Num == 0;
+    inputs.ScreenSwap = GPU.ScreenSwap;
+    inputs.RouteUniform = Parent.GetFinalPassScreenSwapForRange(ystart, yend, inputs.ScreenSwap);
+    return inputs;
 }
 
-void GLRenderer2D::RenderScreen(int ystart, int yend)
+WholeSceneOutputPlan GLRenderer2D::BuildWholeSceneOutputPlan(
+    int ystart,
+    int yend,
+    const WholeScenePathDecisionInputs& pathInputs,
+    bool finalizingFrame) const
+{
+    auto range = GatherWholeScenePlanRangeFacts(
+        ystart, yend, (LayerEnable & (1u << 4)) && OBJEnable);
+    range.RequiredChannels = BuildWholeSceneRequiredChannelMask(ystart, yend);
+    range.SourceGeneration = BuildWholeSceneRepresentationSourceGeneration();
+    range.RowEpochIdentity = BuildWholeSceneRowEpochIdentity(ystart, yend);
+
+    WholeSceneOrdinaryPlanFacts facts = {};
+    facts.Path = pathInputs;
+    // RenderSpritesToLayer draws the current source epoch before this
+    // compositor consumes it. Limit admission to normal paletted OBJ,
+    // where the existing depth/coverage pass supplies the winning texel.
+    if (CanUseWholeSceneHighResPath() && !GPU2D.Num && GPU.CaptureEnable &&
+        ((GPU.CaptureCnt >> 24) & 0x61u) == 0 &&
+        (range.RequiredChannels & static_cast<u64>(WholeSceneOutputChannel::AffineOBJGeometry)) &&
+        !(range.RequiredChannels & static_cast<u64>(WholeSceneOutputChannel::Mosaic)))
+    {
+        facts.HighResCaptureAffineOBJReady = std::all_of(
+            SpriteConfig.uOAM, SpriteConfig.uOAM + NumSprites, [](const auto& sprite) {
+                return sprite.OBJMode == 0 && sprite.Type < 2 && !sprite.Mosaic;
+            });
+    }
+    if (pathInputs.CanUseScalePath)
+    {
+        facts.ScaleCandidates = BuildWholeSceneScaleCandidateInputs(
+            ystart, yend, pathInputs.CapturePlan, range.RequiredChannels);
+    }
+    facts.NativeExactFloorAvailable = CanUseWholeSceneNativeExactFloorPath();
+    facts.Hybrid = GatherWholeSceneHybridSourceFacts();
+    facts.WindowEdgeAssist = WholeSceneScaleHybridWindowEdgeAssist;
+    facts.Target2AlphaBlendAssist = WholeSceneScaleHybridTarget2AlphaBlendAssist;
+    facts.NativeEffectGuard = WholeSceneScaleHybridNativeEffectGuard;
+    facts.CleanLegacy = BuildHybridCleanLegacyEligibilityInputs();
+    facts.FinalizingHybridDisplay = finalizingFrame && !WholeSceneDebugViewsActive.load(std::memory_order_relaxed);
+    facts.ForceHybridOverlayAssist = ForceHybridOverlayAssist();
+    facts.HasPhysicalPresentationBrightness = WholeScenePhysicalPresentationBrightnessActive;
+    facts.PhysicalPresentationBrightness = WholeScenePhysicalPresentationBrightnessState;
+    return CoordinateWholeSceneOutput(range, facts);
+}
+
+void GLRenderer2D::RenderScreen(int ystart, int yend, bool finalizingFrame)
 {
     const auto start = std::chrono::steady_clock::now();
 
@@ -25281,7 +18805,7 @@ void GLRenderer2D::RenderScreen(int ystart, int yend)
     WholeSceneRecipePreparation = {};
     WholeSceneExecutionTrace = {};
     StrictAffineOrderedAssessment = {};
-    WholeScenePlan = BuildWholeSceneOutputPlan(ystart, yend, pathInputs);
+    WholeScenePlan = BuildWholeSceneOutputPlan(ystart, yend, pathInputs, finalizingFrame);
     if (WholeScenePlan.SelectedPath ==
         WholeSceneRenderPath::StrictAffineHighRes)
     {
@@ -25293,9 +18817,6 @@ void GLRenderer2D::RenderScreen(int ystart, int yend)
             BuildStrictAffineSemanticRecipeIntent(
                 WholeScenePlan.ExecutionYStart,
                 WholeScenePlan.ExecutionYEnd);
-        WholeSceneRecipePreparation.Compositor =
-            PrepareWholeSceneCompositorRecipeBinding(
-                WholeScenePlan, recipeIntent);
         StrictAffineOrderedAssessment =
             BuildStrictAffineOrderedRecipeIntent(
                 WholeScenePlan.ExecutionYStart,
@@ -25323,48 +18844,25 @@ void GLRenderer2D::RenderScreen(int ystart, int yend)
         }
         WholeSceneTrace.StrictAffineOBJOperandPlanPresentationProductCount =
             assessedPresentationProductCount;
-        if (StrictAffineOrderedAssessment.PlannedOrderedRequested &&
-            StrictAffineOrderedAssessment.OrderedRecipe.Ready)
-        {
-            WholeSceneRecipePreparation.OrderedPresentation =
-                PrepareWholeSceneOrderedPresentationRecipeBinding(
-                    WholeScenePlan,
-                    WholeSceneRecipePreparation.Compositor,
-                    StrictAffineOrderedAssessment.SemanticBaseRecipe,
-                    StrictAffineOrderedAssessment.OrderedRecipe);
-        }
-        if (StrictAffineOrderedAssessment.OverlayRecipe.Ready)
-        {
-            WholeSceneRecipePreparation.OperandExcludedOverlay =
-                PrepareWholeSceneOperandExcludedOverlayRecipeBinding(
-                    WholeScenePlan,
-                    WholeSceneRecipePreparation.Compositor,
-                    WholeSceneRecipePreparation.OrderedPresentation,
-                    StrictAffineOrderedAssessment.OverlayRecipe);
-        }
+        WholeSceneRecipePreparation = CoordinateWholeSceneRecipeBindings(
+            WholeScenePlan, recipeIntent, StrictAffineOrderedAssessment);
     }
+    const auto captureRequirements = DescribeWholeSceneCapturePreparation(WholeScenePlan);
     const SourceACaptureReplacementExecutionInput sourceAExecutionInput =
-        WholeScenePlan.SelectedPath ==
-                WholeSceneRenderPath::SourceACaptureReplacement ||
-            WholeScenePlan.CapturePlan.Kind ==
-                WholeSceneCaptureBackedPlanKind::SourceACaptureReplacement
+        captureRequirements.SourceA
             ? PrepareSourceACaptureReplacementExecutionInput(
                   WholeScenePlan.ExecutionYStart,
                   WholeScenePlan.ExecutionYEnd)
             : SourceACaptureReplacementExecutionInput{};
     const CaptureEpochOverlayExecutionInput captureEpochExecutionInput =
-        WholeScenePlan.ExecutionKind ==
-                WholeSceneOutputExecutionKind::CaptureBackedPlan &&
-            WholeScenePlan.CapturePlan.Kind ==
-                WholeSceneCaptureBackedPlanKind::CaptureEpochOverlay
+        captureRequirements.EpochOverlay
             ? PrepareCaptureEpochOverlayExecutionInput(
                   WholeScenePlan.CapturePlan,
                   WholeScenePlan.ExecutionYStart,
                   WholeScenePlan.ExecutionYEnd)
             : CaptureEpochOverlayExecutionInput{};
     const PreparedCaptureBackedExecution captureBackedExecution =
-        WholeScenePlan.SelectedPath ==
-                WholeSceneRenderPath::SourceACaptureReplacement
+        captureRequirements.DirectSourceAExecution
             ? PrepareSourceAExecution(sourceAExecutionInput)
             : PrepareCaptureBackedExecution(WholeScenePlan.CapturePlan,
                                             sourceAExecutionInput,
@@ -25387,8 +18885,7 @@ void GLRenderer2D::RenderScreen(int ystart, int yend)
     case WholeSceneOutputExecutionKind::SelectedRepresentation:
         executedExecutionKind =
             WholeSceneOutputExecutionKind::SelectedRepresentation;
-        if (WholeScenePlan.SelectedPath ==
-            WholeSceneRenderPath::SourceACaptureReplacement)
+        if (captureRequirements.DirectSourceAExecution)
         {
             ExecutePreparedCaptureBackedExecution(
                 captureBackedExecution,
@@ -25426,39 +18923,16 @@ void GLRenderer2D::RenderScreen(int ystart, int yend)
     WholeSceneTrace.RenderTimeUS =
         static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(end - start).count());
 
-    const u64 colorEffectBit =
-        static_cast<u64>(WholeSceneOutputChannel::ColorEffect);
-    if ((WholeScenePlan.RequiredChannels & colorEffectBit) != 0)
-    {
-        WholeSceneOutputTransformObservation observation = {};
-        observation.Kind = WholeSceneOutputTransformKind::CompositorColorEffect;
-        observation.YStart = WholeSceneTrace.YStart;
-        observation.YEnd = WholeSceneTrace.YEnd;
-        observation.State = BlendCnt;
-        observation.AuxState = EVY;
-        observation.PlanApplied =
-            IsWholeSceneOutputTransformPlanExecuted(
-                WholeScenePlan,
-                WholeSceneExecutionTrace,
-                WholeSceneOutputTransformKind::CompositorColorEffect,
-                WholeSceneTrace.YStart,
-                WholeSceneTrace.YEnd,
-                BlendCnt,
-                EVY);
-        observation.LegacyApplied =
-            WholeSceneTrace.Path != WholeSceneRenderPath::None &&
-            !observation.PlanApplied;
-        ObserveWholeSceneOutputTransform(WholeScenePlan,
-                                         WholeSceneExecutionTrace,
-                                         observation);
-    }
-
-    ObserveWholeSceneOutputPlanExecution(
-        WholeScenePlan,
-        WholeSceneExecutionTrace,
-        WholeSceneTrace.Path,
+    ObserveWholeSceneRangeExecution(WholeScenePlan, WholeSceneExecutionTrace, {
+        PreparedPresentation.Path,
         WholeSceneTrace.CurrentReason,
-        executedExecutionKind);
+        executedExecutionKind,
+        PreparedPresentation.YStart,
+        PreparedPresentation.YEnd,
+        BlendCnt,
+        EVY,
+        PreparedPresentation.Path != WholeSceneRenderPath::None,
+    });
 }
 
 void GLRenderer2D::DrawSprites(u32 line)
@@ -25470,10 +18944,18 @@ void GLRenderer2D::DrawSprites(u32 line)
 
     SpriteScanlineConfig.uMosaicLine[line] = GPU2D.OBJMosaicLine;
 
+    if (!line)
+    {
+        SpriteBandCount=0;
+        SpriteBandsInvalid=false;
+    }
     u32 dispcnt_diff = GPU2D.DispCnt ^ SpriteDispCnt;
     SpriteDispCnt = GPU2D.DispCnt; // TODO CHECKME might not be right to do it here
     if (dispcnt_diff & 0x80F000F0)
+    {
         dirty = true;
+        if (line) SpriteBandsInvalid=true;
+    }
 
     static_assert(VRAMDirtyGranularity == 512);
     NonStupidBitField<512> objDirty;
@@ -25523,13 +19005,26 @@ void GLRenderer2D::DrawSprites(u32 line)
                         &vram[start * 1024]);
         memcpy(UploadedOBJVRAM.data() + start * 1024, vram + start * 1024,
                (end - start) * 1024);
-        dirty = true;
         sourceArtDirty = true;
     }
 
     if ((GPU.OAMDirty & oammask) || SpriteConfigDirty)
     {
-        memcpy(OAM, &GPU.OAM[GPU2D.Num ? 0x400 : 0], 0x400);
+        const auto* next=&GPU.OAM[GPU2D.Num ? 0x400 : 0];
+        if (line && WholeSceneScaleHybridStrictAffineHighRes && !SpriteBandsInvalid &&
+            CompositionMode()==RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale &&
+            memcmp(OAM,next,sizeof(OAM)))
+        {
+            if (SpriteBandCount==SpriteBands.size())
+                SpriteBandsInvalid=true;
+            else
+            {
+                auto& band=SpriteBands[SpriteBandCount++];
+                memcpy(band.Attributes,OAM,sizeof(OAM));
+                band.End=int(line);
+            }
+        }
+        memcpy(OAM,next,sizeof(OAM));
         WideOBJWindowProofBits = WideOBJWindowProof(OAM);
         GPU.OAMDirty &= ~oammask;
         SpriteConfigDirty = false;
@@ -25542,6 +19037,7 @@ void GLRenderer2D::DrawSprites(u32 line)
         SpriteDirty = true;
     if (sourceArtDirty)
     {
+        SpriteVRAMPending = true;
         SpriteSourceGeneration++;
     }
 }

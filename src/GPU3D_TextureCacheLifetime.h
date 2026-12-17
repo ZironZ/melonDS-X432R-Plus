@@ -10,6 +10,15 @@
 namespace melonDS
 {
 
+// Soft limit for idle retention. A live draw list may require more.
+inline constexpr u64 TextureRetentionTexels = 32ull * 1024 * 1024;
+inline constexpr u64 TextureIdleFrames = 120;
+
+inline bool TextureIsCold(u64 lastUse, u64 frame, u64 protectedFrame)
+{
+    return lastUse < protectedFrame && frame >= lastUse && frame - lastUse >= TextureIdleFrames;
+}
+
 // Keys are ordered oldest to newest, and every use updates LastUsedFrame and
 // moves its key to the end. A pending draw keeps its array layer alive even
 // when the frame's working set exceeds the nominal palette-variant budget.

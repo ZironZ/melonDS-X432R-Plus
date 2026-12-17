@@ -20,6 +20,13 @@
 #define GPU3D_COMPUTE_SHADERS
 
 #include <string>
+#include "GPU3D_RasterLimits.h"
+#include "ComputeRasterDispatchShader.h"
+
+#include "ComputeTextureGradientShader.h"
+#include "TextureReconstructionShader.h"
+#include "GPU3D_ComputeInterpolation.h"
+#include "WideTransitionMaskShader.h"
 
 namespace melonDS
 {
@@ -98,34 +105,8 @@ struct XSpanSetup
 };
 
 #if defined(Rasterise)
-int CalcYFactorXShift(XSpanSetup span, int x, int factorShift)
-{
-    x -= span.X0;
+)" + std::string(ComputeInterpolation::XSpanFactorShader) + R"(
 
-    if (span.X0 != span.X1)
-    {
-        uint numLo = uint(x) * uint(span.W0);
-        uint numHi = 0U;
-        numHi |= numLo >> (32U-uint(factorShift));
-        numLo <<= uint(factorShift);
-
-        uint den = uint(x) * uint(span.W0) + uint(span.X1 - span.X0 - x) * uint(span.W1);
-
-        if (den == 0)
-            return 0;
-        else
-            return int(Div64_32_32(numHi, numLo, den));
-    }
-    else
-    {
-        return 0;
-    }
-}
-
-int CalcYFactorX(XSpanSetup span, int x)
-{
-    return CalcYFactorXShift(span, x, YFactorShift);
-}
 #endif
 
 layout (std430, binding = 1) buffer XSpanSetupsBuffer
@@ -165,33 +146,7 @@ struct YSpanSetup
 };
 
 #if defined(InterpSpans)
-int CalcYFactorYShift(YSpanSetup span, int i, int factorShift)
-{
-    /*
-        maybe it would be better to do use a 32x32=64 multiplication?
-    */
-    uint numLo = uint(abs(i)) * uint(span.W0n);
-    uint numHi = 0U;
-    numHi |= numLo >> (32U-uint(factorShift));
-    numLo <<= uint(factorShift);
-
-    uint den = uint(abs(i)) * uint(span.W0d) + uint(abs(span.I1 - span.I0 - i)) * span.W1d;
-
-    if (den == 0)
-    {
-        return 0;
-    }
-    else
-    {
-        return int(Div64_32_32(numHi, numLo, den));
-    }
-}
-
-
-int CalcYFactorY(YSpanSetup span, int i)
-{
-    return CalcYFactorYShift(span, i, YFactorShift);
-}
+)" + std::string(ComputeInterpolation::YSpanFactorShader) + R"(
 
 #if OutputWidth > 4096
 // Keep the DS reciprocal/rounding, but do not overflow a signed 32-bit slope
@@ -311,35 +266,8 @@ layout (std430, binding = 0) readonly buffer PolygonBuffer
 };
 )"};
 
-const std::string BinningBuffer{R"(
-
-layout (std430, binding = 6) buffer BinResultBuffer
-{
-    uvec4 VariantWorkCount[MaxVariants];
-    uint SortedWorkOffset[MaxVariants];
-    uint VariantWorkRealCount[MaxVariants];
-
-    uvec4 SortWorkWorkCount;
-
-    uint BinningMaskAndOffset[];
-    //uint BinnedMaskCoarse[TilesPerLine*TileLines*CoarseBinStride];
-    //uint BinnedMask[TilesPerLine*TileLines*BinStride];
-    //uint WorkOffsets[TilesPerLine*TileLines*BinStride];
-};
-
-// Every OpenGL 4.3 implementation supports at least 65535 groups per axis.
-// Balance oversized batches across Y/Z, with fewer than Y unused tail groups.
-bool GetRasteriseWorkIndex(uint variant, out uint index)
-{
-    index = gl_WorkGroupID.y * gl_NumWorkGroups.z + gl_WorkGroupID.z;
-    return index < VariantWorkRealCount[variant];
-}
-
-const int BinningCoarseMaskStart = 0;
-const int BinningMaskStart = BinningCoarseMaskStart+TilesPerLine*TileLines*CoarseBinStride;
-const int BinningWorkOffsetsStart = BinningMaskStart+TilesPerLine*TileLines*BinStride;
-
-)"};
+const std::string BinningBuffer = std::string("layout (std430, binding = 6) buffer BinResultBuffer") +
+    ComputeRasterDispatch::BinResultBlock;
 
 /*
     structure of each WorkDesc item:
@@ -390,7 +318,7 @@ const uint ResultDepthStart = ResultColorStart+ScreenWidth*ScreenHeight*2;
 const uint ResultAttrStart = ResultDepthStart+ScreenWidth*ScreenHeight*2;
 )"};
 
-const char* Common = R"(
+const std::string Common = R"(
 
 const int CoarseTileCountX = 8;
 const int CoarseTileW = (CoarseTileCountX * TileSize);
@@ -403,7 +331,7 @@ const int TileLines = ScreenHeight/TileSize;
 const int BinStride = 2048/32;
 const int CoarseBinStride = BinStride/32;
 
-const int MaxVariants = 256;
+)" + RasterVariantShaderDeclaration() + R"(
 
 layout (std140, binding = 0) uniform MetaUniform
 {
@@ -530,21 +458,8 @@ uint Div64_32_32(uint numHi, uint numLo, uint den)
     return bitfieldInsert(qhat, q1, 16, 16);
 }
 
-int InterpolateAttrPerspShift(int y0, int y1, int ifactor, int factorShift)
-{
-    if (y0 == y1)
-        return y0;
+)" + std::string(ComputeInterpolation::AttributePerspectiveShader) + R"(
 
-    if (y0 < y1)
-        return y0 + (((y1-y0) * ifactor) >> factorShift);
-    else
-        return y1 + (((y0-y1) * ((1<<factorShift)-ifactor)) >> factorShift);
-}
-
-int InterpolateAttrPersp(int y0, int y1, int ifactor)
-{
-    return InterpolateAttrPerspShift(y0, y1, ifactor, YFactorShift);
-}
 
 int InterpolateAttrLinear(int y0, int y1, int i, int irecip, int idiff)
 {
@@ -1092,32 +1007,7 @@ void main()
 
 )";
 
-const std::string CalcOffsets = 
-    BinningBuffer + R"(
-
-layout (local_size_x = 32) in;
-
-void main()
-{
-    if (gl_GlobalInvocationID.x < NumVariants)
-    {
-        if (gl_GlobalInvocationID.x == 0)
-        {
-            // a bit of a cheat putting this here, but this shader won't run that often
-            SortWorkWorkCount = uvec4((VariantWorkCount[0].w + 31) / 32, 1, 1, 0);
-        }
-        uint variant = gl_GlobalInvocationID.x;
-        uint count = VariantWorkCount[variant].z;
-        SortedWorkOffset[variant] = atomicAdd(VariantWorkCount[1].w, count);
-        VariantWorkRealCount[variant] = count;
-        uint rows = max(1U, (count + 65534U) / 65535U);
-        VariantWorkCount[variant].y = rows;
-        VariantWorkCount[variant].z = (count + rows - 1U) / rows;
-    }
-}
-
-
-)";
+const std::string CalcOffsets = BinningBuffer + ComputeRasterDispatch::CalcOffsets;
 
 const std::string SortWork =
     PolygonBuffer +
@@ -1147,7 +1037,7 @@ const std::string Rasterise =
     WorkDescBuffer +
     XSpanSetupBuffer +
     BinningBuffer +
-    Tilebuffers + R"(
+    Tilebuffers + WideTransitionMaskRules + R"(
 
 layout (local_size_x = TileSize, local_size_y = TileSize) in;
 
@@ -1168,6 +1058,7 @@ layout (location = 4) uniform int uBinaryAlphaTexture;
 layout (location = 5) uniform int uReconstructionTexelScale;
 #endif
 
+)" + std::string(TextureReconstructionShader) + R"(
 vec2 ApplyTextureInset(Polygon polygon, vec2 uvf)
 {
     if (polygon.TextureInsetU1 > polygon.TextureInsetU0 &&
@@ -1191,92 +1082,8 @@ bool SpanContainsX(XSpanSetup span, int x)
     return x >= min(span.X0, span.X1) && x <= max(span.X0, span.X1);
 }
 
-vec2 EvaluateTextureUV(Polygon polygon, XSpanSetup span, int x)
-{
-    int u, v;
-    if (span.X0 == span.X1)
-    {
-        u = span.TexcoordU0;
-        v = span.TexcoordV0;
-    }
-    else
-    {
-        int factorShift = YFactorShift;
-        if (polygon.HighPrecisionTexcoords != 0U)
-            factorShift = TextureYFactorShift;
-        int ifactor = CalcYFactorXShift(span, x, factorShift);
-        int idiff = span.X1 - span.X0;
-        int i = x - span.X0;
-        if ((span.Flags & XSpanSetup_Linear) == 0U)
-        {
-            u = InterpolateAttrPerspShift(span.TexcoordU0, span.TexcoordU1, ifactor, factorShift);
-            v = InterpolateAttrPerspShift(span.TexcoordV0, span.TexcoordV1, ifactor, factorShift);
-        }
-        else
-        {
-            u = InterpolateAttrLinear(span.TexcoordU0, span.TexcoordU1, i, span.XRecip, idiff);
-            v = InterpolateAttrLinear(span.TexcoordV0, span.TexcoordV1, i, span.XRecip, idiff);
-        }
-    }
-
-    return vec2(ivec2(u, v)) * vec2(1.0 / 16.0) * InvTextureSize;
-}
-
-vec2 EvaluateTextureGradientX(Polygon polygon, XSpanSetup span, int x, vec2 baseUV)
-{
-    bool hasPrev = x > min(span.X0, span.X1);
-    bool hasNext = x < max(span.X0, span.X1);
-
-    if (hasPrev && hasNext)
-    {
-        vec2 prevUV = EvaluateTextureUV(polygon, span, x - 1);
-        vec2 nextUV = EvaluateTextureUV(polygon, span, x + 1);
-        return 0.5 * (nextUV - prevUV);
-    }
-    if (hasNext)
-        return EvaluateTextureUV(polygon, span, x + 1) - baseUV;
-    if (hasPrev)
-        return baseUV - EvaluateTextureUV(polygon, span, x - 1);
-    return vec2(0.0);
-}
-
-vec2 EvaluateTextureGradientY(Polygon polygon, ivec2 position, vec2 baseUV)
-{
-    int row = position.y - polygon.YTop;
-    bool hasNext = position.y + 1 < polygon.YBot;
-    bool hasPrev = row > 0;
-    bool nextCoversX = false;
-    bool prevCoversX = false;
-    XSpanSetup nextSpan;
-    XSpanSetup prevSpan;
-
-    if (hasNext)
-    {
-        nextSpan = XSpanSetups[polygon.FirstXSpan + row + 1];
-        nextCoversX = SpanContainsX(nextSpan, position.x);
-    }
-    if (hasPrev)
-    {
-        prevSpan = XSpanSetups[polygon.FirstXSpan + row - 1];
-        prevCoversX = SpanContainsX(prevSpan, position.x);
-    }
-
-    if (nextCoversX && prevCoversX)
-    {
-        vec2 nextUV = EvaluateTextureUV(polygon, nextSpan, position.x);
-        vec2 prevUV = EvaluateTextureUV(polygon, prevSpan, position.x);
-        return 0.5 * (nextUV - prevUV);
-    }
-    if (nextCoversX)
-    {
-        return EvaluateTextureUV(polygon, nextSpan, position.x) - baseUV;
-    }
-    if (prevCoversX)
-    {
-        return baseUV - EvaluateTextureUV(polygon, prevSpan, position.x);
-    }
-    return vec2(0.0);
-}
+bool UseHighPrecisionTextureCoordinates(Polygon polygon){return polygon.HighPrecisionTexcoords!=0U;}
+)" + std::string(ComputeTextureGradientShader) + R"(
 
 vec4 SampleCurrentTextureAtLod(Polygon polygon, vec2 uvf, float lod)
 {
@@ -1318,10 +1125,8 @@ void main()
 
     uint color = 0U;
     ivec2 nativeOrigin = ivec2((OutputWidth-NativeWidth)/2, (OutputHeight-NativeHeight)/2);
-    bool nativeMaskPixel = all(greaterThanEqual(position, nativeOrigin)) &&
-        all(lessThan(position, nativeOrigin+ivec2(NativeWidth,NativeHeight)));
-    bool maskVisible = polygon.TransitionMaskMode == 0U ||
-        (nativeMaskPixel != (polygon.TransitionMaskMode == 2U));
+    bool maskVisible = WideTransitionMaskVisible(position,nativeOrigin,
+        ivec2(NativeWidth,NativeHeight),polygon.TransitionMaskMode);
     if (maskVisible && position.y >= polygon.YTop && position.y < polygon.YBot)
     {
         XSpanSetup xspan = XSpanSetups[polygon.FirstXSpan + (position.y - polygon.YTop)];
@@ -1492,13 +1297,9 @@ void main()
             {
                 if (polygon.TransitionMaskMode == 2U)
                 {
-                    vec2 p = vec2(clamp(position-nativeOrigin, ivec2(0), ivec2(NativeWidth-1,NativeHeight-1)));
-                    p = (p+vec2(0.5)) * (256.0/float(NativeWidth));
-                    vec2 lo = vec2(polygon.TransitionMaskLeft,polygon.TransitionMaskTop);
-                    vec2 hi = vec2(polygon.TransitionMaskRight,polygon.TransitionMaskBottom);
-                    vec2 uv = (p-lo)/(hi-lo);
-                    uvf = any(lessThan(uv,vec2(0))) || any(greaterThanEqual(uv,vec2(1))) ? vec2(0) : uv;
-                    uvf *= vec2(polygon.TransitionMaskUScale,polygon.TransitionMaskVScale);
+                    uvf = WideTransitionMaskUV(position,nativeOrigin,ivec2(NativeWidth,NativeHeight),
+                        vec4(polygon.TransitionMaskLeft,polygon.TransitionMaskTop,polygon.TransitionMaskRight,polygon.TransitionMaskBottom),
+                        vec2(polygon.TransitionMaskUScale,polygon.TransitionMaskVScale));
                 }
                 else uvf = ApplyTextureInset(polygon, uvf);
 #ifdef FILTERABLE_TEXTURE_CACHE
@@ -1519,9 +1320,9 @@ void main()
                     // a normalized-float round trip at texel boundaries in
                     // assembled textures whose sizes need not be powers of two.
                     ivec2 size = textureSize(CurrentTexture, 0).xy;
-                    ivec2 texel = (ivec2(u, v) * uReconstructionTexelScale) >> 4;
+                    ivec2 texel = ReconstructedTextureTexel(ivec2(u,v),uReconstructionTexelScale,size);
                     texcolor = texelFetch(CurrentTexture,
-                        ivec3(clamp(texel, ivec2(0), size-1), int(polygon.TextureLayer)), 0);
+                        ivec3(texel, int(polygon.TextureLayer)), 0);
                 }
                 else texcolor = texture(CurrentTexture, vec3(uvf, polygon.TextureLayer));
 #endif

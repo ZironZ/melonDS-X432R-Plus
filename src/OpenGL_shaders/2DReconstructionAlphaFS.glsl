@@ -3,20 +3,23 @@
 
 #version 140
 
+#ifndef VULKAN_SOURCE_RECONSTRUCTION
 uniform sampler2D Source;
 uniform vec2 uOutputSize;
 uniform bool uBilinear;
 out vec4 oColor;
+#define SOURCE_SIZE textureSize(Source, 0)
+#define SOURCE_ALPHA(p) texelFetch(Source, p, 0).a
+#endif
 
 float maskAt(ivec2 p)
 {
-    ivec2 size = textureSize(Source, 0);
-    return texelFetch(Source, clamp(p, ivec2(0), size - 1), 0).a;
+    return SOURCE_ALPHA(clamp(p, ivec2(0), SOURCE_SIZE - 1));
 }
 
-void main()
+float ReconstructAlpha(vec2 outputPixel)
 {
-    vec2 p = gl_FragCoord.xy * vec2(textureSize(Source, 0)) / uOutputSize;
+    vec2 p = outputPixel * vec2(SOURCE_SIZE) / uOutputSize;
     float a = maskAt(ivec2(floor(p)));
     if (uBilinear)
     {
@@ -27,5 +30,8 @@ void main()
                 mix(maskAt(b + ivec2(0, 1)), maskAt(b + ivec2(1, 1)), f.x), f.y);
     }
     // Mask-only input keeps reconstruction independent of the RGB artwork.
-    oColor = vec4(clamp(a, 0.0, 1.0));
+    return clamp(a, 0.0, 1.0);
 }
+#ifndef VULKAN_SOURCE_RECONSTRUCTION
+void main() { oColor = vec4(ReconstructAlpha(gl_FragCoord.xy)); }
+#endif

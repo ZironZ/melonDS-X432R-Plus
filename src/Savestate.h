@@ -31,6 +31,7 @@
 enum
 {
     SC_Console_DSi      = (1<<0),
+    SC_NDS_WideMapRAM   = (1<<1),
     SC_DSi_DSPHLE       = (1<<16),
 };
 

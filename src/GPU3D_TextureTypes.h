@@ -37,6 +37,13 @@ inline u32 TextureHeight(u32 texparam)
     return 8 << ((texparam >> 23) & 0x7);
 }
 
+// Compute groups equal-sized cache layers in arrays of at most 8 MiB.
+inline u32 TextureArrayLayerCount(u32 width, u32 height)
+{
+    const u64 layers = (8 * 1024 * 1024) / (u64(width) * height * 4);
+    return layers == 0 ? 1 : layers > 64 ? 64 : static_cast<u32>(layers);
+}
+
 struct TextureSamplingBounds
 {
     bool Valid = false;

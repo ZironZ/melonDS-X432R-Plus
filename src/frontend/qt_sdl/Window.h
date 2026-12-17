@@ -63,6 +63,8 @@ public:
     void toggleFullscreen();
 
     bool hasOpenGL() { return hasOGL; }
+    bool hasVulkanPresentation() const;
+    void releasePresentation();
     bool supportsComputeShaders() const;
     GL::Context* getOGLContext();
     void initOpenGL();
@@ -73,6 +75,7 @@ public:
 
     void drawScreen();
     bool captureFinalDisplays(std::array<QImage, 2>& images, QString* error);
+    bool capturePresentedWindow(QImage& image) { return panel && panel->capturePresentedWindow(image); }
 
     bool preloadROMs(QStringList file, QStringList gbafile, bool boot);
     QStringList splitArchivePath(const QString& filename, bool useMemberSyntax);

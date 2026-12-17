@@ -4,6 +4,8 @@
 #include <algorithm>
 
 #include "WholeSceneOutputPlan.h"
+#include "DisplayCaptureLayout.h"
+#include "CapturePresentation.h"
 
 namespace melonDS
 {
@@ -98,10 +100,7 @@ static bool HasProvenCaptureEpochOverlayInput(
     u32 captureCnt)
 {
     const auto& evidence = plan.RepresentationEvidence;
-    const u32 captureMode = (captureCnt >> 29) & 0x3u;
-    const u32 captureEVB = std::min<u32>((captureCnt >> 8) & 0x1Fu, 16u);
-    const bool captureUsesSourceB =
-        captureMode == 1 || (captureMode == 2 && captureEVB > 0);
+    const bool captureUsesSourceB = DisplayCaptureLayout::DecodeSources(captureCnt).UsesB();
     return plan.SelectedRepresentation ==
                WholeSceneOutputRepresentationKind::CaptureEpochOverlay &&
            evidence.Available &&
@@ -349,12 +348,21 @@ void AssessWholeSceneOutputPlan(
         case WholeSceneOutputRepresentationKind::Current:
         case WholeSceneOutputRepresentationKind::HighResCompositor:
             requireEvidence(objectModelChannels | ownershipSensitiveChannels);
-            unsupported(ChannelBit(WholeSceneOutputChannel::AffineOBJGeometry) |
-                        ChannelBit(WholeSceneOutputChannel::OBJWindow));
+            if (plan.SelectedRepresentation == WholeSceneOutputRepresentationKind::HighResCompositor &&
+                inputs.HighResCaptureAffineOBJReady)
+                MoveChannels(ChannelBit(WholeSceneOutputChannel::AffineOBJGeometry),
+                             plan.EvidenceUnavailableChannels, plan.ReproducedChannels);
+            else
+                unsupported(ChannelBit(WholeSceneOutputChannel::AffineOBJGeometry));
+            unsupported(ChannelBit(WholeSceneOutputChannel::OBJWindow));
             break;
         case WholeSceneOutputRepresentationKind::StrictAffineHighRes:
         {
+            // Window permissions are evaluated by the output-resolution
+            // compositor for stacks admitted by the strict affine policy.
             constexpr u64 strictAffineChannels =
+                ChannelBit(WholeSceneOutputChannel::Windows) |
+                ChannelBit(WholeSceneOutputChannel::OBJWindow) |
                 ChannelBit(WholeSceneOutputChannel::TextBGGeometry) |
                 ChannelBit(WholeSceneOutputChannel::AffineBGGeometry) |
                 ChannelBit(WholeSceneOutputChannel::Direct3D) |
@@ -377,7 +385,11 @@ void AssessWholeSceneOutputPlan(
         case WholeSceneOutputRepresentationKind::CaptureEpochOverlay:
             requireEvidence(ownershipSensitiveChannels |
                             ChannelBit(WholeSceneOutputChannel::ColorEffect));
-            unsupported(ChannelBit(WholeSceneOutputChannel::OBJWindow));
+            // Only the single-bitmap response pass exports the native
+            // per-pixel mask and protects both sides of each window edge.
+            if (plan.SelectedRepresentation != WholeSceneOutputRepresentationKind::SourceACaptureReplacement ||
+                !inputs.ScaleCandidateInputs.SourceACaptureWindowMask)
+                unsupported(ChannelBit(WholeSceneOutputChannel::OBJWindow));
             break;
         case WholeSceneOutputRepresentationKind::ConservativeHybrid:
             // Without active Direct3D this representation explicitly renders
@@ -439,10 +451,7 @@ void AssessWholeSceneOutputPlan(
     }
     if (plan.RequiredChannels & displayCapture)
     {
-        const u32 captureSize = (inputs.CaptureCnt >> 20) & 0x3u;
-        const int captureHeight = captureSize == 0
-            ? 128
-            : static_cast<int>(64 * captureSize);
+        const int captureHeight = DisplayCaptureLayout::Decode(inputs.CaptureCnt).Height();
         AddOutputTransform(plan,
                            WholeSceneOutputTransformKind::DisplayCapture,
                            WholeSceneOutputInsertionStage::DisplayProductUpscale,
@@ -667,12 +676,13 @@ static WholeSceneScaleDecision ChooseWholeSceneScaleDecisionForOutputPlan(
 
 WholeSceneOutputPlan BuildWholeSceneOutputPlan(const WholeSceneOutputPlanInputs& inputs)
 {
-    const WholeScenePathDecision pathDecision = inputs.SelectPathFromFacts
-        ? ChooseWholeScenePathDecision(inputs.PathDecisionInputs)
-        : inputs.PathDecision;
-    const WholeSceneScaleDecision scaleDecision = inputs.SelectScaleFromFacts
+    const WholeScenePathDecision pathDecision =
+        ChooseWholeScenePathDecision(inputs.PathDecisionInputs);
+    const bool useScaleDecision =
+        pathDecision.Reason == WholeScenePathDecisionReason::WholeSceneScale;
+    const WholeSceneScaleDecision scaleDecision = useScaleDecision
         ? ChooseWholeSceneScaleDecisionForOutputPlan(inputs.ScaleCandidateInputs)
-        : inputs.ScaleDecision;
+        : WholeSceneScaleDecision{};
     WholeSceneOutputPlan plan = {};
     plan.Valid = pathDecision.Reason != WholeScenePathDecisionReason::None;
     plan.YStart = inputs.YStart;
@@ -694,8 +704,7 @@ WholeSceneOutputPlan BuildWholeSceneOutputPlan(const WholeSceneOutputPlanInputs&
     plan.StrictAffineBlockReason =
         inputs.ScaleCandidateInputs.StrictAffineBlockReason;
 
-    if (inputs.HasScaleDecision &&
-        pathDecision.Reason == WholeScenePathDecisionReason::WholeSceneScale)
+    if (useScaleDecision)
     {
         plan.DecisionSource = WholeSceneOutputPlanDecisionSource::ScaleDecision;
         plan.ScaleReason = scaleDecision.Reason;
@@ -1678,9 +1687,7 @@ void ObserveWholeScenePresentation(
     observation.LegacyApplied = presentation.Observed;
     ObserveWholeSceneOutputTransform(plan, trace, observation);
 
-    const u32 brightnessMode = (masterBrightness >> 14) & 0x3u;
-    const u32 brightnessFactor = std::min<u32>(masterBrightness & 0x1Fu, 16u);
-    if ((brightnessMode == 1 || brightnessMode == 2) && brightnessFactor > 0)
+    if (CapturePresentation::MasterActive(masterBrightness))
     {
         observation = {};
         observation.Kind = WholeSceneOutputTransformKind::MasterBrightness;

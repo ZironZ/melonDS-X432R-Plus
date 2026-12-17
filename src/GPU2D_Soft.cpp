@@ -16,14 +16,68 @@
     with melonDS. If not, see http://www.gnu.org/licenses/.
 */
 
+#include "OBJGeometry.h"
 #include "GPU_Soft.h"
+#include "BitmapRowSampling.h"
+#include "TiledBGSourceLayout.h"
 #include "GPU_ColorOp.h"
+#include "LayerCompositionRules.h"
+#include "NativeCapturePresentation.h"
+#include <algorithm>
+#include <type_traits>
 
 namespace melonDS
 {
 
-SoftRenderer2D::SoftRenderer2D(melonDS::GPU2D& gpu2D, SoftRenderer& parent)
-    : Renderer2D(gpu2D), Parent(parent)
+// A native text row and its Hybrid layer operands have the same inputs.
+// Keep one result per VCOUNT, independent of LCD swap and master brightness.
+struct SoftRenderer2D::TextRowCache
+{
+    struct Inputs
+    {
+        u64 BGRevision, OBJPaletteRevision;
+        u32 SpriteCount, MosaicLine, MosaicX, FullPrecision;
+        u16 Control[4], ScrollX[4], ScrollY[4];
+        u16 Blend, Layers;
+        u8 EVA, EVB, EVY, Reserved;
+    };
+    static_assert(std::has_unique_object_representations_v<Inputs>);
+    struct Row
+    {
+        bool Valid = false;
+        Inputs State;
+        u8 Palette[1024];
+        u32 Sprites[256];
+        DisplayCaptureLayerPixel Layers[256];
+        u32 Colors[256], Stack[512];
+    };
+    std::array<Row, 192> Rows;
+};
+
+struct SoftRenderer2D::OperandRowCache
+{
+    struct Inputs
+    {
+        u64 Revision;
+        u32 Display, Layers, MosaicLine, MosaicWidth, FullPrecision, Centered;
+        u16 Control[4], ScrollX[4], ScrollY[4];
+        s32 RefX[2], RefY[2];
+        s16 RotA[2], RotB[2], RotC[2], RotD[2];
+    };
+    static_assert(std::has_unique_object_representations_v<Inputs>);
+    struct Row
+    {
+        bool Valid = false;
+        Inputs State;
+        u8 Palette[1024];
+        u32 Sprites[256], OBJPriorityMask;
+        DisplayCaptureLayerPixel Layers[256];
+    };
+    std::array<Row, 192> Rows;
+};
+
+SoftRenderer2D::SoftRenderer2D(melonDS::GPU2D& gpu2D, SoftRenderer& parent, AffineSampling affineSampling)
+    : Renderer2D(gpu2D), Parent(parent), Sampling(affineSampling)
 {
     // mosaic table is initialized at compile-time
 }
@@ -34,89 +88,91 @@ SoftRenderer2D::~SoftRenderer2D()
 
 void SoftRenderer2D::Reset()
 {
+    TextRows.reset();
+    OperandRows.reset();
     memset(BGOBJLine, 0, sizeof(BGOBJLine));
     memset(WindowMask, 0, sizeof(WindowMask));
-    memset(OBJLine, 0, sizeof(OBJLine));
-    memset(OBJWindow, 0, sizeof(OBJWindow));
+    PrimarySprites = {};
+    CenteredSprites = {};
+    ActiveSprites = &PrimarySprites;
+    CenteredSpritesReady = false;
+    RecordSpriteCaptureAddresses = false;
+    CaptureLayers = nullptr;
+    AffineBounds = {};
+    CaptureUnwindowedLayers = false;
+}
 
-    NumSprites = 0;
+SoftRenderer2D::ColorEffect SoftRenderer2D::ResolveColorEffect(int i, u32 val1, u32 val2) const
+{
+    return ResolveColorEffect(val1, val2, (WindowMask[i] & 0x20) != 0);
+}
+
+SoftRenderer2D::ColorEffect SoftRenderer2D::ResolveColorEffect(u32 val1, u32 val2, bool windowEffects) const
+{
+    const u32 first = val1 >> 24;
+    const u32 second = val2 >> 24;
+    const u32 firstMask = (first & 0x80) ? 0x10 : (first & 0x40) ? 1 : first;
+    const u32 secondMask = (second & 0x80) ? 0x10 : (second & 0x40) ? 1 : second;
+    const u32 special = (first & 0x80) ? ((first & 0x40) ? 3 : 2) : (first & 0x40) ? 1 : 0;
+    return ResolveLayerColorEffect(firstMask, secondMask, special, first & 31,
+        GPU2D.BlendCnt, (GPU2D.BlendCnt >> 6) & 3, GPU2D.EVA, GPU2D.EVB, GPU2D.EVY, windowEffects);
 }
 
 u32 SoftRenderer2D::ColorComposite(int i, u32 val1, u32 val2) const
 {
-    u32 coloreffect = 0;
-    u32 eva, evb;
+    const auto effect = ResolveColorEffect(i, val1, val2);
+    return Apply2DColorEffect(val1, val2, effect.Mode, effect.EVA, effect.EVB);
+}
 
-    u32 flag1 = val1 >> 24;
-    u32 flag2 = val2 >> 24;
-
-    u32 blendCnt = GPU2D.BlendCnt;
-
-    u32 target2;
-    if      (flag2 & 0x80) target2 = 0x1000;
-    else if (flag2 & 0x40) target2 = 0x0100;
-    else                   target2 = flag2 << 8;
-
-    if ((flag1 & 0x80) && (blendCnt & target2))
+void SoftRenderer2D::RecordCapture3DComposition(const u32* nativeColor)
+{
+    constexpr u32 placeholder = 0x5F000000;
+    const u32 priority = GPU2D.BGCnt[0] & 3;
+    const auto is3D = [](u32 color) { return (color & 0xC0000000) == 0x40000000; };
+    for (int x = 0; x < 256; ++x)
     {
-        // sprite blending
+        auto& pixel = Capture3DComposition[x];
+        pixel = {nativeColor[x], 0, 0};
+        if (!(WindowMask[x] & 1u))
+            continue;
 
-        coloreffect = 1;
-
-        if (flag1 & 0x40)
+        const auto aboveLayer = [&](u32 color)
         {
-            eva = flag1 & 0x1F;
-            evb = 16 - eva;
-        }
-        else
-        {
-            eva = GPU2D.EVA;
-            evb = GPU2D.EVB;
-        }
-    }
-    else if ((flag1 & 0x40) && (blendCnt & target2))
-    {
-        // 3D layer blending
-
-        coloreffect = 4;
-    }
-    else
-    {
-        if      (flag1 & 0x80) flag1 = 0x10;
-        else if (flag1 & 0x40) flag1 = 0x01;
-
-        if ((blendCnt & flag1) && (WindowMask[i] & 0x20))
-        {
-            coloreffect = (blendCnt >> 6) & 0x3;
-
-            if (coloreffect == 1)
+            const u32 flags = color >> 24;
+            if (flags & 0x90)
+                return LayerOrderKey(4, (ActiveSprites->Pixels[x] & OBJ_BGPrioMask) >> 16) < LayerOrderKey(0, priority);
+            if (flags & 0x0F)
             {
-                if (blendCnt & target2)
-                {
-                    eva = GPU2D.EVA;
-                    evb = GPU2D.EVB;
-                }
-                else
-                    coloreffect = 0;
+                const u32 other = __builtin_ctz(flags & 0x0F);
+                const u32 otherPriority = GPU2D.BGCnt[other] & 3;
+                return LayerOrderKey(other, otherPriority) < LayerOrderKey(0, priority);
             }
+            return false;
+        };
+
+        u32 top = BGOBJLine[x];
+        u32 second = BGOBJLine[x + 256];
+        if (is3D(top))
+        {
+            top = Under3D[x];
+            second = Under3D[x + 256];
         }
-    }
+        else if (is3D(second))
+            second = Under3D[x];
 
-    switch (coloreffect)
-    {
-        case 0: return val1;
-        case 1: return ColorBlend4(val1, val2, eva, evb);
-        case 2: return ColorBrightnessUp(val1, GPU2D.EVY, 0x8);
-        case 3: return ColorBrightnessDown(val1, GPU2D.EVY, 0x7);
-        case 4: return ColorBlend5(val1, val2);
+        const bool layerOnTop = !aboveLayer(top);
+        if (!layerOnTop && aboveLayer(second))
+            continue;
+        const auto effect = ResolveColorEffect(x, layerOnTop ? placeholder : top, layerOnTop ? top : placeholder);
+        pixel = {ColorComposite(x, top, second), top,
+                 effect.Pack() | (layerOnTop ? 8u : 0u) | 16u};
     }
-
-    return val1;
 }
 
 void SoftRenderer2D::DrawScanline(u32 line)
 {
     u32* dst = Parent.Output2D[GPU2D.Num];
+    Capture3DCompositionReady = false;
 
     if (!GPU2D.Enabled)
     {
@@ -138,6 +194,84 @@ void SoftRenderer2D::DrawScanline(u32 line)
         return;
     }
 
+    const bool separatePresentation = PrepareScanlineLayers();
+    // Mode 0 on Engine B has four text BGs. The cache covers the standard BG
+    // palette and both OBJ palettes. Windowed rows still calculate their masks.
+    if (GPU2D.Num && !(GPU2D.DispCnt & (7u | 0xE000u)) && CaptureLayers && !MovieRow.Pixels &&
+        !separatePresentation && line < 192 && !UsesExtendedTextPalette())
+    {
+        DrawCachedTextRow(line, dst);
+        return;
+    }
+    DrawScanline_BGOBJ(line, dst);
+
+    if (separatePresentation && (CenteredSpritesReady || CenteredBackgroundNeeded))
+    {
+        // Keep Output2D[0] native for DoCapture. Only the direct LCD output
+        // consumes this second line, which uses the same VRAM and OBJ snapshot.
+        CenterAffineBackgrounds = true;
+        if (CenteredSpritesReady)
+        {
+            ActiveSprites = &CenteredSprites;
+            ApplySpriteMosaicX();
+        }
+        DrawScanline_BGOBJ(line, Parent.MainPresentationLine);
+        Parent.MainDisplayLine = Parent.MainPresentationLine;
+    }
+}
+
+bool SoftRenderer2D::UsesExtendedTextPalette() const
+{
+    if (!(GPU2D.DispCnt & (1u << 30))) return false;
+    for (u32 bg = 0; bg < 4; ++bg)
+        if ((GPU2D.LayerEnable & (1u << bg)) && (GPU2D.BGCnt[bg] & 0x80)) return true;
+    return false;
+}
+
+void SoftRenderer2D::DrawCachedTextRow(u32 line, u32* dst)
+{
+    if (!TextRows) TextRows = std::make_unique<TextRowCache>();
+    auto& row = TextRows->Rows[line];
+    TextRowCache::Inputs inputs {};
+    inputs.BGRevision = GPU.FlatBBGRevision;
+    inputs.OBJPaletteRevision = GPU.FlatBOBJExtPalRevision;
+    std::copy_n(GPU2D.BGCnt, 4, inputs.Control);
+    std::copy_n(GPU2D.BGXPos, 4, inputs.ScrollX);
+    std::copy_n(GPU2D.BGYPos, 4, inputs.ScrollY);
+    inputs.Layers = GPU2D.LayerEnable;
+    inputs.Blend = GPU2D.BlendCnt;
+    inputs.EVA = GPU2D.EVA;
+    inputs.EVB = GPU2D.EVB;
+    inputs.EVY = GPU2D.EVY;
+    inputs.SpriteCount = ActiveSprites->Count;
+    inputs.FullPrecision = Parent.CapturePresentationFullPrecision;
+    inputs.MosaicLine = GPU2D.BGMosaicLine;
+    inputs.MosaicX = GPU2D.BGMosaicSize[0];
+    const auto* palette = GPU.Palette + 0x400;
+    // The OBJ snapshot is taken at prefetch, including any earlier VRAM/OAM
+    // state. Use its actual samples even if the guest changed OBJ registers.
+    if (row.Valid && !std::memcmp(&row.State, &inputs, sizeof(inputs)) &&
+        !std::memcmp(row.Palette, palette, sizeof(row.Palette)) &&
+        !std::memcmp(row.Sprites, ActiveSprites->Pixels, sizeof(row.Sprites)))
+    {
+        std::memcpy(dst, row.Colors, sizeof(row.Colors));
+        std::memcpy(CaptureLayers, row.Layers, sizeof(row.Layers));
+        std::memcpy(BGOBJLine, row.Stack, sizeof(row.Stack));
+        std::memset(WindowMask, 0xFF, sizeof(WindowMask));
+        return;
+    }
+    DrawScanline_BGOBJ(line, dst);
+    row.State = inputs;
+    std::memcpy(row.Palette, palette, sizeof(row.Palette));
+    std::memcpy(row.Sprites, ActiveSprites->Pixels, sizeof(row.Sprites));
+    std::memcpy(row.Colors, dst, sizeof(row.Colors));
+    std::memcpy(row.Layers, CaptureLayers, sizeof(row.Layers));
+    std::memcpy(row.Stack, BGOBJLine, sizeof(row.Stack));
+    row.Valid = true;
+}
+
+bool SoftRenderer2D::PrepareScanlineLayers()
+{
     if (GPU2D.Num == 0)
     {
         auto bgDirty = GPU.VRAMDirty_ABG.DeriveState(GPU.VRAMMap_ABG, GPU);
@@ -158,20 +292,27 @@ void SoftRenderer2D::DrawScanline(u32 line)
     }
 
     // render BG layers and sprites
-    DrawScanline_BGOBJ(line, dst);
+    const auto sources = DisplayCaptureLayout::DecodeSources(GPU.CaptureCnt);
+    const bool captureNeedsNative = Sampling == AffineSampling::PixelCentersWithNativeCapture &&
+        GPU.CaptureEnable && !sources.Direct3D && sources.ReadsA();
+    const bool separatePresentation = captureNeedsNative &&
+        (((GPU2D.DispCnt >> 16) & 3) == 1 || Parent.CapturePresentationFullPrecision);
+    CenterAffineBackgrounds = Sampling != AffineSampling::Native && !captureNeedsNative;
+    CheckForAffineBackgrounds = separatePresentation;
+    CenteredBackgroundNeeded = false;
+
+    ActiveSprites = CenteredSpritesReady && !captureNeedsNative ? &CenteredSprites : &PrimarySprites;
+    ApplySpriteMosaicX();
+    return separatePresentation;
 }
 
-#define DoDrawBG(type, line, num) \
+#define DoDrawBG(type, line, num, raw) \
     do \
     { \
         if ((bgCnt[num] & (1<<6)) && (GPU2D.BGMosaicSize[0] > 0)) \
-        { \
-            DrawBG_##type<true>(line, num); \
-        } \
+            DrawBG_##type<true, raw>(line, num); \
         else \
-        { \
-            DrawBG_##type<false>(line, num); \
-        } \
+            DrawBG_##type<false, raw>(line, num); \
     } while (false)
 
 #define DoDrawBG_Large(line) \
@@ -187,7 +328,7 @@ void SoftRenderer2D::DrawScanline(u32 line)
         } \
     } while (false)
 
-template<u32 bgmode>
+template<u32 bgmode, bool operandsOnly>
 void SoftRenderer2D::DrawScanlineBGMode(u32 line)
 {
     u32 dispCnt = GPU2D.DispCnt;
@@ -199,11 +340,11 @@ void SoftRenderer2D::DrawScanlineBGMode(u32 line)
             if (GPU2D.LayerEnable & (1<<3))
             {
                 if (bgmode >= 3)
-                    DoDrawBG(Extended, line, 3);
+                    DoDrawBG(Extended, line, 3, operandsOnly);
                 else if (bgmode >= 1)
-                    DoDrawBG(Affine, line, 3);
+                    DoDrawBG(Affine, line, 3, operandsOnly);
                 else
-                    DoDrawBG(Text, line, 3);
+                    DoDrawBG(Text, line, 3, operandsOnly);
             }
         }
         if ((bgCnt[2] & 0x3) == i)
@@ -211,18 +352,18 @@ void SoftRenderer2D::DrawScanlineBGMode(u32 line)
             if (GPU2D.LayerEnable & (1<<2))
             {
                 if (bgmode == 5)
-                    DoDrawBG(Extended, line, 2);
+                    DoDrawBG(Extended, line, 2, operandsOnly);
                 else if (bgmode == 4 || bgmode == 2)
-                    DoDrawBG(Affine, line, 2);
+                    DoDrawBG(Affine, line, 2, operandsOnly);
                 else
-                    DoDrawBG(Text, line, 2);
+                    DoDrawBG(Text, line, 2, operandsOnly);
             }
         }
         if ((bgCnt[1] & 0x3) == i)
         {
             if (GPU2D.LayerEnable & (1<<1))
             {
-                DoDrawBG(Text, line, 1);
+                DoDrawBG(Text, line, 1, operandsOnly);
             }
         }
         if ((bgCnt[0] & 0x3) == i)
@@ -230,12 +371,14 @@ void SoftRenderer2D::DrawScanlineBGMode(u32 line)
             if (GPU2D.LayerEnable & (1<<0))
             {
                 if (!GPU2D.Num && (dispCnt & 0x8))
-                    DrawBG_3D();
+                {
+                    if constexpr (!operandsOnly) DrawBG_3D();
+                }
                 else
-                    DoDrawBG(Text, line, 0);
+                    DoDrawBG(Text, line, 0, operandsOnly);
             }
         }
-        if ((GPU2D.LayerEnable & (1<<4)) && NumSprites)
+        if (!operandsOnly && (GPU2D.LayerEnable & (1<<4)) && ActiveSprites->Count)
         {
             InterleaveSprites(i);
         }
@@ -264,7 +407,7 @@ void SoftRenderer2D::DrawScanlineBGMode6(u32 line)
                     DrawBG_3D();
             }
         }
-        if ((GPU2D.LayerEnable & (1<<4)) && NumSprites)
+        if ((GPU2D.LayerEnable & (1<<4)) && ActiveSprites->Count)
         {
             InterleaveSprites(i);
         }
@@ -283,7 +426,7 @@ void SoftRenderer2D::DrawScanlineBGMode7(u32 line)
         {
             if (GPU2D.LayerEnable & (1<<1))
             {
-                DoDrawBG(Text, line, 1);
+                DoDrawBG(Text, line, 1, false);
             }
         }
         if ((bgCnt[0] & 0x3) == i)
@@ -293,13 +436,29 @@ void SoftRenderer2D::DrawScanlineBGMode7(u32 line)
                 if (!GPU2D.Num && (dispCnt & 0x8))
                     DrawBG_3D();
                 else
-                    DoDrawBG(Text, line, 0);
+                    DoDrawBG(Text, line, 0, false);
             }
         }
-        if ((GPU2D.LayerEnable & (1<<4)) && NumSprites)
+        if ((GPU2D.LayerEnable & (1<<4)) && ActiveSprites->Count)
         {
             InterleaveSprites(i);
         }
+    }
+}
+
+template<bool operandsOnly>
+void SoftRenderer2D::DrawBackgroundLayers(u32 line)
+{
+    switch (GPU2D.DispCnt & 0x7)
+    {
+        case 0: DrawScanlineBGMode<0, operandsOnly>(line); break;
+        case 1: DrawScanlineBGMode<1, operandsOnly>(line); break;
+        case 2: DrawScanlineBGMode<2, operandsOnly>(line); break;
+        case 3: DrawScanlineBGMode<3, operandsOnly>(line); break;
+        case 4: DrawScanlineBGMode<4, operandsOnly>(line); break;
+        case 5: DrawScanlineBGMode<5, operandsOnly>(line); break;
+        case 6: if constexpr (!operandsOnly) DrawScanlineBGMode6(line); break;
+        case 7: if constexpr (!operandsOnly) DrawScanlineBGMode7(line); break;
     }
 }
 
@@ -326,63 +485,145 @@ void SoftRenderer2D::DrawScanline_BGOBJ(u32 line, u32* dst)
     }
 
     if (GPU2D.DispCnt & 0xE000)
-        GPU2D.CalculateWindowMask(WindowMask, OBJWindow);
+        GPU2D.CalculateWindowMask(WindowMask, ActiveSprites->Window);
     else
         memset(WindowMask, 0xFF, 256);
 
-    ApplySpriteMosaicX();
     CurBGXMosaicTable = MosaicTable[GPU2D.BGMosaicSize[0]].data();
 
-    switch (GPU2D.DispCnt & 0x7)
+    if (CaptureLayers && !ActiveSprites->Count && !GPU2D.BlendCnt && !(GPU2D.DispCnt & 0xE000) &&
+        (GPU2D.Num || !(GPU2D.DispCnt & 8) || !(GPU2D.LayerEnable & 1)))
     {
-        case 0: DrawScanlineBGMode<0>(line); break;
-        case 1: DrawScanlineBGMode<1>(line); break;
-        case 2: DrawScanlineBGMode<2>(line); break;
-        case 3: DrawScanlineBGMode<3>(line); break;
-        case 4: DrawScanlineBGMode<4>(line); break;
-        case 5: DrawScanlineBGMode<5>(line); break;
-        case 6: DrawScanlineBGMode6(line); break;
-        case 7: DrawScanlineBGMode7(line); break;
+        // An empty OBJ prefetch leaves every priority at zero. Open windows and
+        // disabled effects make the top background sample the exact LCD color.
+        static constexpr auto openRow = [] {
+            std::array<DisplayCaptureLayerPixel, 256> pixels {};
+            for (auto& pixel : pixels) pixel.WindowPriority = 0xFF;
+            return pixels;
+        }();
+        std::copy(openRow.begin(), openRow.end(), CaptureLayers);
+        ObservedOBJPriorityMask = 0;
+        DrawBackgroundLayers<false>(line);
+        std::copy_n(BGOBJLine, 256, dst);
+    }
+    else
+    {
+        RecordSpriteLayer();
+        DrawBackgroundLayers<false>(line);
+        for (int i = 0; i < 256; ++i)
+            dst[i] = ColorComposite(i, BGOBJLine[i], BGOBJLine[256+i]);
     }
 
-    // color special effects
-    // can likely be optimized
-
-    for (int i = 0; i < 256; i++)
-    {
-        u32 val1 = BGOBJLine[i];
-        u32 val2 = BGOBJLine[256+i];
-
-        dst[i] = ColorComposite(i, val1, val2);
+    if (MovieRow.Pixels) {
+        const auto* addresses = MovieRow.Layer == 16 ? GetSpriteCaptureAddresses(line) : nullptr;
+        for (unsigned x = 0; x < 256; ++x) {
+            const u32 tag = BGOBJLine[x] >> 24;
+            u32 control = 0;
+            if (MovieRow.Layer == tag && tag != 16)
+                control = MovieRow.Control;
+            else if (addresses && tag == 0xd0) {
+                const u32 raw = addresses[x];
+                const u32 address = raw & DisplayCaptureSpritePixel::AddressMask;
+                const u32 offset = (address & 0x1ffff) - MovieRow.Base;
+                if ((raw & ~DisplayCaptureSpritePixel::AddressMask) == DisplayCaptureSpritePixel::Valid &&
+                    SpriteCaptureMapping[(address >> 14) & (GPU2D.Num ? 7 : 15)] == (1u << MovieRow.Bank) &&
+                    offset < MovieRow.Height * 512 && (offset & 511) == 2*x)
+                    control = MovieRow.Control | (offset / 512 + 1);
+            }
+            if (MovieRow.Scanout) {
+                const u32 c=BGOBJLine[x];
+                MovieRow.Scanout[x]=((c>>1)&31)|((c>>4)&0x3e0)|((c>>7)&0x7c00);
+            }
+            MovieRow.Pixels[x] = control && !ResolveColorEffect(int(x), BGOBJLine[x], BGOBJLine[x+256]).Mode ? control : 0;
+        }
     }
+    if (Capture3DCompositionReady)
+        RecordCapture3DComposition(dst);
+}
+
+void SoftRenderer2D::RecordSpriteLayer()
+{
+    // The winning OBJ sample and window permissions are independent of BG
+    // decoding. Resolve once for both the native interleave and raw observers.
+    ObservedOBJPriorityMask = 0;
+    if (CaptureLayers)
+    {
+        std::fill_n(CaptureLayers, 256, DisplayCaptureLayerPixel{});
+        const auto* palette = reinterpret_cast<const u16*>(GPU.Palette + (GPU2D.Num ? 0x600 : 0x200));
+        const auto* extended = GPU2D.GetOBJExtPal();
+        for (u32 x = 0; x < 256; ++x)
+        {
+            const u32 sprite = ActiveSprites->Pixels[x];
+            const u32 priority = (sprite & OBJ_BGPrioMask) >> 16;
+            CaptureLayers[x].WindowPriority = WindowMask[x] | (priority << 8);
+            if ((GPU2D.LayerEnable & 16) && (CaptureUnwindowedLayers || (WindowMask[x] & 16)) && (sprite & OBJ_IsOpaque))
+            {
+                CaptureLayers[x].OBJ = ResolveSpriteColor(sprite, palette, extended);
+                if (WindowMask[x] & 16) ObservedOBJPriorityMask |= 1u << priority;
+            }
+        }
+    }
+
 }
 
 
 void SoftRenderer2D::DrawPixel(u32* dst, u16 color, u32 flag)
 {
-    u8 r = (color & 0x001F) << 1;
-    u8 g = ((color & 0x03E0) >> 4) | ((color & 0x8000) >> 15);
-    u8 b = (color & 0x7C00) >> 9;
-
+    if (CaptureUnwindowedLayers)
+    {
+        DrawBackgroundColor(u32(dst-BGOBJLine),PackBGOBJColor(color,flag),__builtin_ctz(flag>>24));
+        return;
+    }
+    const u32 packed = PackBGOBJColor(color, flag);
+    if (CaptureLayers)
+        CaptureLayers[dst-BGOBJLine].BG[__builtin_ctz(flag>>24)] = packed;
     *(dst+256) = *dst;
-    *dst = r | (g << 8) | (b << 16) | flag;
+    *dst = packed;
+}
+
+template<bool operandsOnly>
+void SoftRenderer2D::DrawBackgroundPixel(u32 x, u16 color, u32 background)
+{
+    const u32 tag = 0x01000000u << background;
+    if constexpr (operandsOnly)
+        CaptureLayers[x].BG[background] = PackBGOBJColor(color, tag);
+    else
+        DrawPixel(&BGOBJLine[x], color, tag);
+}
+
+template<bool operandsOnly>
+void SoftRenderer2D::DrawBackgroundColor(u32 x, u32 color, u32 background)
+{
+    if constexpr (operandsOnly)
+    {
+        CaptureLayers[x].BG[background] = color;
+        return;
+    }
+    const bool visible = (WindowMask[x] & (1u<<background)) != 0;
+    if (CaptureLayers && (CaptureUnwindowedLayers || visible)) CaptureLayers[x].BG[background] = color;
+    if (!visible) return;
+    BGOBJLine[x+256] = BGOBJLine[x];
+    BGOBJLine[x] = color;
 }
 
 void SoftRenderer2D::DrawBG_3D()
 {
+    const auto sources = DisplayCaptureLayout::DecodeSources(GPU.CaptureCnt);
+    Capture3DCompositionReady = Parent.ObserveCapture3DComposition && Parent.ObserveCaptureLines &&
+        GPU.CaptureEnable && !sources.Direct3D && sources.UsesA();
+    if (Capture3DCompositionReady)
+        std::copy_n(BGOBJLine, Under3D.size(), Under3D.data());
+
     for (int i = 0; i < 256; i++)
     {
         u32 c = Parent.Output3D[i];
 
         if ((c >> 24) == 0) continue;
-        if (!(WindowMask[i] & 0x01)) continue;
-
-        BGOBJLine[i+256] = BGOBJLine[i];
-        BGOBJLine[i] = c | 0x40000000;
+        DrawBackgroundColor(i,c | 0x40000000,0);
     }
 }
 
-template<bool mosaic>
+template<bool mosaic, bool operandsOnly>
 void SoftRenderer2D::DrawBG_Text(u32 line, u32 bgnum)
 {
     // workaround for backgrounds missing on aarch64 with lto build
@@ -488,13 +729,13 @@ void SoftRenderer2D::DrawBG_Text(u32 line, u32 bgnum)
             }
 
             // draw pixel
-            if (WindowMask[i] & (1<<bgnum))
+            if (CaptureUnwindowedLayers || (WindowMask[i] & (1<<bgnum)))
             {
                 u32 tilexoff = (curtile & (1<<10)) ? (7-(xpos&0x7)) : (xpos&0x7);
                 color = bgvram[(pixelsaddr + tilexoff) & bgvrammask];
 
                 if (color)
-                    DrawPixel(&BGOBJLine[i], curpal[color], 0x01000000<<bgnum);
+                    DrawBackgroundPixel<operandsOnly>(i, curpal[color], bgnum);
             }
 
             xoff++;
@@ -534,7 +775,7 @@ void SoftRenderer2D::DrawBG_Text(u32 line, u32 bgnum)
             }
 
             // draw pixel
-            if (WindowMask[i] & (1<<bgnum))
+            if (CaptureUnwindowedLayers || (WindowMask[i] & (1<<bgnum)))
             {
                 u32 tilexoff = (curtile & (1<<10)) ? (7-(xpos&0x7)) : (xpos&0x7);
                 if (tilexoff & 0x1)
@@ -547,7 +788,7 @@ void SoftRenderer2D::DrawBG_Text(u32 line, u32 bgnum)
                 }
 
                 if (color)
-                    DrawPixel(&BGOBJLine[i], curpal[color], 0x01000000<<bgnum);
+                    DrawBackgroundPixel<operandsOnly>(i, curpal[color], bgnum);
             }
 
             xoff++;
@@ -555,7 +796,29 @@ void SoftRenderer2D::DrawBG_Text(u32 line, u32 bgnum)
     }
 }
 
-template<bool mosaic>
+std::pair<s32, s32> SoftRenderer2D::AffineBGOrigin(u32 rotation, bool mosaic)
+{
+    s32 x = GPU2D.BGXRefInternal[rotation];
+    s32 y = GPU2D.BGYRefInternal[rotation];
+    if (!mosaic && (CenterAffineBackgrounds || CheckForAffineBackgrounds))
+    {
+        // Transform the half-pixel offset on both axes in BG 8.8 coordinates.
+        const s32 offsetX = (GPU2D.BGRotA[rotation] + GPU2D.BGRotB[rotation]) >> 1;
+        const s32 offsetY = (GPU2D.BGRotC[rotation] + GPU2D.BGRotD[rotation]) >> 1;
+        if (CenterAffineBackgrounds)
+        {
+            x += offsetX;
+            y += offsetY;
+        }
+        else if (offsetX || offsetY)
+        {
+            CenteredBackgroundNeeded = true;
+        }
+    }
+    return {x, y};
+}
+
+template<bool mosaic, bool operandsOnly>
 void SoftRenderer2D::DrawBG_Affine(u32 line, u32 bgnum)
 {
     u16 bgcnt = GPU2D.BGCnt[bgnum];
@@ -580,8 +843,7 @@ void SoftRenderer2D::DrawBG_Affine(u32 line, u32 bgnum)
     s16 rotA = GPU2D.BGRotA[bgnum-2];
     s16 rotC = GPU2D.BGRotC[bgnum-2];
 
-    s32 rotX = GPU2D.BGXRefInternal[bgnum-2];
-    s32 rotY = GPU2D.BGYRefInternal[bgnum-2];
+    auto [rotX, rotY] = AffineBGOrigin(bgnum-2, mosaic);
 
     u8* bgvram;
     u32 bgvrammask;
@@ -607,9 +869,19 @@ void SoftRenderer2D::DrawBG_Affine(u32 line, u32 bgnum)
 
     yshift -= 3;
 
-    for (int i = 0; i < 256; i++)
+    int first = 0, end = 256;
+    if (!mosaic && overflowmask && AffineBounds[bgnum - 2])
     {
-        if (WindowMask[i] & (1<<bgnum))
+        const auto& bounds = *AffineBounds[bgnum - 2];
+        AffineTileBounds::Clip(rotX, rotA, bounds.Left, bounds.Right, first, end);
+        AffineTileBounds::Clip(rotY, rotC, bounds.Top, bounds.Bottom, first, end);
+        if (first >= end) return;
+        rotX += first * rotA;
+        rotY += first * rotC;
+    }
+    for (int i = first; i < end; i++)
+    {
+        if (CaptureUnwindowedLayers || (WindowMask[i] & (1<<bgnum)))
         {
             s32 finalX, finalY;
             if (mosaic)
@@ -635,7 +907,7 @@ void SoftRenderer2D::DrawBG_Affine(u32 line, u32 bgnum)
                 color = bgvram[(tilesetaddr + (curtile << 6) + (tileyoff << 3) + tilexoff) & bgvrammask];
 
                 if (color)
-                    DrawPixel(&BGOBJLine[i], pal[color], 0x01000000<<bgnum);
+                    DrawBackgroundPixel<operandsOnly>(i, pal[color], bgnum);
             }
         }
 
@@ -644,7 +916,7 @@ void SoftRenderer2D::DrawBG_Affine(u32 line, u32 bgnum)
     }
 }
 
-template<bool mosaic>
+template<bool mosaic, bool operandsOnly>
 void SoftRenderer2D::DrawBG_Extended(u32 line, u32 bgnum)
 {
     u16 bgcnt = GPU2D.BGCnt[bgnum];
@@ -662,22 +934,16 @@ void SoftRenderer2D::DrawBG_Extended(u32 line, u32 bgnum)
     s16 rotA = GPU2D.BGRotA[bgnum-2];
     s16 rotC = GPU2D.BGRotC[bgnum-2];
 
-    s32 rotX = GPU2D.BGXRefInternal[bgnum-2];
-    s32 rotY = GPU2D.BGYRefInternal[bgnum-2];
+    auto [rotX, rotY] = AffineBGOrigin(bgnum-2, mosaic);
 
     if (bgcnt & (1<<7))
     {
         // bitmap modes
 
-        u32 xmask, ymask;
-        u32 yshift;
-        switch ((bgcnt >> 14) & 0x3)
-        {
-            case 0: xmask = 0x07FFF; ymask = 0x07FFF; yshift = 7; break;
-            case 1: xmask = 0x0FFFF; ymask = 0x0FFFF; yshift = 8; break;
-            case 2: xmask = 0x1FFFF; ymask = 0x0FFFF; yshift = 9; break;
-            case 3: xmask = 0x1FFFF; ymask = 0x1FFFF; yshift = 9; break;
-        }
+        const auto bitmap = ExtendedBitmapLayout::Decode(bgcnt);
+        const u32 xmask = (bitmap.Width << 8) - 1;
+        const u32 ymask = (bitmap.Height << 8) - 1;
+        const u32 yshift = bitmap.RowShift;
 
         u32 ofxmask, ofymask;
         if (bgcnt & (1<<13))
@@ -691,17 +957,74 @@ void SoftRenderer2D::DrawBG_Extended(u32 line, u32 bgnum)
             ofymask = ~ymask;
         }
 
-        tilemapaddr = ((bgcnt & 0x1F00) << 6);
+        tilemapaddr = bitmap.MapOffset;
 
         if (bgcnt & (1<<2))
         {
             // direct color bitmap
+            if constexpr (!mosaic)
+            {
+                const u32 rotation = bgnum - 2;
+                if (GPU2D.Num && GPU2D.LayerEnable == (1u << bgnum) &&
+                    tilemapaddr == 0 && xmask == 0xFFFF && ymask == 0xFFFF &&
+                    rotA == 256 && rotC == 0 && GPU2D.BGRotB[rotation] == 0 &&
+                    GPU2D.BGRotD[rotation] == 256 && GPU2D.BGXRefInternal[rotation] == 0 &&
+                    GPU2D.BGYRefInternal[rotation] == static_cast<s32>(line << 8))
+                {
+                    const u32* row = Parent.CapturePresentationFullPrecision
+                        ? Parent.FindSubCapturePresentationLine(line, true) : nullptr;
+                    u32 colorMask = 0x003F3F3F;
+                    if (!row)
+                    {
+                        row = Parent.FindSubCapturePresentationLine(line, false);
+                        colorMask = 0x003E3E3E;
+                    }
+                    if (row)
+                    {
+                        for (int x = 0; x < 256; ++x)
+                        {
+                            if ((CaptureUnwindowedLayers || (WindowMask[x] & (1u << bgnum))) && (row[x] >> 24))
+                            {
+                                DrawBackgroundColor<operandsOnly>(x,(row[x] & colorMask) | (0x01000000u << bgnum),bgnum);
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+
+            CaptureBitmapPages capturePages;
+            const u32* copiedRow = nullptr;
+            if (Parent.CapturePresentationFullPrecision)
+            {
+                const auto& capture = *Parent.CapturePresentation;
+                if (capture.HasPrecision())
+                    capturePages = FindCaptureBitmapPages(false, 1u << yshift);
+                if constexpr (!mosaic)
+                {
+                    if (xmask == 0xFFFF && ymask == 0xFFFF && capture.HasCopiedVRAMLinks())
+                    {
+                        const u32 rotation = bgnum - 2;
+                        const BitmapRowSampling sampling {5, 256, 256, tilemapaddr,
+                            GPU2D.BGXRefInternal[rotation], GPU2D.BGYRefInternal[rotation],
+                            rotA, GPU2D.BGRotB[rotation], rotC, GPU2D.BGRotD[rotation], false};
+                        const int address = BitmapRowSourceAddress(sampling, bgvrammask + 1);
+                        if (address >= 0)
+                        {
+                            const u32 base = GPU2D.Num ? 0x06200000 : 0x06000000;
+                            copiedRow = capture.FindCopiedRow(base + address, bgvram + address, line);
+                        }
+                    }
+                }
+                if ((capturePages.Any || copiedRow) && !CenterAffineBackgrounds && CheckForAffineBackgrounds)
+                    CenteredBackgroundNeeded = true;
+            }
 
             u16 color;
 
             for (int i = 0; i < 256; i++)
             {
-                if (WindowMask[i] & (1<<bgnum))
+                if (CaptureUnwindowedLayers || (WindowMask[i] & (1<<bgnum)))
                 {
                     s32 finalX, finalY;
                     if (mosaic)
@@ -718,10 +1041,29 @@ void SoftRenderer2D::DrawBG_Extended(u32 line, u32 bgnum)
 
                     if (!(finalX & ofxmask) && !(finalY & ofymask))
                     {
-                        color = *(u16*)&bgvram[(tilemapaddr + (((((finalY & ymask) >> 8) << yshift) + ((finalX & xmask) >> 8)) << 1)) & bgvrammask];
-
-                        if (color & 0x8000)
-                            DrawPixel(&BGOBJLine[i], color & 0x7FFF, 0x01000000<<bgnum);
+                        const u32 pixel = (((finalY & ymask) >> 8) << yshift) + ((finalX & xmask) >> 8);
+                        const u32 address = (tilemapaddr + pixel * sizeof(u16)) & bgvrammask;
+                        const u32* retained = nullptr;
+                        if (CenterAffineBackgrounds)
+                        {
+                            if (copiedRow)
+                                retained = copiedRow + i;
+                            else if (capturePages.Any)
+                                retained = capturePages.Find(address);
+                        }
+                        if (retained)
+                        {
+                            if (*retained >> 24)
+                            {
+                                DrawBackgroundColor<operandsOnly>(i,(*retained & 0x003F3F3F) | (0x01000000u << bgnum),bgnum);
+                            }
+                        }
+                        else
+                        {
+                            color = *reinterpret_cast<const u16*>(bgvram + address);
+                            if (color & 0x8000)
+                                DrawBackgroundPixel<operandsOnly>(i, color & 0x7FFF, bgnum);
+                        }
                     }
                 }
 
@@ -740,7 +1082,7 @@ void SoftRenderer2D::DrawBG_Extended(u32 line, u32 bgnum)
 
             for (int i = 0; i < 256; i++)
             {
-                if (WindowMask[i] & (1<<bgnum))
+                if (CaptureUnwindowedLayers || (WindowMask[i] & (1<<bgnum)))
                 {
                     s32 finalX, finalY;
                     if (mosaic)
@@ -760,7 +1102,7 @@ void SoftRenderer2D::DrawBG_Extended(u32 line, u32 bgnum)
                         color = bgvram[(tilemapaddr + (((finalY & ymask) >> 8) << yshift) + ((finalX & xmask) >> 8)) & bgvrammask];
 
                         if (color)
-                            DrawPixel(&BGOBJLine[i], pal[color], 0x01000000<<bgnum);
+                            DrawBackgroundPixel<operandsOnly>(i, pal[color], bgnum);
                     }
                 }
 
@@ -807,10 +1149,39 @@ void SoftRenderer2D::DrawBG_Extended(u32 line, u32 bgnum)
         u8 color;
 
         yshift -= 3;
+        // The raw display route requests all background samples with an open window.
+        if constexpr (operandsOnly && !mosaic)
+        {
+            if (rotA == 256 && rotC == 0)
+            {
+                for (int x = 0; x < 256;)
+                {
+                    const u32 tx = (u32(rotX) >> 8) & 7;
+                    const int count = std::min(8 - int(tx), 256 - x);
+                    if (!((rotX | rotY) & overflowmask))
+                    {
+                        const u32 tileIndex = (((rotY & coordmask) >> 11) << yshift) + ((rotX & coordmask) >> 11);
+                        const u16 tile = *(u16*)&bgvram[(tilemapaddr + 2 * tileIndex) & bgvrammask];
+                        const u16* palette = extpal ? GPU2D.GetBGExtPal(bgnum, tile >> 12) : pal;
+                        const u32 row = ((u32(rotY) >> 8) & 7) ^ ((tile & (1 << 11)) ? 7 : 0);
+                        const u32 flip = (tile & (1 << 10)) ? 7 : 0;
+                        const u32 base = tilesetaddr + ((tile & 0x3FF) << 6) + 8 * row;
+                        for (int j = 0; j < count; ++j)
+                        {
+                            const u8 index = bgvram[(base + ((tx + j) ^ flip)) & bgvrammask];
+                            if (index) DrawBackgroundPixel<true>(x + j, palette[index], bgnum);
+                        }
+                    }
+                    rotX += 256 * count;
+                    x += count;
+                }
+                return;
+            }
+        }
 
         for (int i = 0; i < 256; i++)
         {
-            if (WindowMask[i] & (1<<bgnum))
+            if (CaptureUnwindowedLayers || (WindowMask[i] & (1<<bgnum)))
             {
                 s32 finalX, finalY;
                 if (mosaic)
@@ -842,7 +1213,7 @@ void SoftRenderer2D::DrawBG_Extended(u32 line, u32 bgnum)
                     color = bgvram[(tilesetaddr + ((curtile & 0x03FF) << 6) + (tileyoff << 3) + tilexoff) & bgvrammask];
 
                     if (color)
-                        DrawPixel(&BGOBJLine[i], curpal[color], 0x01000000<<bgnum);
+                        DrawBackgroundPixel<operandsOnly>(i, curpal[color], bgnum);
                 }
             }
 
@@ -889,8 +1260,7 @@ void SoftRenderer2D::DrawBG_Large(u32 line) // BG is always BG2
     s16 rotA = GPU2D.BGRotA[0];
     s16 rotC = GPU2D.BGRotC[0];
 
-    s32 rotX = GPU2D.BGXRefInternal[0];
-    s32 rotY = GPU2D.BGYRefInternal[0];
+    auto [rotX, rotY] = AffineBGOrigin(0, mosaic);
 
     u8* bgvram;
     u32 bgvrammask;
@@ -905,7 +1275,7 @@ void SoftRenderer2D::DrawBG_Large(u32 line) // BG is always BG2
 
     for (int i = 0; i < 256; i++)
     {
-        if (WindowMask[i] & (1<<2))
+        if (CaptureUnwindowedLayers || (WindowMask[i] & (1<<2)))
         {
             s32 finalX, finalY;
             if (mosaic)
@@ -954,25 +1324,17 @@ void SoftRenderer2D::ApplySpriteMosaicX()
     if (mosw == 0) return;
 
     u8 mosx = 0;
-    u32 latchcolor;
+    u32 latchcolor = 0;
     for (int i = 0; i < 256; i++)
     {
-        u32 curcolor = OBJLine[i];
-        bool latch = false;
-
-        if (mosx == 0)
-            latch = true;
-        else if (!(curcolor & OBJ_Mosaic))
-            latch = true;
-        else if (!(latchcolor & OBJ_Mosaic))
-            latch = true;
-        else if ((curcolor & OBJ_BGPrioMask) < (latchcolor & OBJ_BGPrioMask))
-            latch = true;
+        u32 curcolor = ActiveSprites->Pixels[i];
+        const bool latch = ShouldLatchOBJMosaic(mosx,curcolor&OBJ_Mosaic,latchcolor&OBJ_Mosaic,
+            curcolor&OBJ_BGPrioMask,latchcolor&OBJ_BGPrioMask);
 
         if (latch)
             latchcolor = curcolor;
 
-        OBJLine[i] = latchcolor;
+        ActiveSprites->Pixels[i] = latchcolor;
 
         if (mosx == mosw)
             mosx = 0;
@@ -983,29 +1345,129 @@ void SoftRenderer2D::ApplySpriteMosaicX()
 
 void SoftRenderer2D::InterleaveSprites(u32 prio)
 {
+    if (CaptureLayers && !(ObservedOBJPriorityMask & (1u << prio))) return;
     u32 attrmask = (prio << 16) | OBJ_IsOpaque;
     u16* pal = (u16*)&GPU.Palette[GPU2D.Num ? 0x600 : 0x200];
-    u16* extpal = GPU2D.GetOBJExtPal();
+    u16* extpal = CaptureLayers ? nullptr : GPU2D.GetOBJExtPal();
 
     for (u32 i = 0; i < 256; i++)
     {
-        if ((OBJLine[i] & OBJ_OpaPrioMask) != attrmask)
+        if ((ActiveSprites->Pixels[i] & OBJ_OpaPrioMask) != attrmask)
             continue;
         if (!(WindowMask[i] & 0x10))
             continue;
 
-        u16 color;
-        u32 pixel = OBJLine[i];
-
-        if (pixel & OBJ_DirectColor)
-            color = pixel & 0x7FFF;
-        else if (pixel & OBJ_StandardPal)
-            color = pal[pixel & 0xFF];
-        else
-            color = extpal[pixel & 0xFFF];
-
-        DrawPixel(&BGOBJLine[i], color, pixel & 0xFF000000);
+        BGOBJLine[i + 256] = BGOBJLine[i];
+        BGOBJLine[i] = CaptureLayers ? CaptureLayers[i].OBJ : ResolveSpriteColor(ActiveSprites->Pixels[i], pal, extpal);
     }
+}
+
+u32 SoftRenderer2D::ResolveSpriteColor(u32 pixel, const u16* pal, const u16* extpal) const
+{
+    u32 flags = pixel & 0xFF000000;
+    u16 color;
+    if (pixel & OBJ_DirectColor)
+    {
+        color = pixel & 0x7FFF;
+        if ((pixel & OBJ_CaptureColorMask) && Parent.CapturePresentationFullPrecision)
+            flags |= ((pixel >> 21) & 1) | ((pixel >> 14) & 0x100) | ((pixel >> 7) & 0x10000);
+    }
+    else if (pixel & OBJ_StandardPal)
+        color = pal[pixel & 0xFF];
+    else
+        color = extpal[pixel & 0xFFF];
+    return PackBGOBJColor(color, flags);
+}
+
+const DisplayCaptureLayerPixel* SoftRenderer2D::PrepareDisplayOperands(u32 y)
+{
+    // Full-precision direct-color bitmap samples can also come from retained
+    // capture images outside flattened BG VRAM.
+    const u32 mode = GPU2D.DispCnt & 7;
+    const auto usesDirectBitmap = [&](u32 bg) {
+        return (GPU2D.LayerEnable & (1u << bg)) && (GPU2D.BGCnt[bg] & 0x84) == 0x84;
+    };
+    if (Parent.CapturePresentationFullPrecision &&
+        ((mode >= 3 && usesDirectBitmap(3)) || (mode == 5 && usesDirectBitmap(2))))
+    {
+        RecordSpriteLayer();
+        DrawBackgroundLayers<true>(y);
+        return CaptureLayers;
+    }
+
+    if (!OperandRows)
+    {
+        OperandRows = std::make_unique<OperandRowCache>();
+        if (!GPU.EngineAOperandRevision) GPU.EngineAOperandRevision = 1;
+    }
+    auto& row = OperandRows->Rows[y];
+    OperandRowCache::Inputs inputs {};
+    inputs.Revision = GPU.EngineAOperandRevision;
+    inputs.Display = GPU2D.DispCnt;
+    inputs.Layers = GPU2D.LayerEnable;
+    inputs.FullPrecision = Parent.CapturePresentationFullPrecision;
+    inputs.Centered = CenterAffineBackgrounds;
+    for (unsigned bg = 0; bg < 4; ++bg)
+    {
+        inputs.Control[bg] = GPU2D.BGCnt[bg];
+        inputs.ScrollX[bg] = GPU2D.BGXPos[bg];
+        inputs.ScrollY[bg] = GPU2D.BGYPos[bg];
+        if ((inputs.Layers & (1u << bg)) && (inputs.Control[bg] & (1u << 6)))
+        {
+            inputs.MosaicWidth = GPU2D.BGMosaicSize[0];
+            inputs.MosaicLine = GPU2D.BGMosaicLine;
+        }
+    }
+    for (unsigned r = 0; r < 2; ++r)
+    {
+        inputs.RefX[r] = GPU2D.BGXRefInternal[r];
+        inputs.RefY[r] = GPU2D.BGYRefInternal[r];
+        inputs.RotA[r] = GPU2D.BGRotA[r];
+        inputs.RotB[r] = GPU2D.BGRotB[r];
+        inputs.RotC[r] = GPU2D.BGRotC[r];
+        inputs.RotD[r] = GPU2D.BGRotD[r];
+    }
+    // Sprite pixels contain the latched fetch, including per-pixel priority.
+    // Palette reads are live at draw time on both a cache hit and a miss.
+    if (row.Valid && !std::memcmp(&row.State, &inputs, sizeof(inputs)) &&
+        !std::memcmp(row.Palette, GPU.Palette, sizeof(row.Palette)) &&
+        !std::memcmp(row.Sprites, ActiveSprites->Pixels, sizeof(row.Sprites)))
+    {
+        ObservedOBJPriorityMask = row.OBJPriorityMask;
+        return row.Layers;
+    }
+    // Decode in host memory so the LCD upload and the Hybrid observer can
+    // both copy from it without reading back through the mapped upload buffer.
+    CaptureLayers = row.Layers;
+    RecordSpriteLayer();
+    DrawBackgroundLayers<true>(y);
+    row.Valid = true;
+    row.State = inputs;
+    row.OBJPriorityMask = ObservedOBJPriorityMask;
+    std::memcpy(row.Palette, GPU.Palette, sizeof(row.Palette));
+    std::memcpy(row.Sprites, ActiveSprites->Pixels, sizeof(row.Sprites));
+    return row.Layers;
+}
+
+void SoftRenderer2D::PrepareEngineALayerOperands(u32 y, EngineAPresentationLine& line, DisplayCaptureLayerPixel* pixels)
+{
+    // Decode the same scanline snapshot, without native CPU interleaving,
+    // 3D sampling or effects. Guest capture never enters this display-only route.
+    auto* observed = CaptureLayers;
+    CaptureLayers = pixels;
+    Capture3DCompositionReady = false;
+    PrepareScanlineLayers();
+    std::memset(WindowMask, 0xFF, sizeof(WindowMask));
+    CurBGXMosaicTable = MosaicTable[GPU2D.BGMosaicSize[0]].data();
+    const auto* source = PrepareDisplayOperands(y);
+    if (source != pixels) std::copy_n(source, 256, pixels);
+    if (observed && source != observed) std::copy_n(source, 256, observed);
+    CaptureLayers = observed;
+    line.Mode = EngineAPresentationLine::RawLayers;
+    line.Backdrop = PackBGOBJColor(*reinterpret_cast<const u16*>(GPU.Palette), 0x20000000);
+    for (u32 bg=0; bg<4; ++bg) line.Priorities |= (GPU2D.BGCnt[bg]&3u) << (bg*2u);
+    line.Blend = GPU2D.BlendCnt;
+    line.Factors = GPU2D.EVA | (GPU2D.EVB<<8u) | (GPU2D.EVY<<16u);
 }
 
 #define DoDrawSprite(type, ...) \
@@ -1038,29 +1500,48 @@ void SoftRenderer2D::DrawSprites(u32 line)
         GPU.MakeVRAMFlat_BOBJCoherent(objDirty);
     }
 
-    NumSprites = 0;
-    memset(OBJLine, 0, sizeof(OBJLine));
-    memset(OBJWindow, 0, sizeof(OBJWindow));
+    // The capture has the stride of a 2D bitmap. The primary Engine A
+    // sprite pass keeps raw VRAM for the guest capture source.
+    SpriteCapture.Any = false;
+    if (GPU2D.OBJEnable && Parent.CapturePresentationFullPrecision &&
+        Parent.CapturePresentation->HasPrecision() && !(GPU2D.DispCnt & 0x40))
+        SpriteCapture = FindCaptureBitmapPages(true, (GPU2D.DispCnt & 0x20) ? 256 : 128);
+    ActiveSprites = &PrimarySprites;
+    CenteredSpritesReady = false;
+    RecordSpriteCaptureAddresses = (Parent.ObserveCaptureLines || ObserveMovieSprites) && GPU2D.OBJEnable &&
+        !(GPU2D.DispCnt & 0x40) && !GPU2D.OBJMosaicSize[0] && !GPU2D.OBJMosaicSize[1];
+    if (RecordSpriteCaptureAddresses)
+    {
+        const auto* mapping = GPU2D.Num ? GPU.VRAMMap_BOBJ : GPU.VRAMMap_AOBJ;
+        std::copy_n(mapping, GPU2D.Num ? 8 : 16, SpriteCaptureMapping.data());
+    }
+    SpriteCaptureLine = line;
+    RasterizeAtPixelCenters = Sampling == AffineSampling::PixelCenters;
+    CheckForAffineSprites = Sampling == AffineSampling::PixelCentersWithNativeCapture;
+    RasterizeSprites(line);
+    if (CenteredSpritesReady)
+    {
+        ActiveSprites = &CenteredSprites;
+        RasterizeAtPixelCenters = true;
+        RasterizeSprites(line);
+    }
+}
+
+void SoftRenderer2D::RasterizeSprites(u32 line)
+{
+    *ActiveSprites = {};
+    ActiveSpriteCaptureAddresses = nullptr;
+    if (RecordSpriteCaptureAddresses)
+    {
+        auto& addresses = SpriteCaptureAddresses[ActiveSprites == &CenteredSprites];
+        addresses.fill(0);
+        ActiveSpriteCaptureAddresses = addresses.data();
+    }
 
     if (!GPU2D.OBJEnable)
         return;
 
     u16* oam = (u16*)&GPU.OAM[GPU2D.Num ? 0x400 : 0];
-
-    const s32 spritewidth[16] =
-    {
-        8, 16, 8, 8,
-        16, 32, 8, 8,
-        32, 32, 16, 8,
-        64, 64, 32, 8
-    };
-    const s32 spriteheight[16] =
-    {
-        8, 8, 16, 8,
-        16, 8, 32, 8,
-        32, 16, 32, 8,
-        64, 32, 64, 8
-    };
 
     for (int sprnum = 0; sprnum < 128; sprnum++)
     {
@@ -1073,8 +1554,8 @@ void SoftRenderer2D::DrawSprites(u32 line)
         bool iswin = (((attrib[0] >> 10) & 0x3) == 2);
 
         u32 sizeparam = (attrib[0] >> 14) | ((attrib[1] & 0xC000) >> 12);
-        s32 width = spritewidth[sizeparam];
-        s32 height = spriteheight[sizeparam];
+        s32 width = OBJGeometry::Widths[sizeparam];
+        s32 height = OBJGeometry::Heights[sizeparam];
         s32 boundwidth = width;
         s32 boundheight = height;
 
@@ -1110,33 +1591,86 @@ void SoftRenderer2D::DrawSprites(u32 line)
         else
             DoDrawSprite(Normal, sprnum, width, height, xpos, ypos);
 
-        NumSprites++;
+        ActiveSprites->Count++;
     }
 }
 
+SoftRenderer2D::CaptureBitmapPages SoftRenderer2D::FindCaptureBitmapPages(bool obj, u32 width) const
+{
+    CaptureBitmapPages pages;
+    if (width != 128 && width != 256)
+        return pages;
+
+    int captureInfo[32];
+    if (obj)
+        GPU2D.GetCaptureInfo_OBJ(captureInfo);
+    else
+        GPU2D.GetCaptureInfo_BG(captureInfo);
+    const u32 count = GPU2D.Num ? 8 : (obj ? 16 : 32);
+    for (u32 page = 0; page < count; ++page)
+    {
+        const auto* block = Parent.CapturePresentation->FindBlock(captureInfo[page], (page >> 1) & 3, width);
+        if (block)
+        {
+            pages.Pixels[page] = block + (page & 1) * (CaptureBitmapPages::PageBytes / sizeof(u16));
+            pages.Any = true;
+        }
+    }
+    return pages;
+}
+
+int SoftRenderer2D::ReadBitmapSpritePixel(const u8* vram, u32 address) const
+{
+    const auto* retained = SpriteCapture.Any && RasterizeAtPixelCenters
+        ? SpriteCapture.Find(address) : nullptr;
+    if (retained)
+    {
+        const u32 color = *retained;
+        if (!(color >> 24))
+            return -1;
+        const u32 lowBits = ((color & 1) << 21) | ((color & 0x100) << 14) |
+                            ((color & 0x10000) << 7);
+        return PackCaptureColor(color) | lowBits;
+    }
+    const u16 color = *reinterpret_cast<const u16*>(vram + address);
+    return (color & 0x8000) ? color : -1;
+}
+
+const u32* SoftRenderer2D::GetSpriteCaptureAddresses(u32 line) const
+{
+    if (!RecordSpriteCaptureAddresses || SpriteCaptureLine != line)
+        return nullptr;
+    const auto* mapping = GPU2D.Num ? GPU.VRAMMap_BOBJ : GPU.VRAMMap_AOBJ;
+    if (!std::equal(mapping, mapping + (GPU2D.Num ? 8 : 16), SpriteCaptureMapping.begin()))
+        return nullptr;
+    return SpriteCaptureAddresses[ActiveSprites == &CenteredSprites].data();
+}
+
 template<bool window>
-void SoftRenderer2D::DrawSpritePixel(int color, u32 pixelattr, s32 xpos)
+void SoftRenderer2D::DrawSpritePixel(int color, u32 pixelattr, s32 xpos, u32 captureAddress)
 {
     if (window)
     {
         if (color != -1)
-            OBJWindow[xpos] = 1;
+            ActiveSprites->Window[xpos] = 1;
     }
     else
     {
-        u32 oldpixel = OBJLine[xpos];
+        u32 oldpixel = ActiveSprites->Pixels[xpos];
         bool oldisopaque = !!(oldpixel & OBJ_IsOpaque);
         bool newisopaque = (color != -1);
         bool priocheck = (pixelattr & OBJ_BGPrioMask) < (oldpixel & OBJ_BGPrioMask);
 
         if (newisopaque && (!oldisopaque || priocheck))
         {
-            OBJLine[xpos] = color | pixelattr;
+            ActiveSprites->Pixels[xpos] = color | pixelattr;
+            if (ActiveSpriteCaptureAddresses)
+                ActiveSpriteCaptureAddresses[xpos] = captureAddress;
         }
         else if (!newisopaque && !oldisopaque)
         {
-            OBJLine[xpos] &= ~(OBJ_Mosaic | OBJ_BGPrioMask);
-            OBJLine[xpos] |= (pixelattr & (OBJ_IsSprite | OBJ_Mosaic | OBJ_BGPrioMask));
+            ActiveSprites->Pixels[xpos] &= ~(OBJ_Mosaic | OBJ_BGPrioMask);
+            ActiveSprites->Pixels[xpos] |= (pixelattr & (OBJ_IsSprite | OBJ_Mosaic | OBJ_BGPrioMask));
         }
     }
 }
@@ -1187,6 +1721,20 @@ void SoftRenderer2D::DrawSprite_Rotscale(u32 num, u32 boundwidth, u32 boundheigh
 
     s32 rotX = ((xoff-centerX) * rotA) + ((ypos-centerY) * rotB) + (width << 7);
     s32 rotY = ((xoff-centerX) * rotC) + ((ypos-centerY) * rotD) + (height << 7);
+    if (!(pixelattr & OBJ_Mosaic) && (RasterizeAtPixelCenters || CheckForAffineSprites))
+    {
+        const s32 offsetX = (rotA + rotB) >> 1;
+        const s32 offsetY = (rotC + rotD) >> 1;
+        if (RasterizeAtPixelCenters)
+        {
+            rotX += offsetX;
+            rotY += offsetY;
+        }
+        else if (offsetX || offsetY)
+        {
+            CenteredSpritesReady = true;
+        }
+    }
 
     width <<= 8;
     height <<= 8;
@@ -1200,6 +1748,9 @@ void SoftRenderer2D::DrawSprite_Rotscale(u32 num, u32 boundwidth, u32 boundheigh
         alpha++;
 
         pixelattr |= (0xC0000000 | (alpha << 24));
+
+        if (CheckForAffineSprites && SpriteCapture.Any)
+            CenteredSpritesReady = true;
 
         u32 pixelsaddr;
         if (GPU2D.DispCnt & 0x40)
@@ -1231,13 +1782,15 @@ void SoftRenderer2D::DrawSprite_Rotscale(u32 num, u32 boundwidth, u32 boundheigh
             }
         }
 
+        const u32 transform = DisplayCaptureSpritePixel::ExactAffineTransform(rotA, rotB, rotC, rotD);
         for (; xoff < boundwidth;)
         {
             if ((u32)rotX < width && (u32)rotY < height)
             {
-                color = *(u16*)&objvram[(pixelsaddr + ((rotY >> 8) * ytilefactor) + ((rotX >> 8) << 1)) & objvrammask];
-
-                DrawSpritePixel<window>((color&0x8000) ? color : -1, pixelattr, xpos);
+                const u32 address = pixelsaddr + ((rotY >> 8) * ytilefactor) + ((rotX >> 8) << 1);
+                const u32 mapped = address & objvrammask;
+                DrawSpritePixel<window>(ReadBitmapSpritePixel(objvram, mapped), pixelattr, xpos,
+                                        transform ? mapped | transform : 0);
             }
 
             rotX += rotA;
@@ -1375,6 +1928,9 @@ void SoftRenderer2D::DrawSprite_Normal(u32 num, u32 width, u32 height, s32 xpos,
 
         pixelattr |= (0xC0000000 | (alpha << 24));
 
+        if (CheckForAffineSprites && SpriteCapture.Any)
+            CenteredSpritesReady = true;
+
         u32 pixelsaddr = tilenum;
         if (GPU2D.DispCnt & 0x40)
         {
@@ -1419,13 +1975,14 @@ void SoftRenderer2D::DrawSprite_Normal(u32 num, u32 width, u32 height, s32 xpos,
             pixelstride = 2;
         }
 
+        const u32 captureFlags = DisplayCaptureSpritePixel::Valid |
+            ((attrib[1] & (1 << 12)) ? DisplayCaptureSpritePixel::FlipX : 0) |
+            ((attrib[1] & (1 << 13)) ? DisplayCaptureSpritePixel::FlipY : 0);
         for (; xoff < xend;)
         {
-            color = *(u16*)&objvram[pixelsaddr & objvrammask];
-
+            const u32 mapped = pixelsaddr & objvrammask;
+            DrawSpritePixel<window>(ReadBitmapSpritePixel(objvram, mapped), pixelattr, xpos, mapped | captureFlags);
             pixelsaddr += pixelstride;
-
-            DrawSpritePixel<window>((color&0x8000) ? color : -1, pixelattr, xpos);
 
             xoff++;
             xpos++;

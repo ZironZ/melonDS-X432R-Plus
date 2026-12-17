@@ -1,4 +1,5 @@
 #version 140
+// SHARED_OBJ_SOURCE_LAYOUT
 
 uniform usampler2D VRAMTex;
 uniform sampler2D PalTex;
@@ -63,17 +64,11 @@ vec4 GetSpritePixel(int sprite, ivec2 coord)
     {
         // 16-color
 
-        int tileoffset = uOAM[sprite].TileOffset +
-            ((coord.x >> 3) * 32) +
-            ((coord.y >> 3) * uOAM[sprite].TileStride) +
-            ((coord.x & 0x7) >> 1) +
-            ((coord.y & 0x7) << 2);
+        int tileoffset = int(OBJSourceAddress(0u,uint(uOAM[sprite].TileOffset),
+            uint(uOAM[sprite].TileStride),uint(coord.x),uint(coord.y)));
 
         int col = VRAMRead8(tileoffset);
-        if ((coord.x & 1) != 0)
-            col >>= 4;
-        else
-            col &= 0xF;
+        col = int(OBJSourceIndex(0u,uint(col),uint(coord.x)));
         col += uOAM[sprite].PalOffset;
 
         ret = GetOBJPalEntry(0, col);
@@ -83,11 +78,8 @@ vec4 GetSpritePixel(int sprite, ivec2 coord)
     {
         // 256-color
 
-        int tileoffset = uOAM[sprite].TileOffset +
-            ((coord.x >> 3) * 64) +
-            ((coord.y >> 3) * uOAM[sprite].TileStride) +
-             (coord.x & 0x7) +
-            ((coord.y & 0x7) << 3);
+        int tileoffset = int(OBJSourceAddress(1u,uint(uOAM[sprite].TileOffset),
+            uint(uOAM[sprite].TileStride),uint(coord.x),uint(coord.y)));
 
         int col = VRAMRead8(tileoffset);
 
@@ -98,9 +90,8 @@ vec4 GetSpritePixel(int sprite, ivec2 coord)
     {
         // direct color bitmap
 
-        int tileoffset = uOAM[sprite].TileOffset +
-            (coord.x * 2) +
-            (coord.y * uOAM[sprite].TileStride);
+        int tileoffset = int(OBJSourceAddress(2u,uint(uOAM[sprite].TileOffset),
+            uint(uOAM[sprite].TileStride),uint(coord.x),uint(coord.y)));
 
         int col = VRAMRead16(tileoffset);
 

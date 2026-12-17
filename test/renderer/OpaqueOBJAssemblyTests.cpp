@@ -34,7 +34,14 @@ int main(int argc, char** argv)
         Check(p.addShaderFromSourceCode(QOpenGLShader::Vertex,
             "#version 140\nvoid main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.0-1.0,0,1);}"), "vertex");
         QFile f(QString(SHADER_SOURCE_DIR) + '/' + name); Check(f.open(QIODevice::ReadOnly), "shader file");
-        bool compiled=p.addShaderFromSourceCode(QOpenGLShader::Fragment, f.readAll());
+        QByteArray code=f.readAll();
+        if (code.contains("// SHARED_TRANSPARENT_RGB_PADDING"))
+        {
+            QFile shared(QString(SHADER_SOURCE_DIR)+"/TransparentRGBPadding.glsl");
+            Check(shared.open(QIODevice::ReadOnly),"shared RGB padding");
+            code.replace("// SHARED_TRANSPARENT_RGB_PADDING",shared.readAll());
+        }
+        bool compiled=p.addShaderFromSourceCode(QOpenGLShader::Fragment, code);
         if (!compiled) std::fprintf(stderr,"%s: %s\n",name,p.log().toUtf8().constData());
         Check(compiled, "production fragment");
         Check(p.link(), "shader link");

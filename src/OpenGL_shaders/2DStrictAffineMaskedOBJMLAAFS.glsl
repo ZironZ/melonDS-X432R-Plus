@@ -3,12 +3,14 @@
 
 #version 140
 
+#ifndef VULKAN_MASKED_EDGE_SMOOTHING
 uniform sampler2D FinalColorTex;
 uniform sampler2D OBJMaskTex;
 uniform int uScaleFactor;
 uniform bool uDebugCoverage;
 
 out vec4 oColor;
+#endif
 
 const int maxSearchSteps = 12;
 
@@ -54,9 +56,15 @@ int SearchEdgeEnd(ivec2 coord, ivec2 tangent, ivec2 normal,
     return searchLimit + 1;
 }
 
+#ifdef VULKAN_MASKED_EDGE_SMOOTHING
+void SmoothMaskedEdge(ivec2 coord)
+#else
 void main()
+#endif
 {
+#ifndef VULKAN_MASKED_EDGE_SMOOTHING
     ivec2 coord = ivec2(gl_FragCoord.xy);
+#endif
     vec4 centerColor = texelFetch(FinalColorTex, coord, 0);
     bool centerMask = MaskAt(coord);
 

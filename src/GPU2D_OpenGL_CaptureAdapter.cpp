@@ -4,38 +4,13 @@
 #include <algorithm>
 
 #include "GPU_OpenGL.h"
+#include "CapturePresentation.h"
 #include "GPU2D_OpenGL.h"
 
 namespace melonDS
 {
 namespace
 {
-
-u32 PackedMasterBrightnessEffectState(u16 masterBrightness)
-{
-    const u32 mode = (masterBrightness >> 14) & 0x3;
-    const u32 factor = std::min<u32>(masterBrightness & 0x1F, 16);
-    return (mode << 8) | factor;
-}
-
-WholeSceneCaptureEffectOwner ConsumeEffectOwnerForCaptureRequest(
-    WholeSceneCaptureRequestKind requestKind)
-{
-    switch (requestKind)
-    {
-    case WholeSceneCaptureRequestKind::CapturedLayerConsumer:
-        return WholeSceneCaptureEffectOwner::CurrentEngine;
-    case WholeSceneCaptureRequestKind::DirectFinalConsumer:
-    case WholeSceneCaptureRequestKind::MainVRAMDisplayConsumer:
-        return WholeSceneCaptureEffectOwner::FinalDisplay;
-    case WholeSceneCaptureRequestKind::LiveOverlayProducer:
-    case WholeSceneCaptureRequestKind::HandoffConsumer:
-        return WholeSceneCaptureEffectOwner::CurrentEngine;
-    case WholeSceneCaptureRequestKind::None:
-    default:
-        return WholeSceneCaptureEffectOwner::None;
-    }
-}
 
 enum CaptureBackedRouteEventPublishRejectReason : u32
 {
@@ -684,10 +659,22 @@ GLRenderer2D::VisibleOBJCaptureDebug GLRenderer2D::BuildVisibleOBJCaptureDebug()
     int maxY = 0;
     int sourceAOnlyCount = 0;
     int fullSourceACount = 0;
+    // Type 4 addresses a 256-wide bitmap on an eight-pixel grid. Each
+    // mask covers eight LCD rows. Never count duplicated tiles twice.
+    std::array<u32, 24> coverage {};
+    bool identity = true;
 
     for (int i = 0; i < NumSprites; i++)
     {
         const auto& sprite = SpriteConfig.uOAM[i];
+        const int top = (sprite.Position[1] & 255) < 192 ? (sprite.Position[1] & 255) : sprite.Position[1];
+        const int x0 = std::max(0, sprite.Position[0]);
+        const int y0 = std::max(0, top);
+        const int x1 = std::min(256, sprite.Position[0] + sprite.BoundSize[0]);
+        const int y1 = std::min(192, top + sprite.BoundSize[1]);
+        if (x1 <= x0 || y1 <= y0)
+            continue;
+
         int captureBank = -1;
         if (sprite.Type == 3)
         {
@@ -701,12 +688,7 @@ GLRenderer2D::VisibleOBJCaptureDebug GLRenderer2D::BuildVisibleOBJCaptureDebug()
         }
         else
         {
-            const int x0 = std::max(0, sprite.Position[0]);
-            const int y0 = std::max(0, sprite.Position[1]);
-            const int x1 = std::min(256, sprite.Position[0] + sprite.BoundSize[0]);
-            const int y1 = std::min(192, sprite.Position[1] + sprite.BoundSize[1]);
-            if (x1 > x0 && y1 > y0)
-                debug.NonCaptureSpriteCount++;
+            debug.NonCaptureSpriteCount++;
             continue;
         }
 
@@ -725,13 +707,17 @@ GLRenderer2D::VisibleOBJCaptureDebug GLRenderer2D::BuildVisibleOBJCaptureDebug()
             fullSourceACount++;
         }
 
-        const int x0 = std::max(0, sprite.Position[0]);
-        const int y0 = std::max(0, sprite.Position[1]);
-        const int x1 = std::min(256, sprite.Position[0] + sprite.BoundSize[0]);
-        const int y1 = std::min(192, sprite.Position[1] + sprite.BoundSize[1]);
-        if (x1 <= x0 || y1 <= y0)
-            continue;
-
+        const int x = sprite.Position[0], y = sprite.Position[1] & 255;
+        const auto* matrix = sprite.Rotscale < 32 ? SpriteConfig.uRotscale[sprite.Rotscale] : nullptr;
+        const u32 span = CapturePresentation::IdentityOBJSpan(x, y, sprite.Size[0], sprite.TileOffset);
+        if (sprite.Type != 4 || sprite.PalOffset != 16 || !span || (y & 7) ||
+            sprite.Flip[0] || sprite.Flip[1] || sprite.Mosaic ||
+            sprite.Size[0] != sprite.BoundSize[0] || sprite.Size[1] != sprite.BoundSize[1] ||
+            (matrix && !CapturePresentation::IdentityMatrix(matrix[0], matrix[1], matrix[2], matrix[3])))
+            identity = false;
+        else
+            for (int row = y / 8; row < std::min(192, y + sprite.Size[1]) / 8; ++row)
+                coverage[row] |= span;
         minX = std::min(minX, x0);
         minY = std::min(minY, y0);
         maxX = std::max(maxX, x1);
@@ -751,19 +737,11 @@ GLRenderer2D::VisibleOBJCaptureDebug GLRenderer2D::BuildVisibleOBJCaptureDebug()
     debug.MaxX = maxX;
     debug.MaxY = maxY;
 
-    const int boundsWidth = maxX - minX;
-    const int boundsHeight = maxY - minY;
-    constexpr int screenArea = 256 * 192;
-    constexpr int stripArea = 256 * 128;
-    debug.FullScreen =
-        (boundsWidth >= 240 && boundsHeight >= 176) ||
-        (debug.CoverageArea >= (screenArea * 3) / 4);
-    debug.FullWidthTopStrip =
-        minX <= 0 &&
-        minY <= 0 &&
-        maxX >= 256 &&
-        boundsHeight >= 128 &&
-        debug.CoverageArea >= stripArea;
+    const auto full = [](u32 cells) { return cells == ~0u; };
+    debug.FullWidthTopStrip = identity && std::all_of(coverage.begin(), coverage.begin() + 16, full);
+    debug.FullScreen = debug.FullWidthTopStrip && std::all_of(coverage.begin() + 16, coverage.end(), full);
+    // A partial final band cannot borrow the explicit 256x128 strip path.
+    if (!debug.FullScreen && maxY != 128) debug.FullWidthTopStrip = false;
     debug.CurrentSourceAOnly = sourceAOnlyCount == debug.CaptureSpriteCount;
     debug.CurrentFullSourceA = fullSourceACount == debug.CaptureSpriteCount;
 
@@ -1424,8 +1402,8 @@ void GLRenderer2D::RecordSourceACaptureProductAssessmentTrace(
              kind == WholeSceneCaptureProductKind::RouteStateProduct)
         backgroundSource = SourceABackgroundSource::RouteProduct;
 
-    ResetWholeSceneRenderTrace();
-    RecordWholeSceneRenderTrace(WholeSceneRenderPath::SourceACaptureReplacement,
+    BeginWholeScenePresentation();
+    RecordWholeScenePresentation(WholeSceneRenderPath::SourceACaptureReplacement,
                                 ystart,
                                 yend,
                                 ScaleFactor > 1,
@@ -1454,6 +1432,35 @@ void GLRenderer2D::RecordSourceARejectedChoiceTrace(
 {
     RecordSourceACaptureResolution(MakeSourceARejectedResolution(choice, ystart, yend));
     RecordSourceACaptureChoiceDebug(choice);
+}
+
+bool GLRenderer2D::CanOverlayLiveCaptureSprites(int bank) const
+{
+    if (GPU2D.Num || !(LayerEnable & 16u) || !OBJEnable || !NumSprites ||
+        !CanUseCaptureBitmap(bank, true))
+        return false;
+
+    // The overlay replaces the bitmap with a background below every OBJ.
+    // Leave priority interleaving and captured sprites to the existing
+    // product selection. The endpoint passes handle layer brightness.
+    const int layer = (LayerEnable & 4u) ? 2 : 3;
+    u32 lowestPriority = 0;
+    bool mosaic = false;
+    for (int i = 0; i < NumSprites; ++i)
+    {
+        const auto& sprite = SpriteConfig.uOAM[i];
+        mosaic |= sprite.Mosaic != 0;
+        if (sprite.OBJMode != 0 || sprite.Type >= 2)
+            return false;
+        lowestPriority = std::max(lowestPriority, sprite.BGPrio);
+    }
+    for (const auto& row : ScanlineConfig.uScanline)
+    {
+        if (!row.EnableOBJ || !CapturePresentation::AboveBitmap(4, lowestPriority, layer, row.BGPrio[layer]) ||
+            CapturePresentation::MosaicActive(mosaic, row.MosaicSize[2], row.MosaicSize[3]))
+            return false;
+    }
+    return true;
 }
 
 GLRenderer2D::PreparedCaptureBackedExecution
@@ -1548,14 +1555,19 @@ GLRenderer2D::PrepareCapturedHandoffExecution(
         const bool useRouteBackgroundOverlay =
             ShouldUseHandoffRouteBackgroundOverlay(routeOverlayInputs);
 
-        if (useRouteBackgroundOverlay)
+        // An exact event also provides a clean 3D background. Its complete
+        // image can predate the current sprites even on a fresh bitmap upload.
+        const bool bitmapOverlay = exactEpochForVisibleBank && ystart == 0 && yend == 192 &&
+            CanOverlayLiveCaptureSprites(visibleDisplayCaptureBank);
+        if (useRouteBackgroundOverlay || bitmapOverlay)
         {
             background = UseActiveEpochHandoffBackground(handoffSlot,
-                                                                epoch.Serial,
-                                                                epoch.CaptureBank,
-                                                                epoch.Source3DSerial,
-                                                                epoch.Source3DSceneHash,
-                                                                epoch.SourcePresentationHash);
+                                                          epoch.Serial,
+                                                          epoch.CaptureBank,
+                                                          epoch.Source3DSerial,
+                                                          epoch.Source3DSceneHash,
+                                                          epoch.SourcePresentationHash);
+            background.BitmapOverlay = bitmapOverlay;
         }
         else if (exactEpochForVisibleBank)
         {
@@ -1845,7 +1857,7 @@ void GLRenderer2D::RecordHandoffCaptureProductAssessmentTrace(
     const bool backgroundOverlay =
         result.ProductRef.Kind ==
         WholeSceneCaptureProductKind::BackgroundProduct;
-    RecordWholeSceneRenderTrace(WholeSceneRenderPath::CaptureBackedHandoff,
+    RecordWholeScenePresentation(WholeSceneRenderPath::CaptureBackedHandoff,
                                 ystart,
                                 yend,
                                 ScaleFactor > 1,
@@ -1883,7 +1895,7 @@ void GLRenderer2D::RecordHandoffHybridTrace(const WholeSceneCaptureRequest& base
                                             int ystart,
                                             int yend)
 {
-    RecordWholeSceneRenderTrace(WholeSceneRenderPath::CaptureBackedHandoff, ystart, yend,
+    RecordWholeScenePresentation(WholeSceneRenderPath::CaptureBackedHandoff, ystart, yend,
                                 highRes3D, false, highRes3D, direct3DTex);
     RecordSourceABackgroundTrace(backgroundEpochSerial,
                                  backgroundSource,
@@ -1903,8 +1915,8 @@ void GLRenderer2D::RecordCaptureEpochOverlayTrace(
     int ystart,
     int yend)
 {
-    ResetWholeSceneRenderTrace();
-    RecordWholeSceneRenderTrace(WholeSceneRenderPath::CaptureEpochOverlay, ystart, yend,
+    BeginWholeScenePresentation();
+    RecordWholeScenePresentation(WholeSceneRenderPath::CaptureEpochOverlay, ystart, yend,
                                 ScaleFactor > 1, false, ScaleFactor > 1,
                                 input.Product.Tex);
     RecordSourceACaptureProductTrace(input.Plan.BackgroundEpochSerial,

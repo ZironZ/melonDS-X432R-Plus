@@ -5,9 +5,96 @@
 
 #include <algorithm>
 #include "GPU3D_TextureTypes.h"
+#include "GPU3D_TextureMipPolicy.h"
+#include "RendererSettings.h"
 
 namespace melonDS
 {
+
+// Whole-row views keep the DS format and row stride. An ordinary texture-cache
+// entry then tracks the bytes of the smaller view, including the filter halo.
+inline bool CanScaleTextureRowBand(bool enabled, RendererSettings::GLScaleAlgorithm algorithm,
+                                   int scale)
+{
+    if (!enabled || scale <= 1)
+        return false;
+    // The final resize is local at every output scale: Spline36 has six taps, xBRZ
+    // examines neighbouring edges, ArtCNN and CuNNy use bounded convolutions,
+    // and NNEDI3's four passes plus its phase correction reach <16 native rows.
+    using Algorithm = RendererSettings::GLScaleAlgorithm;
+    switch (algorithm)
+    {
+    case Algorithm::Spline36: case Algorithm::XBRZ: case Algorithm::ArtCNN:
+    case Algorithm::ArtCNNDN: case Algorithm::NNEDI3: case Algorithm::CuNNy4x32:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Conservative bounds for a one-pixel step, in DS 12.4 texture coordinates.
+struct TextureRowBandFilter
+{
+    u32 StepUV, StepV, Scale, MinMipDimension;
+};
+
+inline constexpr u32 TextureRowBandScalerRadius = 16;
+
+inline bool FilteredTextureRowBandFits(u32 width, u32 height, u32 rows,
+                                       u32 first, u32 last, const TextureRowBandFilter& filter)
+{
+    // Deferred entries can start native. Check both the native and scaled mip
+    // grids; a crop may reach the minimum dimension sooner than the sheet.
+    for (u32 scale : {1u, filter.Scale})
+    {
+        const u32 levels = TextureMipmapLevelCount(width * scale, height * scale, filter.MinMipDimension);
+        const u32 bandLevels = TextureMipmapLevelCount(width * scale, rows * scale, filter.MinMipDimension);
+        u32 spacing = 1;
+        for (u32 level = 1; level < levels && spacing * 16 < filter.StepUV * scale; ++level)
+        {
+            spacing *= 2;
+            if (level >= bandLevels || (rows * scale) % spacing)
+                return false;
+        }
+        // Allow for the half-pixel center adjustment, anisotropic taps along
+        // either derivative and both source blocks mixed by bilinear filtering at the coarsest mip.
+        const u32 reach = (2 * filter.StepV + 15) / 16 + (2 * spacing + scale - 1) / scale + 1;
+        const u32 start = first & ~(rows - 1);
+        // At the real repeat seam the sampler can wrap to the opposite edge
+        // of the original sheet. The scaler itself clamps at that edge.
+        if (first - start < reach + (start ? TextureRowBandScalerRadius : 0u) ||
+            start + rows - 1 - last < reach + (start + rows < height ? TextureRowBandScalerRadius : 0u))
+            return false;
+    }
+    return true;
+}
+
+inline u32 TextureRowBandParam(u32 param, s32 lowV, s32 highV,
+                               const TextureRowBandFilter* filter = nullptr)
+{
+    const u32 width = TextureWidth(param), height = TextureHeight(param);
+    // Unmodified T coordinates repeat in each aligned band. Mirroring, clamp
+    // and polygons crossing an outer wrap boundary need the original extent.
+    if (((param >> 26) & 7) != 7 || (param & 0x000a0000) != 0x00020000 ||
+        lowV < 0 || highV < lowV || highV >= s32(height * 16) ||
+        (param & 0xffff) * 8 + width * height * 2 > 0x80000)
+        return param;
+
+    constexpr u32 guard = TextureRowBandScalerRadius;
+    const u32 first = u32(lowV) / 16, last = u32(highV) / 16;
+    for (u32 exp = 0, rows = 8; rows < height; ++exp, rows *= 2)
+    {
+        const u32 start = first & ~(rows - 1);
+        if (last >= start + rows || (start && first - start < guard) ||
+            (start + rows < height && start + rows - 1 - last < guard))
+            continue;
+        if (filter && !FilteredTextureRowBandFits(width, height, rows, first, last, *filter))
+            continue;
+        const u32 address = (param & 0xffff) + start * width / 4;
+        return (param & ~0x0380ffffu) | (exp << 23) | address;
+    }
+    return param;
+}
 
 struct TextureScaleDispatch
 {

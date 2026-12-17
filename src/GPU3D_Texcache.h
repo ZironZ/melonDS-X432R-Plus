@@ -7,8 +7,16 @@
 #include "GPU3D_TexcacheMip.h"
 #include "GPU3D_TexcacheScale.h"
 #include "GPU3D_TextureTypes.h"
+#include "GPU3D_TextureBoundsPolicy.h"
+#include "GPU3D_TextureMipPolicy.h"
+#include "GPU3D_TextureMarginChurnPolicy.h"
+#include "TextureChangePolicy.h"
+#include "TextureSourceHash.h"
 #include "GPU3D_TextureCacheLifetime.h"
 #include "GPU3D_TextureReconstruction.h"
+#include "GPU3D_TextureReconstructionSource.h"
+#include "TextureSourceLayout.h"
+#include "TexturePromotionPolicy.h"
 
 #include <algorithm>
 #include <assert.h>
@@ -70,21 +78,9 @@ private:
         u64 TexPalHash {};
     };
 
-    struct FrequentChangeEntry
-    {
-        u32 BurstCount = 0;
-        u64 LastInvalidationFrame = 0;
-        bool Hot = false;
-        bool SecondaryCacheReuseSeen = false;
-    };
+    using FrequentChangeEntry = TextureChangeHistory;
 
-    struct EdgeExtendChurnEntry
-    {
-        u64 WindowStartFrame = 0;
-        u64 SuppressedUntilFrame = 0;
-        u64 LastSeenFrame = 0;
-        u32 NewVariantCount = 0;
-    };
+    using EdgeExtendChurnEntry = TextureMarginChurnEntry;
 
     struct SecondaryCacheEntry
     {
@@ -94,26 +90,22 @@ private:
     };
 
 public:
-    struct ReconstructedTexture
+    struct ReconstructedTexture : TextureReconstructionSourceIdentity
     {
         TexHandleT Handle {};
         u32 LastVariant = 0;
         u64 LastUsedFrame = 0;
-        int Width = 0, Height = 0;
-        bool FractionalAlpha = false;
-        std::vector<u32> Source;
-        std::vector<u8> Domain;
     };
 
     // One immutable VRAM snapshot is used while preparing a reconstruction
     // plan. Reuse the last decoded atlas across its groups, never across plans.
-    void BeginTextureReconstruction() { ReconstructionAtlasValid = false; }
+    void BeginTextureReconstruction() { ReconstructionWorkspace.BeginFrame(); }
 
     const TextureReconstructionPlan& GetTextureReconstructionPlan(const std::vector<Polygon*>& polygons,
         bool shareEdgeContext, bool includeFractional)
     {
         const u32 maxPreparedTexels = TexLoader.UseSourceMipScaling() ? 0 :
-            u32(MaxReconstructionTexels / (u64(TextureScaleFactor)*TextureScaleFactor));
+            u32(TextureReconstructionRetentionLimits::Texels / (u64(TextureScaleFactor)*TextureScaleFactor));
         return ReconstructionPlan.Get(polygons, shareEdgeContext, includeFractional, maxPreparedTexels);
     }
 
@@ -123,7 +115,8 @@ public:
     {
         if (TextureScaleFactor <= 1 || !ReconstructCompatible3D || TexLoader.UseSourceMipScaling()) return nullptr;
         const u64 texels = u64(group.Width) * group.Height * TextureScaleFactor * TextureScaleFactor;
-        if (texels > MaxReconstructionTexels) return nullptr;
+        using Limits = TextureReconstructionRetentionLimits;
+        if (texels > Limits::Texels) return nullptr;
         ScopedTextureCacheTiming timing(*this, TextureFrameTiming.BoundsProcess);
         const u32 format = (group.TexParam >> 26) & 7;
         if (format < 1 || format > 6 || format == 5) return nullptr;
@@ -132,60 +125,34 @@ public:
         // readback. Exact assembled bytes also keep unrelated atlas writes
         // from invalidating a reusable reconstruction.
         auto& source = ReconstructionSource;
-        source.assign(group.Width*group.Height, 0);
+        ReconstructionWorkspace.Assemble(group,VRAMView(),source);
         const auto& domain = group.Domain;
-        const u32 palette = format == 2 ? ((group.Palette*16) >> 1) & 0x1FFFF : (group.Palette*16) & 0x1FFFF;
-        // Members do not overlap. Process them by source address to decode
-        // each atlas once per group without retaining multiple large atlases.
-        for (int member : group.SourceOrder)
+        ReconstructedTexture* match = nullptr;
+        size_t frameEntries = 0;
+        u64 frameTexels = 0;
+        u64 retained = 0;
+        for (auto& entry : ReconstructedTextures)
         {
-            const auto& piece = group.Pieces[member];
-            const u32 memberWidth = TextureWidth(piece.TexParam), memberHeight = TextureHeight(piece.TexParam);
-            if (!ReconstructionAtlasValid || ReconstructionAtlasParam != piece.TexParam || ReconstructionAtlasPalette != palette)
+            const u64 cost = u64(entry.Width) * entry.Height * TextureScaleFactor * TextureScaleFactor;
+            retained += cost;
+            if (entry.LastUsedFrame == FrameIndex)
             {
-                ReconstructionAtlas.resize(memberWidth*memberHeight);
-                TextureScaleDecodeSourceRGBA8(format, memberWidth, memberHeight, ReconstructionAtlas.data(),
-                    (piece.TexParam & 0xFFFF)*8, 0, palette, (piece.TexParam & (1u<<29)) != 0, VRAMView());
-                ReconstructionAtlasValid = true;
-                ReconstructionAtlasParam = piece.TexParam;
-                ReconstructionAtlasPalette = palette;
+                ++frameEntries;
+                frameTexels += cost;
             }
-            CopyTextureReconstructionPiece(group, piece, memberWidth, ReconstructionAtlas.data(), source.data(), nullptr);
+            if (!match && entry.Matches(group, source))
+                match = &entry;
+        }
+        if (!Limits::CanUseThisFrame(match && match->LastUsedFrame == FrameIndex, frameEntries, frameTexels, texels))
+            return nullptr;
+        if (match)
+        {
+            match->LastUsedFrame = FrameIndex;
+            ++ReconstructionHits;
+            return match;
         }
 
-        for (const auto& span : group.ContextSpans)
-        {
-            const auto& piece = group.ContextPieces[span.Donor];
-            if (!ReconstructionAtlasValid || ReconstructionAtlasParam != piece.TexParam || ReconstructionAtlasPalette != palette)
-            {
-                const u32 width = TextureWidth(piece.TexParam), height = TextureHeight(piece.TexParam);
-                ReconstructionAtlas.resize(width*height);
-                TextureScaleDecodeSourceRGBA8(format, width, height, ReconstructionAtlas.data(),
-                    (piece.TexParam & 0xFFFF)*8, 0, palette, (piece.TexParam & (1u<<29)) != 0, VRAMView());
-                ReconstructionAtlasValid = true;
-                ReconstructionAtlasParam = piece.TexParam;
-                ReconstructionAtlasPalette = palette;
-            }
-            const auto* row = ReconstructionAtlas.data()+span.Source;
-            if (piece.FlipX) std::reverse_copy(row-span.Count+1, row+1, source.data()+span.Destination);
-            else std::copy_n(row, span.Count, source.data()+span.Destination);
-        }
-        for (auto& entry : ReconstructedTextures)
-            if (entry.FractionalAlpha == fractionalGroup && entry.Width == group.Width && entry.Height == group.Height && entry.Source == source && entry.Domain == domain)
-            {
-                entry.LastUsedFrame = FrameIndex;
-                ReconstructionHits++;
-                return &entry;
-            }
-        // Bound retained GPU area and avoid evicting a texture referenced by
-        // this frame's draws. No stale-content fallback on source changes.
-        u64 retained = 0;
-        for (const auto& entry : ReconstructedTextures)
-            retained += u64(entry.Width)*entry.Height*TextureScaleFactor*TextureScaleFactor;
-        // Retention is independent of the planner's admission limit. Keep
-        // previous recipes when space allows, without increasing the cache
-        // budget as more groups become eligible for reconstruction.
-        while (ReconstructedTextures.size() >= MaxReconstructionEntries || retained + texels > MaxReconstructionTexels)
+        while (Limits::NeedsEviction(ReconstructedTextures.size(), retained, texels))
         {
             auto oldest = std::min_element(ReconstructedTextures.begin(), ReconstructedTextures.end(),
                 [](const auto& a, const auto& b) { return a.LastUsedFrame < b.LastUsedFrame; });
@@ -252,34 +219,9 @@ public:
         TextureCacheTimingPhase CacheInsert;
     };
 
-    Texcache(melonDS::GPU& gpu, const TexLoaderT& texloader)
-        : GPU(gpu), TexLoader(texloader) // probably better if this would be a move constructor???
+    Texcache(melonDS::GPU& gpu, const TexLoaderT& texloader, u64 retentionTexels = TextureRetentionTexels)
+        : GPU(gpu), TexLoader(texloader), ArrayBudget(retentionTexels)
     {}
-
-    u64 MaskedHash(u8* vram, u32 vramSize, u32 addr, u32 size)
-    {
-        u64 hash = 0;
-
-        while (size > 0)
-        {
-            u32 pieceSize;
-            if (addr + size > vramSize)
-                // wraps around, only do the part inside
-                pieceSize = vramSize - addr;
-            else
-                // fits completely inside
-                pieceSize = size;
-
-            hash = XXH64(&vram[addr], pieceSize, hash);
-
-            addr += pieceSize;
-            addr &= (vramSize - 1);
-            assert(size >= pieceSize);
-            size -= pieceSize;
-        }
-
-        return hash;
-    }
 
     bool CheckInvalid(u32 start, u32 size, u64 oldHash, u64* dirty, u8* vram, u32 vramSize)
     {
@@ -292,7 +234,7 @@ public:
         {
             if (GetRangedBitMask(j, startBit, bitsCount) & dirty[j & ((vramSize / VRAMDirtyGranularity)-1)])
             {
-                if (MaskedHash(vram, vramSize, start, size) != oldHash)
+                if (HashTextureSourceRange(vram, vramSize, start, size) != oldHash)
                     return true;
             }
         }
@@ -307,6 +249,7 @@ public:
     bool Update(u8& clrBitmapDirty)
     {
         FrameIndex++;
+        TexLoader.AdvanceWorkspaceFrame();
         Debug.RotateFrame(FrameIndex);
         EdgeExtendNewVariantsThisFrame = 0;
         EdgeExtendThrottledVariantsThisFrame = 0;
@@ -322,6 +265,8 @@ public:
         TextureFrameTiming = {};
         PruneEdgeExtendChurnState();
         bool cacheStateChanged = TrimInactivePaletteVariants();
+        if (ArrayTexels > ArrayBudget && FrameIndex % TextureIdleFrames == 0)
+            cacheStateChanged |= TrimColdArrays();
         std::unordered_map<u64, bool> frequentChangeInvalidatedBases;
 
         auto textureDirty = GPU.VRAMDirty_Texture.DeriveState(GPU.VRAMMap_Texture, GPU);
@@ -422,13 +367,11 @@ public:
 
         if (freeTextures.empty())
         {
-            texArrays.resize(texArrays.size() + 1);
-            TexHandleT& array = texArrays[texArrays.size() - 1];
-
-            u32 layers = std::max<u32>(1, std::min<u32>((8 * 1024 * 1024) / (scaledWidth * scaledHeight * 4), 64));
-
-            // allocate new array texture
-            array = TexLoader.GenerateTexture(scaledWidth, scaledHeight, layers, scaleFactor);
+            const u32 layers = TextureArrayLayerCount(scaledWidth, scaledHeight);
+            const auto array = TexLoader.GenerateTexture(scaledWidth, scaledHeight, layers, scaleFactor);
+            const u64 texels = u64(scaledWidth) * scaledHeight * layers;
+            texArrays.push_back({array, texels});
+            ArrayTexels += texels;
 
             for (u32 i = 0; i < layers; i++)
                 freeTextures.push_back(TexArrayEntry{array, i, storageBucket, false});
@@ -444,16 +387,17 @@ public:
                     bool* cacheHit = nullptr, u32* actualScaleFactor = nullptr, bool forceNative = false)
     {
         u32 rawTexParam = texParam;
+        const auto sourceLayout = TextureSourceLayout::Decode(texParam, palBase);
         // remove sampling and texcoord gen params
-        texParam &= ~0xC00F0000;
+        texParam = sourceLayout.NormalizedParam;
 
-        u32 fmt = (texParam >> 26) & 0x7;
+        u32 fmt = sourceLayout.Format;
         u32 widthLog2 = (texParam >> 20) & 0x7;
         u32 heightLog2 = (texParam >> 23) & 0x7;
-        u32 width = 8 << widthLog2;
-        u32 height = 8 << heightLog2;
+        u32 width = sourceLayout.Width;
+        u32 height = sourceLayout.Height;
         bool color0Transparent = texParam & (1 << 29);
-        u32 addr = (texParam & 0xFFFF) * 8;
+        u32 addr = sourceLayout.Texture[0].Address;
         TextureSamplingBounds activeSamplingBounds;
         bool hasSamplingBounds = !forceNative && NormalizeSamplingBounds(width, height, samplingBounds, activeSamplingBounds);
         bool useSubrectHandling =
@@ -464,37 +408,13 @@ public:
             hasSamplingBounds && activeSamplingBounds.EdgeExtendMargins;
         bool useSamplingBoundsKey = useSubrectHandling || useMarginExtension;
 
-        u32 texPalStart = 0;
-        u32 texPalSize = 0;
+        u32 texPalStart = sourceLayout.Palette.Address;
+        u32 texPalSize = sourceLayout.Palette.Bytes;
         if (fmt == 5)
         {
             texPalStart = palBase * 16;
             texPalSize = 0x10000;
         }
-        else if (fmt != 7)
-        {
-            switch (fmt)
-            {
-            case 1:
-            case 6:
-                texPalSize = (fmt == 1) ? 32 * 2 : 8 * 2;
-                texPalStart = (palBase * 16) & 0x1FFFF;
-                break;
-            case 2:
-                texPalSize = 4 * 2;
-                texPalStart = ((palBase * 16) >> 1) & 0x1FFFF;
-                break;
-            case 3:
-                texPalSize = 16 * 2;
-                texPalStart = (palBase * 16) & 0x1FFFF;
-                break;
-            case 4:
-                texPalSize = 256 * 2;
-                texPalStart = (palBase * 16) & 0x1FFFF;
-                break;
-            }
-        }
-
         // Native protected draws coexist with scaled draws of the same atlas.
         // Raw texture parameters occupy only the low 32 bits of this base key.
         u64 baseKey = MakeBaseKey(texParam, fmt) | (forceNative ? (u64(1) << 32) : 0);
@@ -503,7 +423,7 @@ public:
         if (texPalSize > 0)
         {
             ScopedTextureCacheTiming timing(*this, TextureFrameTiming.PaletteHash);
-            texPalHash = MaskedHash(GPU.VRAMFlat_TexPal, sizeof(GPU.VRAMFlat_TexPal), texPalStart, texPalSize);
+            texPalHash = HashTextureSourceRange(GPU.VRAMFlat_TexPal, sizeof(GPU.VRAMFlat_TexPal), texPalStart, texPalSize);
         }
         u64 key = MakeVariantKey(baseKey, texPalHash, texPalSize > 0, subrectKey);
         if (useMarginExtension && Cache.find(key) == Cache.end())
@@ -535,7 +455,7 @@ public:
             }
         }
         bool deferScaleOnMiss = !forceNative && DeferredScalingEnabled && !InDeferredPromotion && !useSamplingBoundsKey &&
-            TextureScaleFactor > 1 && texPalSize > 0;
+            TextureScaleFactor > 1 && fmt != 0;
         u32 effectiveScaleFactor = (forceNative || deferScaleOnMiss) ? 1 : TextureScaleFactor;
         u32 scaledWidth = width * effectiveScaleFactor;
         u32 scaledHeight = height * effectiveScaleFactor;
@@ -673,7 +593,7 @@ public:
             // apparently a new texture
             if (fmt == 7)
             {
-                entry.TextureRAMSize[0] = width*height*2;
+                entry.TextureRAMSize[0] = sourceLayout.Texture[0].Bytes;
 
                 switch (outputFmt)
                 {
@@ -690,13 +610,11 @@ public:
             }
             else if (fmt == 5)
             {
-                u32 slot1addr = 0x20000 + ((addr & 0x1FFFC) >> 1);
-                if (addr >= 0x40000)
-                    slot1addr += 0x10000;
+                u32 slot1addr = sourceLayout.Texture[1].Address;
 
-                entry.TextureRAMSize[0] = width*height/16*4;
+                entry.TextureRAMSize[0] = sourceLayout.Texture[0].Bytes;
                 entry.TextureRAMStart[1] = slot1addr;
-                entry.TextureRAMSize[1] = width*height/16*2;
+                entry.TextureRAMSize[1] = sourceLayout.Texture[1].Bytes;
 
                 switch (outputFmt)
                 {
@@ -713,15 +631,8 @@ public:
             }
             else
             {
-                u32 texSize, palAddr = texPalStart, numPalEntries;
-                switch (fmt)
-                {
-                case 1: texSize = width*height; numPalEntries = 32; break;
-                case 6: texSize = width*height; numPalEntries = 8; break;
-                case 2: texSize = width*height/4; numPalEntries = 4; break;
-                case 3: texSize = width*height/2; numPalEntries = 16; break;
-                case 4: texSize = width*height; numPalEntries = 256; break;
-                }
+                u32 texSize = sourceLayout.Texture[0].Bytes, palAddr = texPalStart;
+                u32 numPalEntries = sourceLayout.Palette.Bytes / 2;
 
                 /*printf("creating texture | fmt: %d | %dx%d | %08x | %08x\n", fmt, width, height, addr, palAddr);
                 svcSleepThread(1000*1000);*/
@@ -809,7 +720,7 @@ public:
             for (int i = 0; i < 2; i++)
             {
                 if (entry.TextureRAMSize[i])
-                    entry.TextureHash[i] = MaskedHash(GPU.VRAMFlat_Texture, sizeof(GPU.VRAMFlat_Texture),
+                    entry.TextureHash[i] = HashTextureSourceRange(GPU.VRAMFlat_Texture, sizeof(GPU.VRAMFlat_Texture),
                         entry.TextureRAMStart[i], entry.TextureRAMSize[i]);
             }
             if (entry.TexPalSize)
@@ -841,7 +752,7 @@ public:
         const bool captureFrameTexture = !InDeferredPromotion && Debug.IsFrameTextureCaptureActive();
         const bool captureMissImages = !InDeferredPromotion && Debug.ConsumeLastMissImageCaptureRequest();
         const bool capturePreviewImages = captureMissImages || captureFrameTexture;
-        u32* uploadData = DecodeBufferStorage.data();
+        const u32* uploadData = DecodeBufferStorage.data();
         const u32* sourcePreviewData = nullptr;
         const u32* resultPreviewData = nullptr;
         bool uploadedDirectly = false;
@@ -853,6 +764,7 @@ public:
         bool conservativeAtlasFallback = false;
         bool conservativeAtlasFallbackKnown = false;
         const u32* filterableMipSourceRGBA8 = nullptr;
+        bool packScaledBinaryAlpha = false;
         RGB6RepackPolicy filterableMipSourceRepackPolicy = RGB6RepackPolicy::NativeRGB5Expansion;
         const u32* sourceMipNativeRGBA8 = nullptr;
         RGB6RepackPolicy sourceMipNativeRepackPolicy = RGB6RepackPolicy::NativeRGB5Expansion;
@@ -880,6 +792,7 @@ public:
                 {
                     ScopedTextureCacheTiming timing(*this, TextureFrameTiming.ScaleAlphaPrep);
                     binaryAlpha = TextureHasBinaryAlpha(width, height, rgbaBuffer, 255, &hasTransparentAlpha);
+                    packScaledBinaryAlpha = binaryAlpha;
                     binaryAlphaTextureValue = binaryAlpha && hasTransparentAlpha;
                     binaryAlphaTextureKnown = true;
                     sourceBinaryAlphaTextureValue = binaryAlphaTextureValue;
@@ -917,10 +830,8 @@ public:
                     !useImprovedFilterableMipPath;
                 const bool useSourceScaledCPUPath =
                     !useImprovedFilterableMipPath &&
-                    TexLoader.FilterableSamplingEnabled() &&
-                    TexLoader.UseSourceMipScaling() &&
-                    effectiveScaleFactor > 1 &&
-                    (effectiveScaleFactor & (effectiveScaleFactor - 1)) == 0;
+                    TextureSourceMipScalingEnabled(TexLoader.UseSourceMipScaling(),
+                        TexLoader.FilterableSamplingEnabled(),effectiveScaleFactor);
                 if (!useSourceScaledCPUPath)
                 {
                     ScopedTextureCacheTiming timing(*this, TextureFrameTiming.GPUScale);
@@ -963,11 +874,7 @@ public:
                     }
                     if (processedGPUReadback)
                     {
-                        ScopedTextureCacheTiming timing(*this, TextureFrameTiming.CPUScale);
-                        u32* scaledBuffer = ScaledBuffer(scaledWidth * scaledHeight);
-                        TextureScalePackRGBA8ToOutput(outputFmt, scaledWidth, scaledHeight, ScaledRGBA8Storage.data(),
-                                                      scaledBuffer, binaryAlpha);
-                        uploadData = scaledBuffer;
+                        uploadData = nullptr; // Pack only if a custom mip chain does not supply level zero.
                         resultPreviewData = ScaledRGBA8Storage.data();
                         filterableMipSourceRGBA8 = ScaledRGBA8Storage.data();
                         filterableMipSourceRepackPolicy = RGB6RepackPolicy::NativeRGB5Expansion;
@@ -994,11 +901,7 @@ public:
                         }
                         if (processedXBRZ)
                         {
-                            ScopedTextureCacheTiming timing(*this, TextureFrameTiming.CPUScale);
-                            u32* scaledBuffer = ScaledBuffer(scaledWidth * scaledHeight);
-                            TextureScalePackRGBA8ToOutput(outputFmt, scaledWidth, scaledHeight,
-                                                          ScaledRGBA8Storage.data(), scaledBuffer, binaryAlpha);
-                            uploadData = scaledBuffer;
+                            uploadData = nullptr;
                             resultPreviewData = ScaledRGBA8Storage.data();
                             filterableMipSourceRGBA8 = ScaledRGBA8Storage.data();
                             filterableMipSourceRepackPolicy = RGB6RepackPolicy::NativeRGB5Expansion;
@@ -1039,13 +942,10 @@ public:
             Debug.CountEvent(&TextureScalingDebugFrameStats::DeferredUnscaledUploads);
         }
 
-        const bool sourceScaledMipLevels =
-            TexLoader.FilterableSamplingEnabled() &&
-            TexLoader.UseSourceMipScaling() &&
-            effectiveScaleFactor > 1 &&
-            (effectiveScaleFactor & (effectiveScaleFactor - 1)) == 0;
+        const bool sourceScaledMipLevels = TextureSourceMipScalingEnabled(
+            TexLoader.UseSourceMipScaling(),TexLoader.FilterableSamplingEnabled(),effectiveScaleFactor);
 
-        if (!uploadedDirectly && uploadData &&
+        if (!uploadedDirectly && (filterableMipSourceRGBA8 || uploadData) &&
             TexLoader.FilterableSamplingEnabled() &&
             (TexLoader.UseFilterableMipAlphaHandling() || sourceScaledMipLevels))
         {
@@ -1081,14 +981,7 @@ public:
                 std::copy(filterableMipSourceRGBA8, filterableMipSourceRGBA8 + pixelCount, mipRGBA8);
                 if (sourceBinaryAlphaTextureKnown && sourceBinaryAlphaTextureValue)
                 {
-                    for (size_t i = 0; i < pixelCount; i++)
-                    {
-                        u32 color = mipRGBA8[i];
-                        if ((color >> 24) >= 128)
-                            mipRGBA8[i] = color | 0xFF000000;
-                        else
-                            mipRGBA8[i] = 0;
-                    }
+                    TextureMipApplyBinaryAlphaCutout(mipRGBA8,pixelCount);
                 }
             }
             else
@@ -1138,7 +1031,7 @@ public:
                     sourceBinaryAlphaTextureValue,
                     outputFmt))
             {
-                uploadData = filterableMipChain.Levels[0].Packed.data();
+                uploadData = filterableMipChain.Levels[0].UploadPixels().data();
                 uploadedCustomMipChain = true;
 
                 if (capturePreviewImages)
@@ -1177,13 +1070,22 @@ public:
                         mipRepackPolicy,
                         outputFmt,
                         useImprovedMipColors);
-                    uploadData = filterableMipChain.Levels[0].Packed.data();
+                    uploadData = filterableMipChain.Levels[0].UploadPixels().data();
                     uploadedCustomMipChain = true;
 
                     if (capturePreviewImages)
                         resultPreviewData = filterableMipChain.Levels[0].PreviewRGBA8.data();
                 }
             }
+        }
+
+        if (!uploadedDirectly && !uploadedCustomMipChain && filterableMipSourceRGBA8)
+        {
+            ScopedTextureCacheTiming timing(*this, TextureFrameTiming.CPUScale);
+            u32* scaled = ScaledBuffer(scaledWidth * scaledHeight);
+            TextureScalePackRGBA8ToOutput(outputFmt, scaledWidth, scaledHeight,
+                                          filterableMipSourceRGBA8, scaled, packScaledBinaryAlpha);
+            uploadData = scaled;
         }
 
         if (!binaryAlphaTextureKnown && !uploadedDirectly && uploadData)
@@ -1270,7 +1172,7 @@ public:
                                                  mipLevel.Height,
                                                  storagePlace.Layer,
                                                  static_cast<u32>(level),
-                                                 mipLevel.Packed.data());
+                                                 mipLevel.UploadPixels().data());
                 }
             }
             else
@@ -1341,10 +1243,10 @@ public:
 
     void Reset()
     {
+        TexLoader.ReleaseWorkspaces();
         for (auto& entry : ReconstructedTextures) TexLoader.DeleteTexture(entry.Handle);
         ReconstructedTextures.clear();
-        ReconstructionAtlasValid = false;
-        std::vector<u32>().swap(ReconstructionAtlas);
+        ReconstructionWorkspace.Reset();
         std::vector<u32>().swap(ReconstructionSource);
         ReconstructionPlan.Reset();
         ReconstructionHits = ReconstructionBuilds = 0;
@@ -1362,12 +1264,13 @@ public:
                 for (u32 bucket = 0; bucket < 2; bucket++)
                 {
                     for (u32 k = 0; k < TexArrays[i][j][bucket].size(); k++)
-                        TexLoader.DeleteTexture(TexArrays[i][j][bucket][k]);
+                        TexLoader.DeleteTexture(TexArrays[i][j][bucket][k].Handle);
                     TexArrays[i][j][bucket].clear();
                     FreeTextures[i][j][bucket].clear();
                 }
             }
         }
+        ArrayTexels = 0;
         Cache.clear();
         SecondaryCache.clear();
         SecondaryCacheTexels = 0;
@@ -1636,14 +1539,9 @@ private:
     static constexpr size_t MaxPaletteVariantsPerBaseKey = 16;
     static constexpr u8 StorageBucketScaled = 0;
     static constexpr u8 StorageBucketNative = 1;
-    static constexpr u64 FrequentChangeWindowFrames = 6;
-    static constexpr u32 FrequentChangeThreshold = 3;
-    static constexpr u64 FrequentChangeCooldownFrames = 12;
-    static constexpr u32 FrequentChangeFallbackPromotionBudgetPerFrame = 2;
-    static constexpr u64 FrequentChangeFallbackPromotionSourceTexelBudget = 32 * 1024;
-    static constexpr u32 DeferredScaleMinUses = 2;
-    static constexpr u64 DeferredScaleStableFrames = 8;
-    static constexpr u32 DeferredScaleBudgetPerFrame = 1;
+    static constexpr u64 FrequentChangeCooldownFrames = TextureChangeHistory::CooldownFrames;
+    static constexpr u32 FrequentChangeFallbackPromotionBudgetPerFrame = TextureChangeHistory::PromotionBudget;
+    static constexpr u64 FrequentChangeFallbackPromotionSourceTexelBudget = TextureChangeHistory::PromotionTexels;
     static constexpr size_t SecondaryCacheMaxEntries = 32;
     static constexpr size_t SecondaryCacheMaxEntriesPerBase = 4;
     static constexpr u64 SecondaryCacheMaxTexels = 16 * 1024 * 1024;
@@ -1742,6 +1640,56 @@ private:
         return texture;
     }
 
+    // Called at the frame boundary only. A single protected layer keeps the
+    // entire array, including layers restored from the secondary cache.
+    bool TrimColdArrays()
+    {
+        std::unordered_set<TexHandleT> cold;
+        for (auto& widths : TexArrays)
+            for (auto& heights : widths)
+                for (auto& bucket : heights)
+                    for (const auto& array : bucket)
+                        cold.insert(array.Handle);
+        for (const auto& [key, entry] : Cache)
+        {
+            if (entry.DeferredScalePending || !TextureIsCold(entry.LastUsedFrame, FrameIndex, LastRenderedFrame))
+                cold.erase(entry.Texture.TextureID);
+        }
+        for (const auto& [key, saved] : SecondaryCache)
+            if (!TextureIsCold(saved.LastUsedFrame, FrameIndex, LastRenderedFrame))
+                cold.erase(saved.Entry.Texture.TextureID);
+        if (cold.empty()) return false;
+
+        for (auto it = Cache.begin(); it != Cache.end();)
+        {
+            if (!cold.count(it->second.Texture.TextureID)) { ++it; continue; }
+            RemoveVariantKey(it->second.BaseKey, it->first);
+            it = Cache.erase(it);
+        }
+        for (auto it = SecondaryCache.begin(); it != SecondaryCache.end();)
+        {
+            if (!cold.count(it->second.Entry.Texture.TextureID)) { ++it; continue; }
+            SecondaryCacheTexels -= it->second.TexelCost;
+            it = SecondaryCache.erase(it);
+        }
+        for (u32 i = 0; i < 8; ++i)
+        for (u32 j = 0; j < 8; ++j)
+        for (u32 bucket = 0; bucket < 2; ++bucket)
+        {
+            auto& free = FreeTextures[i][j][bucket];
+            free.erase(std::remove_if(free.begin(), free.end(),
+                [&](const auto& t) { return cold.count(t.TextureID); }), free.end());
+            auto& arrays = TexArrays[i][j][bucket];
+            arrays.erase(std::remove_if(arrays.begin(), arrays.end(), [&](const TextureArray& array) {
+                if (!cold.count(array.Handle)) return false;
+                TexLoader.DeleteTexture(array.Handle);
+                ArrayTexels -= array.Texels;
+                return true;
+            }), arrays.end());
+        }
+        return true;
+    }
+
     void ReleaseStoragePlace(const TexCacheEntry& entry)
     {
         if (entry.Texture.Dedicated)
@@ -1752,89 +1700,29 @@ private:
 
     static bool NormalizeSamplingBounds(u32 width, u32 height, const TextureSamplingBounds* src, TextureSamplingBounds& dst)
     {
-        if (!src || !src->Valid)
-            return false;
-
-        u32 x0 = std::min<u32>(src->X0, width);
-        u32 y0 = std::min<u32>(src->Y0, height);
-        u32 x1 = std::min<u32>(src->X1, width);
-        u32 y1 = std::min<u32>(src->Y1, height);
-        if (x0 >= x1 || y0 >= y1)
-            return false;
-        if (x0 == 0 && y0 == 0 && x1 == width && y1 == height)
-            return false;
-
-        dst.Valid = true;
-        dst.EdgeExtendMargins = src->EdgeExtendMargins;
-        dst.X0 = static_cast<u16>(x0);
-        dst.Y0 = static_cast<u16>(y0);
-        dst.X1 = static_cast<u16>(x1);
-        dst.Y1 = static_cast<u16>(y1);
-        return true;
+        return NormalizeTextureSamplingBounds(width,height,src,dst);
     }
 
     static void CropTexture(u32 width, u32 height, const u32* src, const TextureSamplingBounds& bounds, std::vector<u32>& dst)
     {
-        const u32 cropWidth = bounds.X1 - bounds.X0;
-        const u32 cropHeight = bounds.Y1 - bounds.Y0;
-        dst.resize(static_cast<size_t>(cropWidth) * static_cast<size_t>(cropHeight));
-
-        for (u32 y = 0; y < cropHeight; y++)
-        {
-            const u32* srcRow = &src[static_cast<size_t>(bounds.Y0 + y) * width + bounds.X0];
-            u32* dstRow = &dst[static_cast<size_t>(y) * cropWidth];
-            std::copy(srcRow, srcRow + cropWidth, dstRow);
-        }
+        CropTextureToBounds(width,src,bounds,dst);
     }
 
     static void EdgeExtendTextureMargins(u32 width, u32 height, u32* data, const TextureSamplingBounds& bounds)
     {
-        if (!bounds.Valid || !bounds.EdgeExtendMargins)
-            return;
-
-        const u32 x0 = std::min<u32>(bounds.X0, width);
-        const u32 y0 = std::min<u32>(bounds.Y0, height);
-        const u32 x1 = std::min<u32>(bounds.X1, width);
-        const u32 y1 = std::min<u32>(bounds.Y1, height);
-        if (x0 >= x1 || y0 >= y1)
-            return;
-        if (x0 == 0 && y0 == 0 && x1 == width && y1 == height)
-            return;
-
-        for (u32 y = 0; y < height; y++)
-        {
-            const u32 srcY = std::min<u32>(std::max<u32>(y, y0), y1 - 1);
-            for (u32 x = 0; x < width; x++)
-            {
-                const u32 srcX = std::min<u32>(std::max<u32>(x, x0), x1 - 1);
-                if (srcX == x && srcY == y)
-                    continue;
-
-                data[static_cast<size_t>(y) * width + x] =
-                    data[static_cast<size_t>(srcY) * width + srcX];
-            }
-        }
+        melonDS::EdgeExtendTextureMargins(width,height,data,bounds);
     }
 
     static u64 MakeSubrectKey(const TextureSamplingBounds& bounds)
     {
-        u64 payload =
-            (static_cast<u64>(bounds.X0) << 0) |
-            (static_cast<u64>(bounds.Y0) << 16) |
-            (static_cast<u64>(bounds.X1) << 32) |
-            (static_cast<u64>(bounds.Y1) << 48);
-        if (bounds.EdgeExtendMargins)
-            payload |= 0x8000000000000000ULL;
-        return payload;
+        return TextureSamplingBoundsIdentity(bounds);
     }
 
     bool IsDeferredScaleReady(const TexCacheEntry& entry) const
     {
         if (!DeferredScalingEnabled || TextureScaleFactor <= 1 || !entry.DeferredScalePending)
             return false;
-        if (entry.DeferredUseCount < DeferredScaleMinUses)
-            return false;
-        if (FrameIndex - entry.DeferredFirstSeenFrame < DeferredScaleStableFrames)
+        if (!TexturePromotion::Ready(entry.DeferredUseCount, entry.DeferredFirstSeenFrame, FrameIndex))
             return false;
         if (FrequentChangePolicyEnabled && IsFrequentChangeHot(entry.BaseKey))
             return false;
@@ -1878,20 +1766,7 @@ private:
         if (!FrequentChangePolicyEnabled)
             return;
 
-        FrequentChangeEntry& entry = FrequentChangeByBase[baseKey];
-        if (entry.LastInvalidationFrame != 0 &&
-            FrameIndex - entry.LastInvalidationFrame > FrequentChangeCooldownFrames)
-            entry = {};
-
-        if (entry.LastInvalidationFrame != 0 &&
-            FrameIndex - entry.LastInvalidationFrame <= FrequentChangeWindowFrames)
-            entry.BurstCount++;
-        else
-            entry.BurstCount = 1;
-
-        entry.LastInvalidationFrame = FrameIndex;
-        if (entry.BurstCount >= FrequentChangeThreshold)
-            entry.Hot = true;
+        FrequentChangeByBase[baseKey].RecordInvalidation(FrameIndex);
     }
 
     bool ProcessDeferredScaleQueue()
@@ -1914,7 +1789,7 @@ private:
             if (!entry.DeferredScalePending)
                 continue;
 
-            if (promotions >= DeferredScaleBudgetPerFrame || !IsDeferredScaleReady(entry))
+            if (promotions >= TexturePromotion::Budget || !IsDeferredScaleReady(entry))
             {
                 entry.DeferredScaleQueued = true;
                 remaining.push_back(key);
@@ -2002,72 +1877,27 @@ private:
 
     bool ShouldSuppressEdgeExtendVariant(u64 baseKey)
     {
-        auto it = EdgeExtendChurnByBase.find(baseKey);
-        if (it == EdgeExtendChurnByBase.end())
-            return false;
-
-        EdgeExtendChurnEntry& entry = it->second;
-        entry.LastSeenFrame = FrameIndex;
-
-        if (entry.SuppressedUntilFrame > FrameIndex)
-            return true;
-
-        if (entry.SuppressedUntilFrame != 0 && entry.SuppressedUntilFrame <= FrameIndex)
-        {
-            entry.WindowStartFrame = FrameIndex;
-            entry.SuppressedUntilFrame = 0;
-            entry.NewVariantCount = 0;
-            return false;
-        }
-
-        if (entry.WindowStartFrame == 0 ||
-            FrameIndex - entry.WindowStartFrame > EdgeExtendChurnWindowFrames)
-        {
-            entry.WindowStartFrame = FrameIndex;
-            entry.NewVariantCount = 0;
-            return false;
-        }
-
-        return entry.NewVariantCount >= EdgeExtendChurnLimit();
+        auto it=EdgeExtendChurnByBase.find(baseKey);
+        return it!=EdgeExtendChurnByBase.end() && it->second.ShouldSuppress(FrameIndex,EdgeExtendChurnLimit());
     }
 
     void RecordEdgeExtendVariantMiss(u64 baseKey)
     {
-        EdgeExtendChurnEntry& entry = EdgeExtendChurnByBase[baseKey];
-        entry.LastSeenFrame = FrameIndex;
-
-        if (entry.WindowStartFrame == 0 ||
-            FrameIndex - entry.WindowStartFrame > EdgeExtendChurnWindowFrames ||
-            (entry.SuppressedUntilFrame != 0 && entry.SuppressedUntilFrame <= FrameIndex))
-        {
-            entry.WindowStartFrame = FrameIndex;
-            entry.SuppressedUntilFrame = 0;
-            entry.NewVariantCount = 0;
-        }
-
-        entry.NewVariantCount++;
-        if (entry.NewVariantCount >= EdgeExtendChurnLimit())
-            entry.SuppressedUntilFrame = FrameIndex + EdgeExtendChurnCooldownFrames;
+        EdgeExtendChurnByBase[baseKey].RecordMiss(FrameIndex,EdgeExtendChurnLimit());
     }
 
     u32 EdgeExtendChurnLimit() const
     {
         return TexLoader.FilterableSamplingEnabled() ?
-            EdgeExtendFilterableChurnVariantLimit :
-            EdgeExtendChurnVariantLimit;
+            EdgeExtendFilterableChurnVariantLimit : EdgeExtendChurnVariantLimit;
     }
 
     void PruneEdgeExtendChurnState()
     {
-        for (auto it = EdgeExtendChurnByBase.begin(); it != EdgeExtendChurnByBase.end();)
+        for(auto it=EdgeExtendChurnByBase.begin();it!=EdgeExtendChurnByBase.end();)
         {
-            const EdgeExtendChurnEntry& entry = it->second;
-            const u64 keepUntil = std::max(entry.LastSeenFrame + EdgeExtendChurnCooldownFrames,
-                                           entry.SuppressedUntilFrame);
-            if (keepUntil < FrameIndex)
-                it = EdgeExtendChurnByBase.erase(it);
-            else
-                ++it;
+            if(it->second.Expired(FrameIndex))it=EdgeExtendChurnByBase.erase(it);
+            else ++it;
         }
     }
 
@@ -2474,19 +2304,18 @@ private:
     bool ReconstructCompatible3D = false;
     bool ReconstructCompatible3DFractionalAlpha = false;
     bool ReconstructCompatible3DEdgeContext = false;
-    static constexpr size_t MaxReconstructionEntries = 64;
-    static constexpr u64 MaxReconstructionTexels = 4*1024*1024;
     std::vector<ReconstructedTexture> ReconstructedTextures;
-    std::vector<u32> ReconstructionAtlas;
+    TextureReconstructionSourceWorkspace ReconstructionWorkspace;
     std::vector<u32> ReconstructionSource;
     TextureReconstructionPlanCache ReconstructionPlan;
-    bool ReconstructionAtlasValid = false;
-    u32 ReconstructionAtlasParam = 0, ReconstructionAtlasPalette = 0;
     u32 ReconstructionHits = 0, ReconstructionBuilds = 0;
     u64 ReconstructionBuiltTexels = 0;
 
     std::vector<TexArrayEntry> FreeTextures[8][8][2];
-    std::vector<TexHandleT> TexArrays[8][8][2];
+    struct TextureArray { TexHandleT Handle; u64 Texels; };
+    std::vector<TextureArray> TexArrays[8][8][2];
+    u64 ArrayTexels = 0;
+    const u64 ArrayBudget;
     std::vector<u64> DeferredScaleQueue;
     std::vector<u32> DecodeBufferStorage;
     std::vector<u32> DecodeRGBA8Storage;
@@ -2503,11 +2332,11 @@ private:
     u32 FrequentChangeFallbackPromotionsThisFrame = 0;
     u64 FrequentChangeFallbackPromotionTexelsThisFrame = 0;
     bool TextureScalingEdgeExtendUnusedMargins = false;
-    static constexpr u32 MaxEdgeExtendNewVariantsPerFrame = 2;
-    static constexpr u32 EdgeExtendChurnWindowFrames = 30;
-    static constexpr u32 EdgeExtendChurnCooldownFrames = 180;
-    static constexpr u32 EdgeExtendChurnVariantLimit = 4;
-    static constexpr u32 EdgeExtendFilterableChurnVariantLimit = 2;
+    static constexpr u32 MaxEdgeExtendNewVariantsPerFrame = TextureMarginChurnEntry::NewVariantsPerFrame;
+    static constexpr u32 EdgeExtendChurnWindowFrames = TextureMarginChurnEntry::WindowFrames;
+    static constexpr u32 EdgeExtendChurnCooldownFrames = TextureMarginChurnEntry::CooldownFrames;
+    static constexpr u32 EdgeExtendChurnVariantLimit = TextureMarginChurnEntry::UnfilteredLimit;
+    static constexpr u32 EdgeExtendFilterableChurnVariantLimit = TextureMarginChurnEntry::FilteredLimit;
     u32 EdgeExtendNewVariantsThisFrame = 0;
     u32 EdgeExtendThrottledVariantsThisFrame = 0;
     u32 EdgeExtendSuppressedVariantsThisFrame = 0;

@@ -23,6 +23,7 @@
 #include <iostream>
 #include <fstream>
 #include <filesystem>
+#include <mutex>
 #include <regex>
 #include "toml/toml.hpp"
 
@@ -43,17 +44,35 @@ using namespace melonDS;
 
 const char* kConfigFile = "melonDS.toml";
 
+void MigrateSharedRendererSettings(Table& cfg)
+{
+    if (cfg.GetInt("3D.SharedSettingsVersion") >= 1) return;
+    // The existing GL keys become shared preferences. Preserve the selected
+    // backend's old values once; inactive legacy keys remain for rollback.
+    if (cfg.GetInt("3D.Renderer") == renderer3D_Vulkan)
+    {
+        cfg.SetInt("3D.GL.ScaleFactor", std::clamp(cfg.GetInt("3D.Vulkan.RasterScale"),
+            1, RendererSettings::MaxVulkanRasterScale));
+        cfg.SetBool("3D.GL.TextureScaling", cfg.GetBool("3D.Vulkan.Spline36Textures"));
+        cfg.SetInt("3D.GL.TextureScalingAlgorithm", cfg.GetInt("3D.Vulkan.TextureAlgorithm"));
+        cfg.SetInt("3D.GL.TextureScalingAlpha", cfg.GetInt("3D.Vulkan.TextureAlpha"));
+        cfg.SetBool("3D.GL.TextureScalingDeferred", cfg.GetBool("3D.Vulkan.DeferredTextures"));
+    }
+    cfg.SetInt("3D.SharedSettingsVersion", 1);
+}
+
 void ConstrainVideoSettings(Table& cfg, bool computeShaders)
 {
-    if (computeShaders) return;
+    MigrateSharedRendererSettings(cfg);
+#ifndef VULKANRENDERER_ENABLED
+    if (cfg.GetInt("3D.Renderer") == renderer3D_Vulkan)
+        cfg.SetInt("3D.Renderer", renderer3D_Software);
+#endif
+    if (computeShaders || cfg.GetInt("3D.Renderer") == renderer3D_Vulkan) return;
     using S = RendererSettings;
     if (cfg.GetInt("3D.Renderer") == renderer3D_OpenGLCompute)
         cfg.SetInt("3D.Renderer", renderer3D_OpenGL);
-    for (const char* key : {"3D.GL.TextureScalingAlgorithm", "3D.GL.WholeScene2DScaleAlgorithm"})
-        cfg.SetInt(key, S::GetGLScaleAlgorithmIndex(S::SupportedScaleAlgorithm(
-            S::GetGLScaleAlgorithm(cfg.GetInt(key)), false)));
-    cfg.SetInt("3D.GL.TextureScalingAlpha", static_cast<int>(S::SupportedTextureAlpha(
-        S::GetTextureAlpha(cfg.GetInt("3D.GL.TextureScalingAlpha")), false)));
+    // GLRenderer resolves unsupported shared screen and texture algorithms at execution.
     cfg.SetInt("3D.GL.HybridAffineAlpha", static_cast<int>(S::SupportedAffineAlpha(
         S::GetAffineAlphaReconstruction(cfg.GetInt("3D.GL.HybridAffineAlpha")), false)));
     cfg.SetBool("3D.GL.HybridNNEDI3PremultipliedRGB", false);
@@ -63,6 +82,9 @@ const char* kLegacyConfigFile = "melonDS.ini";
 const char* kLegacyUniqueConfigFile = "melonDS.%d.ini";
 
 toml::value RootTable;
+// A first read inserts its default. The UI and emulation threads must finish
+// each table operation before another thread snapshots the settings for disk.
+static std::mutex ConfigMutex;
 
 DefaultList<int> DefaultInts =
 {
@@ -70,11 +92,16 @@ DefaultList<int> DefaultInts =
     {"Instance*.Joystick", -1},
     {"Instance*.Window*.Width", 256},
     {"Instance*.Window*.Height", 384},
+    {"Screen.DisplayMethod", DisplayAutomatic},
     {"Screen.VSyncInterval", 1},
     {"Screen.SharpenStrength", 0},
     {"Instance*.Window*.ScreenLCDGhostingMode", 0},
     {"3D.Renderer", renderer3D_Software},
+    {"3D.SharedSettingsVersion", 0},
     {"3D.GL.ScaleFactor", 1},
+    {"3D.Vulkan.RasterScale", 1},
+    {"3D.Vulkan.TextureAlgorithm", RendererSettings::GetGLScaleAlgorithmIndex(RendererSettings::GLScaleAlgorithm::Spline36)},
+    {"3D.Vulkan.TextureAlpha", 0},
     {"3D.GL.WidescreenWidth", 256},
     {"3D.GL.WidescreenMethod", WideMelon::Renderer},
     {"3D.GL.WidescreenPatchAspectWidth", 16},
@@ -91,6 +118,7 @@ DefaultList<int> DefaultInts =
     {"3D.GL.TextureScalingAlpha", 0},
     {"3D.GL.HybridAffineAlpha", 5},
     {"3D.GL.HybridAffineSampling", 0},
+    {"3D.GL.CutsceneScaler", RendererSettings::CutsceneAuto},
     {"3D.GL.WholeScene2DScaleAlgorithm", RendererSettings::GetGLScaleAlgorithmIndex(RendererSettings::GLScaleAlgorithm::Spline36)},
     {"3D.GL.WholeScene2DScaleFragmentationFallback", RendererSettings::GetWholeScene2DFragmentationFallbackIndex(RendererSettings::WholeScene2DFragmentationFallback::Off)},
     {"3D.GL.WholeScene2DScaleFinalUpscale3DFilter", RendererSettings::GetFinalUpscale3DDownsampleFilterIndex(RendererSettings::FinalUpscale3DDownsampleFilter::Area)},
@@ -118,10 +146,14 @@ RangeList IntRanges =
 {
     {"Emu.ConsoleType", {0, 1}},
     {"3D.Renderer", {0, renderer3D_Max-1}},
+    {"Screen.DisplayMethod", {DisplayAutomatic, DisplayQt}},
     {"Screen.VSyncInterval", {1, 20}},
     {"Screen.SharpenStrength", {0, 4}},
     {"Instance*.Window*.ScreenLCDGhostingMode", {0, 2}},
     {"3D.GL.ScaleFactor", {1, 16}},
+    {"3D.Vulkan.RasterScale", {1, 4}}, // Legacy pre-shared settings only.
+    {"3D.Vulkan.TextureAlgorithm", {0, RendererSettings::GetGLScaleAlgorithmIndex(RendererSettings::GLScaleAlgorithm::CuNNy4x32)}},
+    {"3D.Vulkan.TextureAlpha", {0, 3}},
     {"3D.GL.TextureAnisotropy", {1, 16}},
     {"3D.GL.TextureFilterMipDepth", {RendererSettings::GetTextureFilterMipDepthIndex(RendererSettings::TextureFilterMipDepth::Full), RendererSettings::GetTextureFilterMipDepthIndex(RendererSettings::TextureFilterMipDepth::Min32)}},
     {"3D.GL.TextureScalingAlgorithm", {RendererSettings::GetGLScaleAlgorithmIndex(RendererSettings::GLScaleAlgorithm::Spline36), RendererSettings::GetGLScaleAlgorithmIndex(RendererSettings::GLScaleAlgorithm::CuNNy4x32)}},
@@ -129,6 +161,7 @@ RangeList IntRanges =
     {"3D.GL.TextureScalingAlpha", {0, 3}},
     {"3D.GL.HybridAffineAlpha", {0, 5}},
     {"3D.GL.HybridAffineSampling", {0, 1}},
+    {"3D.GL.CutsceneScaler", {0, RendererSettings::CutsceneAuto}},
     {"3D.GL.WholeScene2DScaleAlgorithm", {RendererSettings::GetGLScaleAlgorithmIndex(RendererSettings::GLScaleAlgorithm::Spline36), RendererSettings::GetGLScaleAlgorithmIndex(RendererSettings::GLScaleAlgorithm::CuNNy4x32)}},
     {"3D.GL.WholeScene2DScaleFragmentationFallback", {RendererSettings::GetWholeScene2DFragmentationFallbackIndex(RendererSettings::WholeScene2DFragmentationFallback::Off), RendererSettings::GetWholeScene2DFragmentationFallbackIndex(RendererSettings::WholeScene2DFragmentationFallback::AutoCurrentForBitmap)}},
     {"3D.GL.WholeScene2DScaleFinalUpscale3DFilter", {RendererSettings::GetFinalUpscale3DDownsampleFilterIndex(RendererSettings::FinalUpscale3DDownsampleFilter::Area), RendererSettings::GetFinalUpscale3DDownsampleFilterIndex(RendererSettings::FinalUpscale3DDownsampleFilter::Tent)}},
@@ -152,11 +185,16 @@ DefaultList<bool> DefaultBools =
     {"Screen.Sharpen", false},
     {"Instance*.Window*.ScreenLCDGhosting", false},
     {"3D.Soft.Threaded", true},
+    {"3D.Vulkan.HighResolutionCapture", true},
+    {"3D.Vulkan.Spline36Textures", false},
+    {"3D.Vulkan.DeferredTextures", false},
     {"3D.GL.AdvancedVideoSettings", false},
+    {"3D.GL.CutsceneTextures", false},
     {"3D.GL.WidescreenExtendWindows", true},
     {"3D.GL.WidescreenCustom", false},
     {"3D.GL.WidescreenExpandNarrowBorders", false},
     {"3D.GL.WidescreenGameFixes", false},
+    {"3D.GL.WidescreenLoadWiderMaps", false},
     {"3D.GL.ReadableTextureCache", false},
     {"3D.GL.TextureFilterBinaryAlphaHandling", true},
     {"3D.GL.TextureFilterMipmapPremultipliedAlphaHandling", false},
@@ -189,6 +227,7 @@ DefaultList<bool> DefaultBools =
     {"3D.GL.WholeScene2DScaleFinalUpscale3DRepresentativeSemantics", false},
     {"3D.GL.WholeScene2DScaleFinalUpscale3DSplitSemantics", true},
     {"3D.GL.WholeScene2DScaleFinalUpscale3DSharpenSplitCoverage", false},
+    {"3D.GL.WholeScene2DScaleLegacyFilteredCapture", false},
     {"3D.GL.WholeScene2DScaleOverlayLegacyUnderlay", false},
     {"3D.GL.WholeScene2DScaleHybridWindowEdgeAssist", true},
     {"3D.GL.WholeScene2DScaleHybridTarget2AlphaBlendAssist", true},
@@ -490,17 +529,20 @@ Array::Array(toml::value& data) : Data(data)
 
 size_t Array::Size()
 {
+    std::lock_guard lock(ConfigMutex);
     return Data.size();
 }
 
 void Array::Clear()
 {
+    std::lock_guard lock(ConfigMutex);
     toml::array newarray;
     Data = newarray;
 }
 
 Array Array::GetArray(const int id)
 {
+    std::lock_guard lock(ConfigMutex);
     while (Data.size() < id+1)
         Data.push_back(toml::array());
 
@@ -513,6 +555,7 @@ Array Array::GetArray(const int id)
 
 int Array::GetInt(const int id)
 {
+    std::lock_guard lock(ConfigMutex);
     while (Data.size() < id+1)
         Data.push_back(0);
 
@@ -525,6 +568,7 @@ int Array::GetInt(const int id)
 
 int64_t Array::GetInt64(const int id)
 {
+    std::lock_guard lock(ConfigMutex);
     while (Data.size() < id+1)
         Data.push_back(0);
 
@@ -537,6 +581,7 @@ int64_t Array::GetInt64(const int id)
 
 bool Array::GetBool(const int id)
 {
+    std::lock_guard lock(ConfigMutex);
     while (Data.size() < id+1)
         Data.push_back(false);
 
@@ -549,6 +594,7 @@ bool Array::GetBool(const int id)
 
 std::string Array::GetString(const int id)
 {
+    std::lock_guard lock(ConfigMutex);
     while (Data.size() < id+1)
         Data.push_back("");
 
@@ -561,6 +607,7 @@ std::string Array::GetString(const int id)
 
 double Array::GetDouble(const int id)
 {
+    std::lock_guard lock(ConfigMutex);
     while (Data.size() < id+1)
         Data.push_back(0.0);
 
@@ -573,6 +620,7 @@ double Array::GetDouble(const int id)
 
 void Array::SetInt(const int id, int val)
 {
+    std::lock_guard lock(ConfigMutex);
     while (Data.size() < id+1)
         Data.push_back(0);
 
@@ -582,6 +630,7 @@ void Array::SetInt(const int id, int val)
 
 void Array::SetInt64(const int id, int64_t val)
 {
+    std::lock_guard lock(ConfigMutex);
     while (Data.size() < id+1)
         Data.push_back(0);
 
@@ -591,6 +640,7 @@ void Array::SetInt64(const int id, int64_t val)
 
 void Array::SetBool(const int id, bool val)
 {
+    std::lock_guard lock(ConfigMutex);
     while (Data.size() < id+1)
         Data.push_back(false);
 
@@ -600,6 +650,7 @@ void Array::SetBool(const int id, bool val)
 
 void Array::SetString(const int id, const std::string& val)
 {
+    std::lock_guard lock(ConfigMutex);
     while (Data.size() < id+1)
         Data.push_back("");
 
@@ -609,6 +660,7 @@ void Array::SetString(const int id, const std::string& val)
 
 void Array::SetDouble(const int id, double val)
 {
+    std::lock_guard lock(ConfigMutex);
     while (Data.size() < id+1)
         Data.push_back(0.0);
 
@@ -633,6 +685,7 @@ Table::Table(toml::value& data, const std::string& path) : Data(data)
 
 Table& Table::operator=(const Table& b)
 {
+    std::lock_guard lock(ConfigMutex);
     Data = b.Data;
     PathPrefix = b.PathPrefix;
 
@@ -641,6 +694,7 @@ Table& Table::operator=(const Table& b)
 
 Array Table::GetArray(const std::string& path)
 {
+    std::lock_guard lock(ConfigMutex);
     toml::value& arr = ResolvePath(path);
     if (!arr.is_array())
         arr = toml::array();
@@ -650,6 +704,7 @@ Array Table::GetArray(const std::string& path)
 
 Table Table::GetTable(const std::string& path, const std::string& defpath)
 {
+    std::lock_guard lock(ConfigMutex);
     toml::value& tbl = ResolvePath(path);
     if (!tbl.is_table())
     {
@@ -665,6 +720,7 @@ Table Table::GetTable(const std::string& path, const std::string& defpath)
 
 int Table::GetInt(const std::string& path)
 {
+    std::lock_guard lock(ConfigMutex);
     toml::value& tval = ResolvePath(path);
     const std::string rngkey = GetDefaultKey(PathPrefix+path);
     if (rngkey == "3D.GL.TextureScalingAlpha" && !tval.is_integer())
@@ -680,7 +736,7 @@ int Table::GetInt(const std::string& path)
             ? static_cast<int>(algorithm->second.as_integer()) : 0;
         tval = static_cast<int>(RendererSettings::MigrateTextureAlpha(
             oldFlag("TextureScalingAlphaXBRZ"), oldFlag("TextureScalingSpline36Alpha"),
-            RendererSettings::GetGLScaleAlgorithm(rgb)));
+            RendererSettings::GetScaleAlgorithm(rgb)));
     }
     if (!tval.is_integer())
         tval = FindDefault(path, 0, DefaultInts);
@@ -698,6 +754,7 @@ int Table::GetInt(const std::string& path)
 
 int64_t Table::GetInt64(const std::string& path)
 {
+    std::lock_guard lock(ConfigMutex);
     toml::value& tval = ResolvePath(path);
     if (!tval.is_integer())
         tval = 0;
@@ -707,6 +764,7 @@ int64_t Table::GetInt64(const std::string& path)
 
 bool Table::GetBool(const std::string& path)
 {
+    std::lock_guard lock(ConfigMutex);
     toml::value& tval = ResolvePath(path);
     if (!tval.is_boolean())
         tval = FindDefault(path, false, DefaultBools);
@@ -716,6 +774,7 @@ bool Table::GetBool(const std::string& path)
 
 std::string Table::GetString(const std::string& path)
 {
+    std::lock_guard lock(ConfigMutex);
     toml::value& tval = ResolvePath(path);
     if (!tval.is_string())
         tval = FindDefault(path, ""s, DefaultStrings);
@@ -725,6 +784,7 @@ std::string Table::GetString(const std::string& path)
 
 double Table::GetDouble(const std::string& path)
 {
+    std::lock_guard lock(ConfigMutex);
     toml::value& tval = ResolvePath(path);
     if (!tval.is_floating())
         tval = FindDefault(path, 0.0, DefaultDoubles);
@@ -734,6 +794,7 @@ double Table::GetDouble(const std::string& path)
 
 void Table::SetInt(const std::string& path, int val)
 {
+    std::lock_guard lock(ConfigMutex);
     std::string rngkey = GetDefaultKey(PathPrefix+path);
     if (IntRanges.count(rngkey) != 0)
     {
@@ -747,24 +808,28 @@ void Table::SetInt(const std::string& path, int val)
 
 void Table::SetInt64(const std::string& path, int64_t val)
 {
+    std::lock_guard lock(ConfigMutex);
     toml::value& tval = ResolvePath(path);
     tval = val;
 }
 
 void Table::SetBool(const std::string& path, bool val)
 {
+    std::lock_guard lock(ConfigMutex);
     toml::value& tval = ResolvePath(path);
     tval = val;
 }
 
 void Table::SetString(const std::string& path, const std::string& val)
 {
+    std::lock_guard lock(ConfigMutex);
     toml::value& tval = ResolvePath(path);
     tval = val;
 }
 
 void Table::SetDouble(const std::string& path, double val)
 {
+    std::lock_guard lock(ConfigMutex);
     toml::value& tval = ResolvePath(path);
     toml::floating_format_info info = {.prec=10};
     tval = toml::value(val, info);
@@ -917,9 +982,8 @@ bool Load()
     RootTable = toml::value();
 
     if (!Platform::FileExists(cfgpath))
-        return LoadLegacy();
-
-    try
+        LoadLegacy();
+    else try
     {
         RootTable = toml::parse(std::filesystem::u8path(cfgpath));
     }
@@ -928,6 +992,19 @@ bool Load()
         //RootTable = toml::table();
     }
 
+    auto cfg = GetGlobalTable();
+    const auto& screen = RootTable["Screen"];
+    if (screen.is_table() && !screen.contains("DisplayMethod"))
+    {
+        // Carry an explicit window choice forward from the two-checkbox UI.
+        const bool useGL = screen.contains("UseGL") && cfg.GetBool("Screen.UseGL");
+        const bool native = screen.contains("NativeVulkan") && cfg.GetBool("Screen.NativeVulkan");
+        if (useGL && (!native || cfg.GetInt("3D.Renderer") == renderer3D_Software))
+            cfg.SetInt("Screen.DisplayMethod", DisplayOpenGL);
+        else if (screen.contains("NativeVulkan") && !native)
+            cfg.SetInt("Screen.DisplayMethod", DisplayQt);
+    }
+    MigrateSharedRendererSettings(cfg);
     return true;
 }
 
@@ -937,15 +1014,21 @@ void Save()
     if (!Platform::CheckFileWritable(cfgpath))
         return;
 
+    toml::value snapshot;
+    {
+        std::lock_guard lock(ConfigMutex);
+        snapshot = RootTable;
+    }
     std::ofstream file;
     file.open(std::filesystem::u8path(cfgpath), std::ofstream::out | std::ofstream::trunc);
-    file << RootTable;
+    file << snapshot;
     file.close();
 }
 
 
 Table GetLocalTable(int instance)
 {
+    std::lock_guard lock(ConfigMutex);
     if (instance == -1)
         return Table(RootTable, "");
 

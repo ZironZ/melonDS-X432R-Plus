@@ -343,7 +343,12 @@ public: // TODO: Encapsulate the rest of these members
     /// Stop the emulator.
     virtual void Stop(Platform::StopReason reason = Platform::StopReason::External);
 
-    bool DoSavestate(Savestate* file);
+    struct SavestateConfigMismatch
+    {
+        u32 Current = 0;
+        u32 Saved = 0;
+    };
+    bool DoSavestate(Savestate* file, SavestateConfigMismatch* mismatch = nullptr);
 
     void SetARM9RegionTimings(u32 addrstart, u32 addrend, u32 region, int buswidth, int nonseq, int seq);
     void SetARM7RegionTimings(u32 addrstart, u32 addrend, u32 region, int buswidth, int nonseq, int seq);

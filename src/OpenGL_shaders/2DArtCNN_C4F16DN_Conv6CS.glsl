@@ -25,6 +25,8 @@
 */
 
 #version 430 core
+#ifndef VULKAN_ARTCNN
+#define ARTCNN_BIAS_LAST false
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 #ifdef GL_EXT_shader_explicit_arithmetic_types_float16
 #   define V4 f16vec4
@@ -82,6 +84,8 @@ vec4 artcnn_texel_fetch(sampler2D tex, ivec2 pos)
     return texelFetch(tex, pos, 0);
 }
 
+#endif // VULKAN_ARTCNN
+
 //!DESC ArtCNN C4F16 DN (Conv2D-6)
 //!COMPUTE 12 16 12 16
 //!HOOK LUMA
@@ -113,7 +117,8 @@ void main() {
     barrier();
     if (gl_GlobalInvocationID.x >= uint(LUMA_size.x) || gl_GlobalInvocationID.y >= uint(LUMA_size.y))
         return;
-    V4 result0 = V4(0.07271819, 0.07408561, 0.07958637, 0.07517085);
+    const V4 bias0 = V4(0.07271819, 0.07408561, 0.07958637, 0.07517085);
+    V4 result0 = ARTCNN_BIAS_LAST ? V4(0.0) : bias0;
     const V4 inp_0_0_0 = inp[0][local_xy.y + 0][local_xy.x + 0];
     const V4 inp_0_1_0 = inp[0][local_xy.y + 0][local_xy.x + 1];
     const V4 inp_0_2_0 = inp[0][local_xy.y + 0][local_xy.x + 2];
@@ -187,5 +192,9 @@ void main() {
     result0 += M4(-0.0007714689, -0.034123003, 0.1099913, 0.0427165, 0.036767494, 0.0040027383, -0.0015076951, -0.09645526, 0.18582019, 0.20294748, -0.03859839, 0.07184512, 0.1416856, 0.055417456, 0.08189293, -0.027125463) * inp_3_1_2;
     result0 += M4(-0.03168433, -0.032534044, -0.027452188, -5.8044236e-05, 0.017230647, 0.03138485, 0.023622097, 0.08155887, 0.109860465, 0.17336306, 0.09693941, 0.13778093, -0.02176953, 0.006647579, -0.046749473, -0.028793886) * inp_3_2_2;
     const ivec2 output_base = ivec2(gl_GlobalInvocationID) * ivec2(1, 1);
+    if (ARTCNN_BIAS_LAST)
+    {
+        result0 += bias0;
+    }
     imageStore(out_image, output_base + ivec2(0, 0), result0);
 }

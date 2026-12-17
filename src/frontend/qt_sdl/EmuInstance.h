@@ -19,6 +19,8 @@
 #ifndef EMUINSTANCE_H
 #define EMUINSTANCE_H
 
+#include "RendererBackend.h"
+
 #include <SDL2/SDL.h>
 
 #include <atomic>
@@ -88,16 +90,6 @@ enum
     micInputType_MAX,
 };
 
-enum
-{
-    renderer3D_Software = 0,
-#ifdef OGLRENDERER_ENABLED
-    renderer3D_OpenGL,
-    renderer3D_OpenGLCompute,
-#endif
-    renderer3D_Max,
-};
-
 bool isRightModKey(QKeyEvent* event);
 int getEventKeyVal(QKeyEvent* event);
 
@@ -142,7 +134,12 @@ public:
     bool emuIsActive();
     void emuStop(melonDS::Platform::StopReason reason);
 
-    bool usesOpenGL();
+    enum class WindowDisplay { Qt, OpenGL, Vulkan };
+    bool requiresOpenGLDisplay();
+    WindowDisplay windowDisplay();
+    bool usesOpenGL() { return windowDisplay() == WindowDisplay::OpenGL; }
+    bool usesVulkanPresentation() { return windowDisplay() == WindowDisplay::Vulkan; }
+    static void disableNativeVulkanWindowForSession();
     void initOpenGL(int win);
     void deinitOpenGL(int win);
     void setVSyncGL(bool vsync);
@@ -230,7 +227,7 @@ private:
     void initFirmwareSaveManager() noexcept;
     std::string getSavestateName(int slot);
     bool savestateExists(int slot);
-    bool loadState(const std::string& filename);
+    bool loadState(const std::string& filename, QString& error);
     bool saveState(const std::string& filename);
     void undoStateLoad();
     void unloadCheats();
@@ -366,6 +363,7 @@ private:
 
     std::unique_ptr<melonDS::Savestate> backupState;
     bool savestateLoaded;
+    QByteArray captureCheckpointDigest;
 
     std::unique_ptr<melonDS::ARCodeFile> cheatFile;
     bool cheatsOn;

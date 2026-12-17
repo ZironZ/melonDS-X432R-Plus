@@ -25,6 +25,8 @@
 */
 
 #version 430 core
+#ifndef VULKAN_ARTCNN
+#define ARTCNN_BIAS_LAST false
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 #ifdef GL_EXT_shader_explicit_arithmetic_types_float16
 #   define V4 f16vec4
@@ -82,6 +84,8 @@ vec4 artcnn_texel_fetch(sampler2D tex, ivec2 pos)
     return texelFetch(tex, pos, 0);
 }
 
+#endif // VULKAN_ARTCNN
+
 //!DESC ArtCNN C4F16 (Conv2D-1-ReLU)
 //!COMPUTE 24 32 12 16
 //!HOOK LUMA
@@ -112,10 +116,14 @@ void main() {
     barrier();
     if (gl_GlobalInvocationID.x >= uint(LUMA_size.x) || gl_GlobalInvocationID.y >= uint(LUMA_size.y))
         return;
-    V4 result0 = V4(0.0035388642, 0.012181487, 0.06403471, 0.015263772);
-    V4 result1 = V4(0.048399653, -0.0074684187, -0.0068150507, 0.016319986);
-    V4 result2 = V4(0.015551343, 0.028928788, 0.0074838563, 0.012831508);
-    V4 result3 = V4(0.015546932, 0.0018076884, 0.003934822, -0.027352111);
+    const V4 bias0 = V4(0.0035388642, 0.012181487, 0.06403471, 0.015263772);
+    V4 result0 = ARTCNN_BIAS_LAST ? V4(0.0) : bias0;
+    const V4 bias1 = V4(0.048399653, -0.0074684187, -0.0068150507, 0.016319986);
+    V4 result1 = ARTCNN_BIAS_LAST ? V4(0.0) : bias1;
+    const V4 bias2 = V4(0.015551343, 0.028928788, 0.0074838563, 0.012831508);
+    V4 result2 = ARTCNN_BIAS_LAST ? V4(0.0) : bias2;
+    const V4 bias3 = V4(0.015546932, 0.0018076884, 0.003934822, -0.027352111);
+    V4 result3 = ARTCNN_BIAS_LAST ? V4(0.0) : bias3;
     const V4 inp_0_0_0 = inp[0][local_xy.y + 0][local_xy.x + 0];
     const V4 inp_0_1_0 = inp[0][local_xy.y + 0][local_xy.x + 1];
     const V4 inp_0_2_0 = inp[0][local_xy.y + 0][local_xy.x + 2];
@@ -297,6 +305,13 @@ void main() {
     result3 += M4(0.09094426, -0.522618, 0.32228535, -0.094180234, -0.119871415, 0.044149384, -0.47617498, 0.009163124, 0.12564674, 0.5748051, -0.43634674, 0.10976416, 0.099546134, 0.0657549, 0.03073671, -0.026292121) * inp_3_1_2;
     result3 += M4(-0.19512002, -0.29417554, 0.16560094, 0.06612767, 0.061374467, -0.08437194, 0.2300457, 0.13011362, -0.19942062, 0.13436554, -0.27281252, -0.03332893, -0.028906567, 0.13050336, -0.08008115, 0.07068302) * inp_3_2_2;
     const ivec2 output_base = ivec2(gl_GlobalInvocationID) * ivec2(2, 2);
+    if (ARTCNN_BIAS_LAST)
+    {
+        result0 += bias0;
+        result1 += bias1;
+        result2 += bias2;
+        result3 += bias3;
+    }
     imageStore(out_image, output_base + ivec2(0, 0), max(result0, V4(0.0)));
     imageStore(out_image, output_base + ivec2(1, 0), max(result1, V4(0.0)));
     imageStore(out_image, output_base + ivec2(0, 1), max(result2, V4(0.0)));

@@ -3,12 +3,16 @@
 
 #version 140
 
+#ifndef VULKAN_NATIVE_LAYER_RESOLVE
 uniform sampler2D UpscaledTopColorTex;
 uniform sampler2D UpscaledSecondColorTex;
 uniform sampler2D UpscaledMetaTex;
 uniform sampler2D UpscaledCoverageTex;
 uniform sampler2D UpscaledExactFinalTex;
 uniform sampler2D Direct3DTexture;
+uniform sampler2D NativeDirect3DCoverageTex;
+uniform bool uNativeSplit3DCoverage;
+uniform bool uNativeSharpenSplit3DCoverage;
 uniform bool uUseExactFinalFallback;
 uniform bool uUseForegroundOverlay;
 uniform bool uDebugTintBySource;
@@ -51,6 +55,9 @@ layout(std140) uniform ubScanlineConfig
 smooth in vec4 fTexcoord;
 
 out vec4 oColor;
+
+// SHARED_LAYER_COMPOSITION_RULES
+#endif
 
 ivec4 gRowBGPrio;
 bool gRowEnable3D;
@@ -107,10 +114,16 @@ vec3 DebugTintColor(int sourceMask, int specialType)
     return vec3(1.0, 1.0, 1.0);
 }
 
-vec4 FetchDirect3D(ivec2 coord)
+#ifndef VULKAN_NATIVE_LAYER_RESOLVE
+ivec2 Direct3DSampleCoord(ivec2 coord)
 {
     int line = clamp(coord.y / uScaleFactor, 0, 191);
-    ivec2 directCoord = coord + ivec2(uScanline[line].BGOffset[0].x * uScaleFactor, 0);
+    return coord + ivec2(uScanline[line].BGOffset[0].x * uScaleFactor, 0);
+}
+
+vec4 FetchDirect3D(ivec2 coord)
+{
+    ivec2 directCoord = Direct3DSampleCoord(coord);
     ivec2 directSize = textureSize(Direct3DTexture, 0);
 
     if (any(lessThan(directCoord, ivec2(0))) || any(greaterThanEqual(directCoord, directSize)))
@@ -128,6 +141,10 @@ void main()
     gRowBlendCnt = uScanline[line].BlendCnt;
     gRowBlendEffect = uScanline[line].BlendEffect;
     gRowBlendCoef = uScanline[line].BlendCoef;
+#else
+void ResolveNativeLayers(ivec2 coord)
+{
+#endif
 
     if (uUseForegroundOverlay)
     {
@@ -252,6 +269,9 @@ void main()
 
     ivec4 col1 = QuantizeColor(topColor);
     ivec4 col2 = QuantizeColor(secondColor);
+#ifndef VULKAN_NATIVE_LAYER_RESOLVE
+    ivec4 first = col1;
+#endif
 
     int effect = 0;
     int eva = 0;
@@ -311,6 +331,18 @@ void main()
     {
         col1 = ((col1 * eva) + (col2 * evb) + 0x10) >> 5;
     }
+
+#ifndef VULKAN_NATIVE_LAYER_RESOLVE
+    // Use visual coverage only after completing the native material effect.
+    // The metadata and direct-colour texture still supply the native winner
+    // and material alpha. The coverage plane uses the same scrolled position.
+    if (uNativeSplit3DCoverage && direct3DEnabled && (sourceMask1 == 1 || sourceMask2 == 1))
+    {
+        float visualCoverage = texelFetch(NativeDirect3DCoverageTex, Direct3DSampleCoord(coord), 0).a;
+        col1 = ResolveSplit3DCoverage(first, col2, col1, uint(sourceMask1), uint(sourceMask2),
+            uint(effect), visualCoverage, visualCoverage, uNativeSharpenSplit3DCoverage);
+    }
+#endif
 
     vec3 finalColor = vec3(col1.rgb << 2) / 255.0;
     if (uDebugTintBySource)

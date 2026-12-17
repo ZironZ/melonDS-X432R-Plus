@@ -156,6 +156,11 @@ inline void PadTransparentTextureRGBIterations(u32 width, u32 height, u32* src, 
     if (pixels == 0 || maxIterations == 0)
         return;
 
+    // Fully transparent sheets can still carry significant hidden RGB.
+    // There are no occupied neighbours to copy into them.
+    if (std::none_of(src, src + pixels, [](u32 color) { return color >> 24; }))
+        return;
+
     // Only nontransparent pixels contribute, and their color and alpha never
     // change. Repeating this pass cannot propagate padding any further. Writes
     // to transparent pixels are safe in place for the same reason.

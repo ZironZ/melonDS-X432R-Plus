@@ -24,7 +24,8 @@ inline std::vector<OpaqueOBJAssembly> PlanOpaqueOBJAssemblies(
 {
     count = std::clamp(count, 0, 128);
     auto eligible = [](const ConnectedOBJSourceInput& a) {
-        return a.OAM >= 0 && a.MatrixIndex >= 0 && a.MatrixIndex < 32 &&
+        // Index 32 denotes a caller-normalized non-affine identity/flip.
+        return a.OAM >= 0 && a.MatrixIndex >= 0 && a.MatrixIndex <= 32 &&
             a.Mode == 0 && a.Type <= 1 && !a.Mosaic &&
             a.Width > 0 && a.Height > 0 && a.Width <= 64 && a.Height <= 64 &&
             s64(a.Matrix[0]) * a.Matrix[3] != s64(a.Matrix[1]) * a.Matrix[2];

@@ -34,10 +34,11 @@ int main(int argc, char** argv)
     Check(context.makeCurrent(&surface), "GL surface");
     auto* gl=context.extraFunctions(); gl->initializeOpenGLFunctions();
     // Include zero work, both sides of dispatch boundaries, the observed failing
-    // batch size, and the maximum 21-bit work index supported by descriptors.
-    const std::array<uint32_t,10> counts{0,1,65534,65535,65536,66636,131069,131070,131071,2097151};
+    // batch sizes (including Golden Sun widescreen), and the maximum 21-bit work index.
+    const std::array<uint32_t,11> counts{0,1,65534,65535,65536,66636,75907,131069,131070,131071,2097151};
     const uint32_t total=std::accumulate(counts.begin(),counts.end(),0U);
-    constexpr int offsets=256*4, realCounts=offsets+256, sortCount=realCounts+256;
+    constexpr int variants=melonDS::RasterMaterialVariantLimit;
+    constexpr int offsets=variants*4, realCounts=offsets+variants, sortCount=realCounts+variants;
     std::array<uint32_t,sortCount+4> bins{};
     for(size_t v=0;v<counts.size();v++) { bins[v*4]=1; bins[v*4+1]=1; bins[v*4+2]=counts[v]; }
     bins[3]=total;

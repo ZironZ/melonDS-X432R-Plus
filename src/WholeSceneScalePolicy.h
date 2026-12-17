@@ -3,11 +3,25 @@
 
 #pragma once
 
+#include <array>
 #include "types.h"
+#include "TiledBGSourceLayout.h"
+#include "RendererSettings.h"
 #include "WholeSceneCapturePolicy.h"
+#include "LayerCompositionRules.h"
 
 namespace melonDS
 {
+
+// Completed foreground coverage cannot encode a DS blend between 3D and 2D,
+// or a 3D brightness effect. Each backend separately proves source eligibility.
+constexpr bool AllowsNativeForegroundOverlayBlend(u32 blend,bool specialOBJ)
+{
+    const u32 effect=(blend>>6u)&3u,first=blend&63u,second=(blend>>8u)&63u,twoD=30u;
+    if(effect==1u&&(((first&1u)&&(second&twoD))||((second&1u)&&(first&twoD))))return false;
+    if((effect==2u||effect==3u)&&(first&1u))return false;
+    return !(specialOBJ&&(second&1u));
+}
 
 enum class WholeSceneScaleEligibility : u8
 {
@@ -162,6 +176,72 @@ enum class StrictAffineSourceEnhancementDecision : u8
     NativeCachedAffineSources,
 };
 
+// Sprite workspaces extend hidden RGB through the model's native footprint.
+// Background reconstruction already has an eight-pixel source border; only
+// Spline36 needs a wider hidden-RGB search inside that prepared map.
+constexpr int CachedArtworkPaddingRadius(RendererSettings::GLScaleAlgorithm algorithm, bool background = false)
+{
+    using Algorithm = RendererSettings::GLScaleAlgorithm;
+    if (background && algorithm != Algorithm::Spline36) return 1;
+    switch (algorithm)
+    {
+    case Algorithm::Spline36: return 3;
+    case Algorithm::ArtCNN:
+    case Algorithm::ArtCNNDN: return 7;
+    case Algorithm::CuNNy4x32: return 6;
+    case Algorithm::NNEDI3: return 8;
+    case Algorithm::XBRZ: return 2;
+    default: return 1;
+    }
+}
+
+constexpr bool UsePremultipliedArtworkRGB(bool enabled,RendererSettings::GLScaleAlgorithm algorithm,
+    RendererSettings::AffineAlphaReconstruction resolvedAlpha)
+{
+    return enabled&&algorithm==RendererSettings::GLScaleAlgorithm::NNEDI3&&
+        resolvedAlpha==RendererSettings::AffineAlphaReconstruction::NNEDI3;
+}
+
+enum class CachedArtworkPlacement : u8
+{
+    Background,
+    SpriteOutputGrid,
+    SpriteSupersample2x,
+};
+
+constexpr bool UseLinearCachedArtworkRGB(CachedArtworkPlacement placement, bool xbrz)
+{
+    // xBRZ retains hard pixel-art RGB edges. Standard-grid sprites also keep
+    // point RGB even when their cache was reconstructed with another model.
+    return !xbrz && placement != CachedArtworkPlacement::SpriteOutputGrid;
+}
+
+constexpr bool UseLinearCachedArtworkAlpha(RendererSettings::AffineAlphaReconstruction resolvedAlpha)
+{
+    // Match GL's explicit alpha choices, independently of RGB interpolation.
+    return resolvedAlpha != RendererSettings::AffineAlphaReconstruction::NativeMask &&
+           resolvedAlpha != RendererSettings::AffineAlphaReconstruction::XBRZ;
+}
+
+constexpr int StrictAffineCachedSourcePaddingRadius(StrictAffineSourceEnhancementDecision decision, bool background = false)
+{
+    using Algorithm = RendererSettings::GLScaleAlgorithm;
+    switch (decision)
+    {
+    case StrictAffineSourceEnhancementDecision::Spline36CachedAffineSources:
+        return CachedArtworkPaddingRadius(Algorithm::Spline36, background);
+    case StrictAffineSourceEnhancementDecision::ArtCNNCachedAffineSources:
+        return CachedArtworkPaddingRadius(Algorithm::ArtCNN, background);
+    case StrictAffineSourceEnhancementDecision::CuNNyCachedAffineSources:
+        return CachedArtworkPaddingRadius(Algorithm::CuNNy4x32, background);
+    case StrictAffineSourceEnhancementDecision::NNEDI3CachedAffineSources:
+        return CachedArtworkPaddingRadius(Algorithm::NNEDI3, background);
+    case StrictAffineSourceEnhancementDecision::XBRZCachedAffineSources:
+        return CachedArtworkPaddingRadius(Algorithm::XBRZ, background);
+    default: return 1;
+    }
+}
+
 enum StrictAffineUnderlayRejectReason : u32
 {
     StrictAffineUnderlayRejectNone = 0,
@@ -214,6 +294,11 @@ struct StrictAffineSourceEnhancementInputs
 StrictAffineSourceEnhancementDecision ChooseStrictAffineSourceEnhancement(
     const StrictAffineSourceEnhancementInputs& inputs);
 
+// Explicit strict-source coverage keeps native and Spline36 colors in the
+// same bounded cache contract as the neural/pixel-art models.
+StrictAffineSourceEnhancementDecision ChooseStrictAffineSourceEnhancement(
+    bool enabled, bool strictPathSelected, RendererSettings::GLScaleAlgorithm algorithm);
+
 constexpr bool IsStrictAffineCachedSource(StrictAffineSourceEnhancementDecision decision)
 {
     return decision == StrictAffineSourceEnhancementDecision::ArtCNNCachedAffineSources ||
@@ -224,10 +309,16 @@ constexpr bool IsStrictAffineCachedSource(StrictAffineSourceEnhancementDecision 
            decision == StrictAffineSourceEnhancementDecision::NativeCachedAffineSources;
 }
 
+// Cached artwork resolution is independent of the raster/output grid.
+constexpr int CachedArtworkSourceScale(int outputScale)
+{
+    return outputScale >= 4 ? 4 : 2;
+}
+
 constexpr int StrictAffineCachedSourceScale(
     StrictAffineSourceEnhancementDecision decision, int outputScale)
 {
-    return IsStrictAffineCachedSource(decision) ? (outputScale >= 4 ? 4 : 2) : 1;
+    return IsStrictAffineCachedSource(decision) ? CachedArtworkSourceScale(outputScale) : 1;
 }
 
 enum class AffineOBJPresentationTopClass : u8
@@ -288,6 +379,7 @@ struct StrictAffineHighResEligibilityInputs
     u32 VisibleLayerMask = 0;
     u32 TiledAffineBGMask = 0;
     u32 ExtendedTiledAffineBGMask = 0;
+    u32 BitmapAffineBGMask = 0;
     u32 TextTiledBGMask = 0;
     u32 Direct3DLayerMask = 0;
     u32 AlphaBlendTarget1Mask = 0;
@@ -300,6 +392,10 @@ struct StrictAffineHighResEligibilityInputs
     bool HasBitmapOrdinaryOBJ = false;
     bool HasBitmapAffineOBJ = false;
     bool HasUnsupportedSemiTransparentOBJ = false;
+    // The executor has ordered, output-resolution affine OBJ samples, including
+    // native mode-1 material and its actual second-target background.
+    bool OrderedAffineStack = false;
+    bool OrderedAffineOBJMaterialAvailable = false;
     bool AlphaBlendOrdinaryOBJPrioritySafe = false;
     u64 RequiredChannels = 0;
 };
@@ -324,7 +420,7 @@ enum class DeferredScanlineStrictAffineBlockReason : u8
 
 struct DeferredScanlineStrictAffineInputs
 {
-    static constexpr u32 MaxHistoricalSourceEpochs = 3;
+    static constexpr u32 MaxHistoricalSourceEpochs = 12;
 
     bool FeatureEnabled = false;
     bool ConservativeHybridMode = false;
@@ -348,7 +444,6 @@ struct DeferredScanlineStrictAffineInputs
     int HistoricalSourceEpochYStart[MaxHistoricalSourceEpochs] = {};
     int HistoricalSourceEpochYEnd[MaxHistoricalSourceEpochs] = {};
     u64 HistoricalSourceEpochGeneration[MaxHistoricalSourceEpochs] = {};
-    u64 HistoricalSourceEpochRowGeneration[MaxHistoricalSourceEpochs][192] = {};
     bool RowValid[192] = {};
     u64 RowSourceGeneration[192] = {};
 };
@@ -393,27 +488,12 @@ constexpr bool HasStrictAffineResolvedBitmapOBJMaterial(
 constexpr bool HasStrictAffineResolvedTextBGAlphaBlend(
     const StrictAffineHighResEligibilityInputs& inputs)
 {
-    constexpr u32 backdrop = 1u << 5;
-    const u32 visibleText =
-        inputs.VisibleLayerMask & inputs.TextTiledBGMask & 0xFu;
-    const u32 visibleAffine = inputs.VisibleLayerMask &
-        (inputs.TiledAffineBGMask | inputs.ExtendedTiledAffineBGMask) & 0xFu;
-    const u32 target1 = inputs.AlphaBlendTarget1Mask;
-    const u32 target2 = inputs.AlphaBlendTarget2Mask;
-
-    return inputs.ColorEffectMode == 1 &&
-           target1 != 0 && target2 != 0 &&
-           (target1 & visibleText) != 0 &&
-           (target1 & ~visibleText) == 0 &&
-           (target2 & (visibleAffine | backdrop)) != 0 &&
-           (target2 & ~(visibleAffine | backdrop)) == 0 &&
-           !inputs.HasSemiTransparentOrdinaryOBJ &&
-           !inputs.HasSemiTransparentAffineOBJ &&
-           !inputs.HasBitmapOrdinaryOBJ &&
-           !inputs.HasBitmapAffineOBJ &&
-           !inputs.HasUnsupportedSemiTransparentOBJ &&
-           (!inputs.HasOrdinaryOBJ ||
-            inputs.AlphaBlendOrdinaryOBJPrioritySafe);
+    const bool unsafeOBJ=inputs.HasSemiTransparentOrdinaryOBJ || inputs.HasSemiTransparentAffineOBJ ||
+        inputs.HasBitmapOrdinaryOBJ || inputs.HasBitmapAffineOBJ || inputs.HasUnsupportedSemiTransparentOBJ ||
+        (inputs.HasOrdinaryOBJ && !inputs.AlphaBlendOrdinaryOBJPrioritySafe);
+    return HasResolvedTextBGAlphaBlend(inputs.VisibleLayerMask, inputs.TextTiledBGMask,
+        inputs.TiledAffineBGMask|inputs.ExtendedTiledAffineBGMask|inputs.BitmapAffineBGMask, inputs.AlphaBlendTarget1Mask,
+        inputs.AlphaBlendTarget2Mask, inputs.ColorEffectMode, unsafeOBJ);
 }
 
 // BLDCNT may retain alpha-blend mode while there is no possible target-1
@@ -453,25 +533,22 @@ constexpr u32 ChooseStrictAffineResolvedTextBGBilinearCoverageMask(
 constexpr u32 ChooseStrictAffineConstantBackdropCompositeMask(
     u32 constantBackdropProofBGMask,
     bool bilinearPresentationEnabled,
+    bool reconstructCoverage,
     u32 blendEffect,
     u32 alphaBlendTarget1Mask,
     u32 alphaBlendTarget2Mask,
     u32 colorEffectFactor,
-    bool resolvedTextBGAlphaBlend)
+    bool resolvedTextBGAlphaBlend,
+    u32 enabledLayers)
 {
-    const bool brightnessEffect =
-        (blendEffect == 2 || blendEffect == 3) && colorEffectFactor > 0;
-    const bool ordinaryGateOpen =
-        (alphaBlendTarget1Mask == 0 || brightnessEffect) &&
-        (alphaBlendTarget2Mask == 0 || alphaBlendTarget2Mask == 0x3Fu);
-
     // In the bounded text-BG equation the affine BG and backdrop have equal
     // Target-2 membership (part of the supplied proof). Folding their smooth
     // boundary first is therefore distributive with the later EVA/EVB blend.
-    const bool boundedAlphaBlendGateOpen =
-        blendEffect == 1 && resolvedTextBGAlphaBlend;
-    return bilinearPresentationEnabled &&
-           (ordinaryGateOpen || boundedAlphaBlendGateOpen)
+    // Filtering a precomposed edge bakes fractional coverage into RGB.
+    // Original pixel edges must retain the native mask even during a fade.
+    return bilinearPresentationEnabled && reconstructCoverage &&
+           AllowsConstantBackdropComposition(alphaBlendTarget1Mask,alphaBlendTarget2Mask,
+               blendEffect,colorEffectFactor,resolvedTextBGAlphaBlend,enabledLayers)
         ? (constantBackdropProofBGMask & 0xFu)
         : 0u;
 }
@@ -509,6 +586,55 @@ constexpr StrictAffineGeometryDemandResult UpdateStrictAffineGeometryDemand(
         inputs.HasAffineOBJ || transformed != 0,
     };
 }
+
+constexpr bool IsIdentityAffineScanline(s32 a, s32 b, s32 c, s32 d,
+                                        s32 x, s32 y, bool horizontalMosaic)
+{
+    return a == 0x100 && b == 0 && c == 0 && d == 0x100 &&
+           ((x | y) & 0xff) == 0 && !horizontalMosaic;
+}
+
+struct StrictAffineFrameGeometry
+{
+    // BG2 and BG3 are the two affine-capable backgrounds.
+    std::array<TiledBGSourceLayout, 2> Roles {};
+    u32 VisibleBGs = 0;
+    u32 TransformedBGs = 0;
+    bool HasAffineOBJ = false;
+};
+
+struct StrictAffineGeometryHistory
+{
+    std::array<TiledBGSourceLayout, 2> Roles {};
+    std::array<u8, 2> IdentityFrames {};
+    u32 ValidBGs = 0;
+
+    StrictAffineGeometryDemandResult Update(const StrictAffineFrameGeometry& frame, u32 previousTransformed)
+    {
+        constexpr u8 settleFrames = 4;
+        u32 settled = 0;
+        for (u32 i = 0; i < Roles.size(); ++i)
+        {
+            const u32 bit = 1u << (i + 2);
+            if (!(frame.VisibleBGs & bit) || !(ValidBGs & bit) || !(Roles[i] == frame.Roles[i]))
+            {
+                previousTransformed &= ~bit;
+                IdentityFrames[i] = 0;
+            }
+            if (frame.TransformedBGs & bit)
+                IdentityFrames[i] = 0;
+            else if (previousTransformed & bit)
+            {
+                if (IdentityFrames[i] < settleFrames) ++IdentityFrames[i];
+                if (IdentityFrames[i] == settleFrames) settled |= bit;
+            }
+        }
+        Roles = frame.Roles;
+        ValidBGs = frame.VisibleBGs;
+        return UpdateStrictAffineGeometryDemand({frame.VisibleBGs, frame.VisibleBGs & ~frame.TransformedBGs,
+                                                 previousTransformed, settled, frame.HasAffineOBJ});
+    }
+};
 
 // The DISPCNT enable bit alone does not create an OBJ-window mask. Treat the
 // channel as active only while OBJ rendering is enabled and a mode-2 sprite is
@@ -727,9 +853,16 @@ bool CanDeferWholeSceneNativeProductEpoch(bool epochValid, u32 invalidReason);
 bool CanFinalizeWholeSceneRowOwnedNativeProduct(
     const WholeSceneNativeProductFinalizerInputs& inputs);
 
+enum class DeferredStrictAffinePromotionFailure : u8
+{
+    None,
+    ResolvedOrdinaryOBJ,
+    HistoricalSources,
+    OrderedPresentation,
+};
+
 struct WholeSceneRenderTrace
 {
-    WholeSceneRenderPath Path = WholeSceneRenderPath::None;
     WholeSceneCurrentPathReason CurrentReason = WholeSceneCurrentPathReason::None;
     WholeSceneNative3DSource Native3DSource = WholeSceneNative3DSource::None;
     WholeSceneOverlayEndpointFinalMode OverlayEndpointFinalMode = WholeSceneOverlayEndpointFinalMode::None;
@@ -834,14 +967,13 @@ struct WholeSceneRenderTrace
     bool ActiveFullDisplayCaptureSourceA = false;
     int ActiveDisplayCaptureDstBank = -1;
     int ActiveDisplayCaptureDstOffset = -1;
-    int YStart = 0;
-    int YEnd = 0;
     u64 RenderTimeUS = 0;
     int OutputTex3D = 0;
-    int NativeStage3D = 0;
     bool HighRes3D = false;
     bool Linear3D = false;
     bool Resolve3D = false;
+    DeferredStrictAffinePromotionFailure DeferredPromotionFailure =
+        DeferredStrictAffinePromotionFailure::None;
     bool DeferredScanlineStrictAffineEvaluated = false;
     bool DeferredScanlineStrictAffineEligible = false;
     DeferredScanlineStrictAffineBlockReason
@@ -895,17 +1027,11 @@ struct WholeSceneRenderTrace
     u32 StrictAffineBG3UnderlayRejectReasons = 0;
     u32 StrictAffineBG2UnderlayBackdropColor = 0;
     u32 StrictAffineBG3UnderlayBackdropColor = 0;
-    bool StrictAffineDeferredTextBGAARequested = false;
-    bool StrictAffineDeferredTextBGAAExecuted = false;
     bool StrictAffineDeferredOrdinaryOBJCandidateRequested = false;
     bool StrictAffineDeferredOrdinaryOBJCandidateProductReady = false;
     bool StrictAffineDeferredOrdinaryOBJCandidateEvaluated = false;
     bool StrictAffineCandidateValid = false;
     bool StrictAffineNativeReferenceValid = false;
-    bool NativeExactFinalValid = false;
-    bool PhysicalFinalNativeInputValid = false;
-    bool Native3DResolveValid = false;
-    bool Native3DSemanticsValid = false;
     bool OverlayTrueFinalValid = false;
     bool HybridFragmentationFallback = false;
     bool CurrentFragmentationFallback = false;
@@ -997,8 +1123,24 @@ struct HybridSourceDecisionInputs
     bool Foreground2DBaseEnabled = false;
 };
 
+// Inputs of the general pixel selector, after direct row exits and source replacement.
+enum class HybridSelectorPath : u8 { OverlayOperator, NativeFallback, PerPixel };
+
+constexpr HybridSelectorPath ChooseHybridSelectorPath(bool conservative, bool direct3D, bool tint)
+{
+    if (!conservative) return HybridSelectorPath::OverlayOperator;
+    return direct3D || tint ? HybridSelectorPath::PerPixel : HybridSelectorPath::NativeFallback;
+}
+
+// A clean legacy candidate takes the foreground branch and disables the
+// alpha-boundary foreground read. Forced overlay selects the endpoints.
+constexpr bool HybridSelectorUsesLayerCandidates(bool cleanLegacy, bool forceOverlayAssist)
+{
+    return !cleanLegacy && !forceOverlayAssist;
+}
+
 HybridSourceDecision ChooseHybridSourceDecision(
-    const HybridSourceDecisionInputs& inputs);
+    const HybridSourceDecisionInputs& inputs, bool cleanLegacy = false, bool forceOverlayAssist = false);
 
 // Returns whether a zero-weight Direct3D target1 state needs the
 // presentation-overlay path rather than Conservative Hybrid. The caller has
@@ -1010,6 +1152,40 @@ bool ShouldUseSuppressedDirect3DPresentationOverlay(
     u8 eva,
     u8 evb,
     u32 visibleNativeLayerMask);
+
+WholeSceneOverlayEndpointFinalMode ChooseWholeSceneOverlayEndpointFinalMode(
+    u32 nativeProductChunks, u32 partialComposites, u16 blendCnt);
+
+enum class WholeSceneFrameFinalizationAction : u8
+{
+    None,
+    IncompleteNativeProduct,
+    FinalNativeUpscale,
+    OverlayOperatorUpscale,
+    DeferredStrictAffineOnly,
+};
+
+struct WholeSceneFrameFinalizationInputs
+{
+    WholeSceneRenderPath PreparedPath = WholeSceneRenderPath::None;
+    bool FinalizerPathSeen = false;
+    bool NativeProductReady = false;
+    bool NativeProductPixelsComplete = false;
+    bool NativeProductIdentityComplete = false;
+    bool ConservativeHybridMode = false;
+    bool CaptureHandoffGuardActive = false;
+    bool UnsafeFrame = false;
+    bool EffectiveConservativeHybrid = false;
+};
+
+struct WholeSceneFrameFinalization
+{
+    WholeSceneFrameFinalizationAction Action = WholeSceneFrameFinalizationAction::None;
+    bool UseHybridOperands = false;
+};
+
+WholeSceneFrameFinalization ChooseWholeSceneFrameFinalization(
+    const WholeSceneFrameFinalizationInputs& inputs);
 
 struct IncompleteFinalizerFallbackInputs
 {
@@ -1025,6 +1201,23 @@ inline int ChooseIncompleteFinalizerCurrentStart(
     // incomplete native-product path has not populated a complete current
     // output and the fallback must rebuild the frame from row zero.
     return inputs.EarlierCurrentChunksValid ? inputs.LastLine : 0;
+}
+
+struct WholeSceneIncompleteFinalization
+{
+    WholeSceneRenderPath Path = WholeSceneRenderPath::Current;
+    int YStart = 0;
+};
+
+WholeSceneIncompleteFinalization ChooseWholeSceneIncompleteFinalization(
+    const IncompleteFinalizerFallbackInputs& inputs,
+    const WholeSceneCaptureBackedPlan& capturePlan);
+
+// Master brightness is applied after layer effects. Full darkening hides
+// the LCD, but it says nothing about capture or other pre-display readers.
+constexpr bool MasterBrightnessForcesBlack(u32 value)
+{
+    return (value & 0xc000u) == 0x8000u && (value & 31u) >= 16u;
 }
 
 struct CaptureBackedBrightnessReleaseInputs
@@ -1090,7 +1283,9 @@ struct HybridCleanLegacyEligibilityInputs
     u32 LayerEnable = 0;
     bool HasRenderedPolygons = false;
     bool FinalUpscaleRender3DNative = false;
-    bool CaptureTransportActive = false;
+    // The backend's capture transport prevents independent candidate use.
+    // A private presentation candidate recorded after capture need not block.
+    bool CaptureTransportBlocksCandidate = false;
     u16 BlendCnt = 0;
     u8 EVA = 0;
     u8 EVB = 0;
@@ -1170,6 +1365,7 @@ struct WholeSceneUpdateDebugTrace
     u32 StateDirtyEvents = 0;
     u32 StateDirtyReasonMask = 0;
     u32 StateDirtyDispCntDiff = 0;
+    bool WindowsDisabledAtFrameStart = false;
     u32 StateDirtyLayerEnableDiff = 0;
     u16 StateDirtyBGCntDiff[4] = {};
     u32 StateDirtyMiscDiffMask = 0;

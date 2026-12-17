@@ -26,6 +26,8 @@
 namespace melonDS
 {
 
+class NativeCapturePresentation;
+
 class SoftRenderer : public Renderer
 {
 public:
@@ -36,20 +38,50 @@ public:
     void Stop() override;
 
     void PreSavestate() override;
-    void PostSavestate() override;
+    void PostSavestate(SavestateBoundary boundary) override;
 
     void SetRenderSettings(RendererSettings& settings) override;
 
     void DrawScanline(u32 line) override;
     void DrawSprites(u32 line) override;
 
-    void VBlank() override {};
+    void VBlank() override;
     void VBlankEnd() override {};
 
-    void AllocCapture(u32 bank, u32 start, u32 len) override {};
-    void SyncVRAMCapture(u32 bank, u32 start, u32 len, bool complete, bool invalidate) override {};
+    void AllocCapture(u32 bank, u32 start, u32 len) override;
+    void SyncVRAMCapture(u32 bank, u32 start, u32 len, bool complete, bool invalidate,
+                                 CaptureSync reason = CaptureSync::Read) override;
+    void NotifyVRAMWrite(u32 bank, u32 offset, u32 bytes, bool changed) override;
+    void NotifyCaptureBankMapping(u32 bank, u8 cnt) override;
+    void NotifyDMA9Copy(u32 source, u32 destination, u32 bytes) override;
 
     bool GetFramebuffers(void** top, void** bottom) override;
+
+protected:
+    SoftRenderer(melonDS::NDS& nds, bool matchOpenGLAffineSampling);
+    const u32* FindCapturePrecisionB(u32 sourceBank, u32 address, bool feedback) const;
+    void ResetCapturePresentation();
+    void PrepareEngineALayerOperands(u32 y, EngineAPresentationLine& line, DisplayCaptureLayerPixel* pixels);
+    bool CapturePresentationFullPrecision = false;
+
+    struct CaptureLine
+    {
+        u32 Control;
+        u32 Line;
+        const u32* SourceA;
+        const u16* SourceB;
+        const DisplayCaptureCompositionPixel* Composition;
+        u32 SourceBAddress; // Byte address relative to the start of LCDC VRAM, or NoCaptureAddress.
+    };
+    static constexpr u32 NoCaptureAddress = ~0u;
+    bool ObserveCaptureLines = false;
+    // Capture observers with complete independent layer operands can omit the
+    // legacy 3D replacement recipe. Native LCD/capture colors are unaffected.
+    bool ObserveCapture3DComposition = true;
+    const DisplayCaptureCompositionPixel* GetEngineACompositionLine() const;
+    void SetCaptureLayers(u32 engine, DisplayCaptureLayerPixel* pixels, bool unwindowed = false,
+                          std::array<const AffineTileBounds*, 2> affineBounds = {});
+    virtual void ObserveCaptureLine(const CaptureLine&) {}
 
 private:
     friend class SoftRenderer2D;
@@ -59,6 +91,11 @@ private:
 
     u32* Output3D;
     alignas(8) u32 Output2D[2][256];
+    alignas(8) u32 MainPresentationLine[256];
+    const u32* MainDisplayLine = Output2D[0];
+    std::unique_ptr<NativeCapturePresentation> CapturePresentation;
+
+    const u32* FindSubCapturePresentationLine(u32 line, bool fullPrecision);
 
     void DrawScanlineA(u32 line, u32* dst);
     void DrawScanlineB(u32 line, u32* dst);

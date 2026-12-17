@@ -3,6 +3,8 @@
 #pragma once
 #include "types.h"
 #include "WideMelon.h"
+#include "WideBorderRepair.h"
+#include "LayerCompositionRules.h"
 #include <algorithm>
 
 namespace melonDS
@@ -17,6 +19,7 @@ namespace melonDS
 constexpr u32 WideEdgeVisible = 3;
 constexpr u32 WideBlend3DBackdrop = 1u << 25;
 constexpr u32 WideNarrowBorder = 1u << 28;
+constexpr u32 WideCoverEdgePixel = 1u << 29;
 constexpr u32 WideOBJClearTop = 1u << 4;
 constexpr u32 WideOBJClearBottom = 1u << 5;
 
@@ -26,13 +29,6 @@ inline bool IsWidePolicyFullyDark(u32 policy)
     // Material-alpha blending takes precedence, so it is not a black proof.
     return (policy & 1) && !(policy & WideBlend3DBackdrop) &&
         ((policy >> 2) & 3) == 3 && ((policy >> 4) & 31) == 16;
-}
-
-inline bool ShouldFillWideNarrowBorder(u32 current, u32 captured, bool usesCapture)
-{
-    return (current & 3) == WideEdgeVisible &&
-        (!usesCapture || (captured & 3) == WideEdgeVisible) &&
-        ((current | (usesCapture ? captured : 0)) & WideNarrowBorder);
 }
 
 // Optional presentation heuristic, not a hardware rule. Recognize only a
@@ -129,9 +125,7 @@ u32 WideWindowPermissions(const Row& row, int x, bool objWindowEnabled, u32 vert
 {
     auto inside = [&](int window)
     {
-        const int region = x < row.WinPos[window * 2] ? 0 :
-                           x < row.WinPos[window * 2 + 1] ? 1 : 2;
-        return (row.WinMask & (1u << (window * 3 + region))) != 0;
+        return InsideWindowRegion(x,row.WinPos[window*2],row.WinPos[window*2+1],row.WinMask>>(window*3));
     };
     u32 permissions = row.WinRegs;
     if (inside(0)) permissions >>= 24;
@@ -199,6 +193,77 @@ template <typename Row>
 u32 MakeWideWindowEdgePolicy(const Row& row, int layer, bool right, bool objWindowEnabled)
 {
     return MakeWideWindowPolicy(row, layer, right ? 255 : 0, objWindowEnabled);
+}
+
+// A cutscene can expose live 3D through a nearly full-width WIN0/1, with
+// black bars above and below. Require a single constant rectangle across
+// the frame. A row from an iris can have exactly
+// the same endpoints, and a narrow window can be an intentional spotlight.
+struct WideLetterbox
+{
+    int First=0, End=0, Inset=0;
+    u32 Inside=0;
+
+    template<typename Row,typename Edge>
+    int ExtendRow(int y,const Row& row,Edge& edge) const
+    {
+        if (y<First || y>=End) return 0;
+        const auto current=MakeWideWindowPolicy(row,0,0,false,false,-1,0,Inside);
+        if ((current&3)!=WideEdgeVisible) return 0;
+        const auto backdrop=MakeWideWindowPolicy(row,0,0,false,true,-1,0,Inside);
+        for (int side=0;side<2;++side)
+        {
+            // The measured inset determines exactly how much native content
+            // to replace, even when optional narrow-border repair is enabled.
+            edge.Current[side]=current & ~WideNarrowBorder;
+            edge.Captured[side]=backdrop;
+        }
+        return Inset;
+    }
+};
+
+template<typename Row>
+int WideLetterboxInset(const Row& row)
+{
+    const int window=row.WinMask==2 ? 0 : row.WinMask==16 ? 1 : -1;
+    if (window<0) return 0;
+    const int inset=row.WinPos[window*2];
+    return inset>=1 && inset<=16 && row.WinPos[window*2+1]==256-inset ? inset : 0;
+}
+
+template<typename Row>
+WideLetterbox FindWideLetterbox(const Row* rows, const u8* edgeOBJ=nullptr)
+{
+    if (!WideMelon::ExtendWindows) return {};
+    const auto& middle=rows[96];
+    const int inset=WideLetterboxInset(middle);
+    if (!inset) return {};
+    const int window=middle.WinMask==2 ? 0 : 1;
+    const u32 inside=(middle.WinRegs>>(24-8*window))&63;
+    const u32 outside=middle.WinRegs&63;
+    if (!(inside&1) || (outside&1)) return {};
+    int first=0, end=192;
+    while (first<96 && !rows[first].WinMask) ++first;
+    while (end>96 && !rows[end-1].WinMask) --end;
+    if (first<2 || end>190 || end-first<96) return {};
+    for (int y=0;y<192;++y)
+    {
+        const auto& row=rows[y];
+        bool active=y>=first && y<end;
+        if (row.WinRegs!=middle.WinRegs || row.WinMask!=(active?middle.WinMask:0u) ||
+            (active && (row.WinPos[window*2]!=inset || row.WinPos[window*2+1]!=256-inset)) ||
+            ((row.OBJWindowEnabled&1) && !(row.OBJWindowEnabled&2)) ||
+            row.BackColor!=0) return {};
+        // Only the active rectangle's inset will be replaced. For a
+        // one-pixel inset the two native edge columns cover it completely.
+        if (active && row.EnableOBJ && (outside&16) &&
+            (inset!=1 || !edgeOBJ || (edgeOBJ[y]&3))) return {};
+        for (int bg=0;bg<4;++bg)
+            if ((outside&(1u<<bg)) && row.BGPrio[bg]!=~0u) return {};
+        // A brightened backdrop is a visible effect rather than a black bar.
+        if ((outside&32) && (row.BlendCnt&32) && ((row.BlendCnt>>6)&3)==2 && row.BlendCoef[2]) return {};
+    }
+    return {first,end,inset,inside};
 }
 
 template <typename Row>

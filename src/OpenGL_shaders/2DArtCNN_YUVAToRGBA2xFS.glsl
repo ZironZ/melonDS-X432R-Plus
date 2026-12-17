@@ -3,6 +3,7 @@
 
 #version 140
 
+#ifndef VULKAN_ARTCNN
 uniform sampler2D Source;
 uniform sampler2D artcnn_luma;
 uniform sampler2D AlphaSource;
@@ -11,6 +12,8 @@ uniform bool uUseAlphaSource;
 smooth in vec2 fTexcoord;
 
 out vec4 oColor;
+
+#endif
 
 vec4 YUVAToRGBA(vec4 yuva)
 {
@@ -25,6 +28,7 @@ vec4 YUVAToRGBA(vec4 yuva)
     return rgba;
 }
 
+#ifndef VULKAN_ARTCNN
 void main()
 {
     vec4 inputY = texture(artcnn_luma, fTexcoord);
@@ -33,3 +37,4 @@ void main()
     vec4 yuva = vec4(inputY.x, inputYUVA.y, inputYUVA.z, inputAlpha.a);
     oColor = clamp(YUVAToRGBA(yuva), 0.0, 1.0);
 }
+#endif

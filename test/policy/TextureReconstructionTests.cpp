@@ -3,7 +3,68 @@
 #include "PolicyTestHarness.h"
 #include "GPU3D_TextureReconstruction.h"
 #include "GPU3D_Texture2DPolicy.h"
+#include "GPU3D_TextureSamplingPolicy.h"
+#include "GPU3D_TextureBoundsPolicy.h"
+#include "GPU3D_TextureMarginPolicy.h"
+#include "GPU3D_TextureMarginChurnPolicy.h"
+#include "GPU3D_TextureReconstructionSource.h"
+#include "GPU3D_TextureMipPolicy.h"
+#include "GPU3D_TexcacheMip.h"
 using namespace melonDS;
+POLICY_TEST(JoinedTextureHistoryPreservesPerFrameAdmission)
+{
+    using Limits = TextureReconstructionRetentionLimits;
+    CHECK(Limits::CanUseThisFrame(false, 63, Limits::Texels - 1, 1));
+    CHECK(!Limits::CanUseThisFrame(false, 64, 0, 1));
+    CHECK(!Limits::CanUseThisFrame(false, 1, Limits::Texels, 1));
+    CHECK(Limits::CanUseThisFrame(true, 64, Limits::Texels, 1));
+    CHECK(!Limits::NeedsEviction(255, 4 * Limits::Texels - 1, 1));
+    CHECK(Limits::NeedsEviction(256, 0, 1));
+    CHECK(Limits::NeedsEviction(1, 4 * Limits::Texels, 1));
+}
+
+POLICY_TEST(SourceScaledMipAlphaMatchesGLPreparedTopAndLowerCutoutProducts)
+{
+    struct Loader
+    {
+        std::vector<u32> Intermediate;
+        bool UseFilterableMipAlphaHandling()const{return false;}
+        bool UseQualityAlphaHandling()const{return false;}
+        u32 FilterableMipMinDimension()const{return 1;}
+        bool ProcessTextureGPUScale(u32,u32,u32,std::vector<u32>::const_pointer,std::vector<u32>& out)
+        {out=Intermediate;return true;}
+    };
+    const std::vector<u32> native{0xFF00FF00,0x0000FF00,0xFF0000FF,0x000000FF};
+    for(u32 scale:{2u,4u})for(bool binary:{false,true})
+    {
+        Loader loader;loader.Intermediate.resize(16);
+        std::vector<u32> raw(4*scale*scale);
+        for(size_t i=0;i<raw.size();++i)raw[i]=(i&1?0x80000000u:0x7F000000u)|0x0000FF55u;
+        for(size_t i=0;i<loader.Intermediate.size();++i)loader.Intermediate[i]=raw[i];
+        auto prepared=raw;
+        // GL prepares the top before entering the generic chain builder.
+        if(binary)TextureMipApplyBinaryAlphaCutout(prepared.data(),prepared.size());
+        TexcacheMipChain chain;
+        CHECK(TextureMipBuildSourceScaledChain(chain,loader,2,2,2*scale,2*scale,scale,
+            prepared.data(),RGB6RepackPolicy::NativeRGB5Expansion,native.data(),RGB6RepackPolicy::NativeRGB5Expansion,
+            true,true,binary,outputFmt_RGB6A5));
+        CHECK(chain.Levels.size()==(scale==4?3u:2u));
+        // These are the three products Vulkan uploads independently. Compare
+        // their source-alpha decisions against the complete existing GL chain.
+        std::vector<u32> packed(raw.size());
+        TextureScalePackRGBA8ToOutput(outputFmt_RGB6A5,2*scale,2*scale,raw.data(),packed.data(),binary);
+        CHECK(packed==chain.Levels[0].Packed);
+        if(scale==4)
+        {
+            packed.resize(16);
+            TextureScalePackRGBA8ToOutput(outputFmt_RGB6A5,4,4,loader.Intermediate.data(),packed.data(),binary);
+            CHECK(packed==chain.Levels[1].Packed);
+        }
+        packed.resize(4);
+        TextureScalePackRGBA8ToOutput(outputFmt_RGB6A5,2,2,native.data(),packed.data(),binary);
+        CHECK(packed==chain.Levels.back().Packed);
+    }
+}
 POLICY_TEST(TextureReconstructionProjectsNegativeSourceCoordinatesWithFloor)
 {
     using Source = Polygon::UnclippedQuadSource;
@@ -30,6 +91,63 @@ POLICY_TEST(TextureReconstructionExtendsUnknownDomainNotAuthoredTransparency)
     CHECK(pixels[11] == 0xFF123456);
     CHECK(pixels[13] == 0xFF789ABC);
 }
+POLICY_TEST(TextureReconstructionAssemblySharesNativeDecodingOrientationAndDependencies)
+{
+    std::vector<u8> texture(512*1024),palette(128*1024);
+    for(u32 i=0;i<texture.size();++i)texture[i]=u8(i*37+(i>>3));
+    for(u32 i=0;i<palette.size()/2;++i)
+    {
+        const u16 color=u16((i&31)|(((i+5)&31)<<5)|(((i+13)&31)<<10));
+        palette[i*2]=u8(color);palette[i*2+1]=u8(color>>8);
+    }
+    const TextureVRAMView vram{texture.data(),palette.data()};
+    for(u32 format:{1u,2u,3u,4u,6u})for(bool flipX:{false,true})for(bool flipY:{false,true})
+    {
+        TextureReconstructionGroup group;
+        group.TexParam=(format<<26)|(1u<<29);group.Palette=17;group.Width=8;group.Height=6;
+        group.Pieces={{0,0,0,2,2,1,2,group.TexParam,flipX,flipY},
+                      {1,2,0,2,2,3,1,group.TexParam|8u,!flipX,!flipY}};
+        group.SourceOrder={0,1};group.Domain.resize(48);
+        group.ContextPieces={group.Pieces[1]};group.ContextPieces[0].FlipX=true;
+        group.ContextSpans={{0,0,11,2}};
+        const u32 pal=(group.Palette*16>>(format==2?1:0))&0x1FFFF;
+        std::vector<u32> expected(48),decoded(64);
+        for(const auto& piece:group.Pieces)
+        {
+            TextureScaleDecodeSourceRGBA8(format,8,8,decoded.data(),(piece.TexParam&0xFFFF)*8,
+                0,pal,true,vram);
+            for(int y=0;y<2;++y)for(int x=0;x<2;++x)
+            {
+                const int sy=piece.V+(piece.FlipY?1-y:y),sx=piece.U+(piece.FlipX?1-x:x);
+                const int dst=(piece.Y+2+y)*8+piece.X+2+x;
+                expected[dst]=decoded[sy*8+sx];group.Domain[dst]=1;
+            }
+        }
+        // The last decoded donor supplies one reversed context span.
+        expected[0]=decoded[11];expected[1]=decoded[10];
+        const auto domain=group.Domain;
+        TextureReconstructionSourceWorkspace workspace;std::vector<u32> source;
+        workspace.Assemble(group,vram,source);
+        CHECK(source==expected&&group.Domain==domain);
+        TextureReconstructionSourceIdentity identity;
+        identity.Width=8;identity.Height=6;identity.FractionalAlpha=group.HasFractionalAlpha();
+        identity.Source=source;identity.Domain=domain;
+        CHECK(identity.Matches(group,source));
+        // Unrelated source writes do not invalidate an exact assembled product.
+        texture.back()^=1;workspace.BeginFrame();workspace.Assemble(group,vram,source);
+        CHECK(identity.Matches(group,source));
+        const u32 bits=format==2?2:format==3?4:8,address=17*bits/8;
+        const u8 changedIndex=u8(1u<<((17*bits)&7));
+        texture[address]^=changedIndex;workspace.BeginFrame();workspace.Assemble(group,vram,source);
+        CHECK(!identity.Matches(group,source));
+        texture[address]^=changedIndex;workspace.BeginFrame();workspace.Assemble(group,vram,source);
+        CHECK(identity.Matches(group,source));
+        source[0]^=1;CHECK(!identity.Matches(group,source));source[0]^=1;
+        group.Domain[0]^=1;CHECK(!identity.Matches(group,source));group.Domain[0]^=1;
+        workspace.Reset();workspace.Assemble(group,vram,source);
+        CHECK(identity.Matches(group,source));
+    }
+}
 namespace
 {
 struct Quad
@@ -50,6 +168,115 @@ struct Quad
         }
     }
 };
+}
+POLICY_TEST(TextureAtlasBoundsPreserveGLHaloAdmissionAndCoordinateTranslation)
+{
+    Quad q(20,30,8,16);TextureSamplingBounds bounds;
+    CHECK(BuildSafeTextureSamplingBounds(&q.P,64,64,bounds));
+    CHECK(bounds.X0==7&&bounds.Y0==15&&bounds.X1==17&&bounds.Y1==25);
+    CHECK(TextureBoundsRemapCoordinates(bounds));
+    CHECK(AdjustTextureCoord(8*16,bounds.X0,bounds.X1)==16);
+    CHECK(AdjustTextureCoord(-1,bounds.X0,bounds.X1)==0);
+    CHECK(AdjustTextureCoord(1000,bounds.X0,bounds.X1)==10*16);
+    bounds.EdgeExtendMargins=true;CHECK(!TextureBoundsRemapCoordinates(bounds));
+    // Crop admission concerns the authored UV rectangle, not screen alignment
+    // or texgen mode. Generated UVs have already been materialized by this stage.
+    q.P.TexParam|=1u<<30;q.V[0].FinalPosition[0]+=3;
+    CHECK(BuildSafeTextureSamplingBounds(&q.P,64,64,bounds));
+    for(u32 bit:{16u,17u,18u,19u})
+    {q.P.TexParam|=1u<<bit;CHECK(!BuildSafeTextureSamplingBounds(&q.P,64,64,bounds));CHECK(!bounds.Valid);q.P.TexParam&=~(1u<<bit);}
+    q.P.NumVertices=3;CHECK(!BuildSafeTextureSamplingBounds(&q.P,64,64,bounds));q.P.NumVertices=4;
+    q.P.Type=1;CHECK(!BuildSafeTextureSamplingBounds(&q.P,64,64,bounds));q.P.Type=0;
+    q.V[0].TexCoords[0]=-1;CHECK(!BuildSafeTextureSamplingBounds(&q.P,64,64,bounds));
+}
+POLICY_TEST(TextureMarginAdmissionUsesAllDrawsAndPreservesAddressing)
+{
+    Quad left(20,30,8,16), right(40,30,32,24);
+    std::vector<TextureFrameEdgeExtendCandidate> candidates;
+    TextureFrameEdgeExtendCandidateMap map;
+    Polygon* draws[]={&left.P,&right.P};
+    AccumulateTextureFrameEdgeExtendCandidates(draws,2,true,candidates,map);
+    TextureSamplingBounds bounds;
+    const auto param=left.P.TexParam&~0xC00F0000u;
+    CHECK(FindTextureFrameEdgeExtendBounds(candidates,map,param,0,bounds));
+    CHECK(bounds.EdgeExtendMargins&&!TextureBoundsRemapCoordinates(bounds));
+    CHECK(bounds.X0==8&&bounds.Y0==16&&bounds.X1==40&&bounds.Y1==32);
+    std::vector<u32> pixels(64*64);
+    for(u32 i=0;i<pixels.size();++i)pixels[i]=i;
+    const auto original=pixels;
+    EdgeExtendTextureMargins(64,64,pixels.data(),bounds);
+    for(u32 y=0;y<64;++y)for(u32 x=0;x<64;++x)
+        CHECK(pixels[y*64+x]==original[std::clamp(y,16u,31u)*64+std::clamp(x,8u,39u)]);
+    // A wrapping draw invalidates the entire source/palette group, even if
+    // eligible draws came first. Another palette remains independent.
+    right.P.TexParam|=1u<<16;
+    AccumulateTextureFrameEdgeExtendCandidate(&right.P,true,candidates,map);
+    CHECK(!FindTextureFrameEdgeExtendBounds(candidates,map,param,0,bounds));
+    left.P.TexPalette=1;
+    AccumulateTextureFrameEdgeExtendCandidate(&left.P,true,candidates,map);
+    CHECK(FindTextureFrameEdgeExtendBounds(candidates,map,param,1,bounds));
+    // Missing/disabled sources cannot create an extension decision.
+    candidates.clear();map.clear();
+    AccumulateTextureFrameEdgeExtendCandidates(draws,2,false,candidates,map);
+    CHECK(candidates.empty()&&map.empty());
+    left.P.Type=1;
+    AccumulateTextureFrameEdgeExtendCandidate(&left.P,true,candidates,map);
+    CHECK(!FindTextureFrameEdgeExtendBounds(candidates,map,param,1,bounds));
+}
+POLICY_TEST(TextureMarginChurnRetainsGLWindowCooldownAndExpiry)
+{
+    for(u32 limit:{TextureMarginChurnEntry::FilteredLimit,TextureMarginChurnEntry::UnfilteredLimit})
+    {
+        TextureMarginChurnEntry entry;
+        CHECK(!entry.ShouldSuppress(1,limit));
+        for(u32 i=0;i<limit;++i)
+        {
+            CHECK(!entry.ShouldSuppress(2+i,limit));
+            entry.RecordMiss(2+i,limit);
+        }
+        const u64 resume=1+limit+TextureMarginChurnEntry::CooldownFrames;
+        CHECK(entry.ShouldSuppress(resume-1,limit));
+        CHECK(!entry.ShouldSuppress(resume,limit));
+        CHECK(entry.NewVariantCount==0&&entry.SuppressedUntilFrame==0);
+        entry.RecordMiss(resume,limit);
+        CHECK(!entry.ShouldSuppress(resume+TextureMarginChurnEntry::WindowFrames+1,limit));
+        CHECK(entry.NewVariantCount==0);
+        CHECK(!entry.Expired(entry.LastSeenFrame+TextureMarginChurnEntry::CooldownFrames));
+        CHECK(entry.Expired(entry.LastSeenFrame+TextureMarginChurnEntry::CooldownFrames+1));
+    }
+}
+POLICY_TEST(TextureSpriteInsetSharesGLAdmissionAndHalfNativeTexelBounds)
+{
+    Quad q(20,30,8,16);TextureSpriteUVInsetBounds bounds;
+    CHECK(BuildSpriteUVInsetBounds(&q.P,64,64,bounds));
+    const auto inset=TextureSpriteInsetNormalized(bounds,64,64);
+    CHECK(inset[0]==8.5f/64);CHECK(inset[1]==16.5f/64);
+    CHECK(inset[2]==15.5f/64);CHECK(inset[3]==23.5f/64);
+    // Texture flips/axis swaps retain the same conservative extrema.
+    std::swap(q.V[0].TexCoords[0],q.V[2].TexCoords[0]);
+    CHECK(BuildSpriteUVInsetBounds(&q.P,64,64,bounds));
+    for(u32 bit:{16u,17u,18u,19u,30u,31u})
+    {
+        q.P.TexParam|=1u<<bit;CHECK(!BuildSpriteUVInsetBounds(&q.P,64,64,bounds));
+        CHECK(TextureSpriteInsetNormalized(bounds,64,64)==(std::array<float,4>{}));
+        q.P.TexParam&=~(1u<<bit);
+    }
+    q.P.Type=1;CHECK(!BuildSpriteUVInsetBounds(&q.P,64,64,bounds));q.P.Type=0;
+    q.P.NumVertices=3;CHECK(!BuildSpriteUVInsetBounds(&q.P,64,64,bounds));q.P.NumVertices=4;
+    q.V[0].TexCoords[0]=-1;CHECK(!BuildSpriteUVInsetBounds(&q.P,64,64,bounds));
+    q.V[0].TexCoords[0]=1025;CHECK(!BuildSpriteUVInsetBounds(&q.P,64,64,bounds));
+    Quad narrow(0,0,0,0);for(auto& v:narrow.V)v.TexCoords[0]/=8;
+    CHECK(!BuildSpriteUVInsetBounds(&narrow.P,64,64,bounds));
+}
+POLICY_TEST(TranslucentTextureGuardSharesConservativeGLDrawBounds)
+{
+    Quad q(0,0,0,0);CHECK(!IsLargeTranslucentTextureDraw(&q.P));
+    q.P.Translucent=true;
+    for(u32 i=0;i<4;++i){q.V[i].FinalPosition[0]*=10;q.V[i].FinalPosition[1]*=5;}
+    CHECK(IsLargeTranslucentTextureDraw(&q.P));
+    q.P.Translucent=false;CHECK(!IsLargeTranslucentTextureDraw(&q.P));
+    q.P.Attr=15u<<16;CHECK(IsLargeTranslucentTextureDraw(&q.P));
+    q.P.Type=1;CHECK(!IsLargeTranslucentTextureDraw(&q.P));
 }
 POLICY_TEST(TextureReconstructionConnectsScreenNeighborsNotAtlasNeighbors)
 {

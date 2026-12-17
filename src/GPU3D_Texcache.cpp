@@ -111,13 +111,14 @@ void ConvertCompressedTexture(u32 width, u32 height, u32* output, u32 addr, u32 
             u32 data = vram.ReadTexture<u32>(addr + (x + y * (width / 4))*4);
             u16 auxData = vram.ReadTexture<u16>(addrAux + (x + y * (width / 4))*2);
 
-            u32 paletteOffset = palAddr + (auxData & 0x3FFF) * 4;
+            const auto block = CompressedTextureBlockLayout::Decode(palAddr,auxData);
+            u32 paletteOffset = block.PaletteAddress;
             u16 color0 = vram.ReadTexPal<u16>(paletteOffset) | 0x8000;
             u16 color1 = vram.ReadTexPal<u16>(paletteOffset+2) | 0x8000;
             u16 color2 = vram.ReadTexPal<u16>(paletteOffset+4) | 0x8000;
             u16 color3 = vram.ReadTexPal<u16>(paletteOffset+6) | 0x8000;
 
-            switch ((auxData >> 14) & 0x3)
+            switch (block.Mode)
             {
             case 0:
                 color3 = 0;
@@ -241,6 +242,30 @@ template void ConvertAXIYTexture<outputFmt_BGRA8, 3, 5>(u32, u32, u32*, u32, u32
 template <int outputFmt, int colorBits>
 void ConvertNColorsTexture(u32 width, u32 height, u32* output, u32 addr, u32 palAddr, bool color0Transparent, const TextureVRAMView& vram)
 {
+    const auto decode = [&](u32 index) {
+        u16 color = vram.ReadTexPal<u16>(palAddr + index * 2);
+
+        const bool transparent = color0Transparent && index == 0;
+        u32 res;
+        switch (outputFmt)
+        {
+        case outputFmt_RGB6A5: res = ConvertRGB5ToRGB6(color)
+            | (transparent ? 0 : 0x1F000000); break;
+        case outputFmt_RGBA8: res = ConvertRGB5ToRGB8(color)
+            | (transparent ? 0 : 0xFF000000); break;
+        case outputFmt_BGRA8: res = ConvertRGB5ToBGR8(color)
+            | (transparent ? 0 : 0xFF000000); break;
+        }
+        return res;
+    };
+    // Large indexed sheets reuse each palette entry many times. Expand it
+    // once per decode, including the RGB of the transparent index.
+    constexpr u32 colors = 1u << colorBits;
+    const bool usePalette = width * height >= 4 * colors;
+    u32 palette[colors];
+    if (usePalette)
+        for (u32 index = 0; index < colors; ++index)
+            palette[index] = decode(index);
     for (int y = 0; y < height; y++)
     {
         for (int x = 0; x < width / (16 / colorBits); x++)
@@ -252,19 +277,7 @@ void ConvertNColorsTexture(u32 width, u32 height, u32* output, u32 addr, u32 pal
             {
                 u32 index = val & ((1 << colorBits) - 1);
                 val >>= colorBits;
-                u16 color = vram.ReadTexPal<u16>(palAddr + index * 2);
-
-                bool transparent = color0Transparent && index == 0;
-                u32 res;
-                switch (outputFmt)
-                {
-                case outputFmt_RGB6A5: res = ConvertRGB5ToRGB6(color)
-                    | (transparent ? 0 : 0x1F000000); break;
-                case outputFmt_RGBA8: res = ConvertRGB5ToRGB8(color)
-                    | (transparent ? 0 : 0xFF000000); break;
-                case outputFmt_BGRA8: res = ConvertRGB5ToBGR8(color)
-                    | (transparent ? 0 : 0xFF000000); break;
-                }
+                const u32 res = usePalette ? palette[index] : decode(index);
                 output[x * (16 / colorBits) + y * width + i] = res;
             }
         }

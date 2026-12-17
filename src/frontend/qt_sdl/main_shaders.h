@@ -19,7 +19,10 @@
 #ifndef MAIN_SHADERS_H
 #define MAIN_SHADERS_H
 
-const char* kScreenVS = R"(#version 140
+#include "ScreenSharpen.h"
+#include "ScreenTemporalFilter.h"
+
+inline const char* kScreenVS = R"(#version 140
 
 uniform vec2 uScreenSize;
 uniform mat2x3 uTransform;
@@ -45,7 +48,7 @@ void main()
 }
 )";
 
-const char* kScreenFS = R"(#version 140
+inline const std::string kScreenFSSource = melonDS::ScreenEffects::WithTemporalFilter(melonDS::ScreenEffects::WithSharpen(R"(#version 140
 uniform float uContentWidth;
 uniform float uContentHeight;
 
@@ -59,10 +62,9 @@ smooth in vec3 fTexcoord;
 
 out vec4 oColor;
 
-bool SameColor(vec3 a, vec3 b)
-{
-    return all(equal(a, b));
-}
+// SHARED_SCREEN_SHARPEN
+
+// SHARED_SCREEN_TEMPORAL_FILTER
 
 vec3 GetScreenColor(vec3 texcoord)
 {
@@ -79,31 +81,11 @@ vec3 GetScreenColor(vec3 texcoord)
                              vec3(texcoord.xy, float(uLCDGhostingHistorySlots.z * 2) + screen)).rgb;
 
     if (uLCDGhostingMode == 1)
-    {
-        bool alternating =
-            (SameColor(current, previous2) || SameColor(previous1, previous3)) &&
-            !SameColor(current, previous1) &&
-            !SameColor(current, previous3) &&
-            !SameColor(previous1, previous2);
-
-        return alternating ? (current + previous1) * 0.5 : current;
-    }
+        return ResolveTemporalScreenColor(current,previous1,previous2,previous3,vec3(0),1);
 
     vec3 previous4 = texture(LCDGhostingHistoryTex,
                              vec3(texcoord.xy, float(uLCDGhostingHistorySlots.w * 2) + screen)).rgb;
-    // Four historical samples are enough for this approximation because r^5
-    // contributes less than half a percent.
-    const float response = 0.333;
-    vec3 color = current;
-    float responseFactor = response;
-    color += (previous1 - color) * responseFactor;
-    responseFactor *= response;
-    color += (previous2 - color) * responseFactor;
-    responseFactor *= response;
-    color += (previous3 - color) * responseFactor;
-    responseFactor *= response;
-    color += (previous4 - color) * responseFactor;
-    return color;
+    return ResolveTemporalScreenColor(current,previous1,previous2,previous3,previous4,uLCDGhostingMode);
 }
 
 void main()
@@ -121,12 +103,12 @@ void main()
         vec3 up = GetScreenColor(coord + vec3(0.0, -texel.y, 0.0));
         vec3 down = GetScreenColor(coord + vec3(0.0, texel.y, 0.0));
 
-        vec3 edge = color * 4.0 - left - right - up - down;
-        color = clamp(color + edge * uSharpenAmount, 0.0, 1.0);
+        color = SharpenScreenColor(color, left, right, up, down, uSharpenAmount);
     }
 
     oColor = vec4(color, 1.0);
 }
-)";
+ )"));
+inline const char* kScreenFS = kScreenFSSource.c_str();
 
 #endif // MAIN_SHADERS_H

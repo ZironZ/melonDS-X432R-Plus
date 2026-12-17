@@ -28,6 +28,7 @@
 namespace melonDS
 {
 class GPU;
+class WideScenery;
 
 struct Vertex
 {
@@ -114,7 +115,7 @@ class GPU3D
 {
 public:
     GPU3D(melonDS::GPU& gpu) noexcept;
-    ~GPU3D() noexcept = default;
+    ~GPU3D() noexcept;
     void Reset() noexcept;
 
     void DoSavestate(Savestate* file) noexcept;
@@ -338,6 +339,12 @@ public:
     u32 NumPolygons = 0;
     u32 CurRAMBank = 0;
 
+    Polygon* const* PresentationPolygons() const noexcept;
+    u32 PresentationCount() const noexcept;
+
+private:
+    std::unique_ptr<WideScenery> Scenery;
+public:
     std::array<Polygon*,2048> RenderPolygonRAM {};
     u32 RenderNumPolygons = 0;
 

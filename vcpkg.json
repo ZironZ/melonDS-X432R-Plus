@@ -34,6 +34,13 @@
 		{ "name": "dirent", "platform": "windows" }
 	],
 	"features": {
+		"vulkan": {
+			"description": "Vulkan headers and static runtime shader compiler",
+			"dependencies": [
+				"vulkan-headers",
+				"shaderc"
+			]
+		},
 		"qt6": {
 			"description": "Use Qt 6 for the frontend.",
 			"dependencies": [

@@ -1,6 +1,8 @@
 add_executable(policy-tests
     PolicyTestHarness.h
     PolicyTestMain.cpp
+    ShaderCacheTests.cpp
+    "${CMAKE_SOURCE_DIR}/src/ShaderCache.cpp"
     AudioProcessingTests.cpp
     AffineReconstructionSettingsTests.cpp
     TextureAlphaSettingsTests.cpp
@@ -9,27 +11,51 @@ add_executable(policy-tests
     BitmapRowStagingTests.cpp
     CaptureCopyTrackerTests.cpp
     CapturePolicyTests.cpp
+    LayerCompositionTests.cpp
+    NativeCapturePresentationTests.cpp
     CleanLegacyEligibilityTests.cpp
     CompositorInputPolicyTests.cpp
     ComputeGeometryTests.cpp
     OutputPlanTests.cpp
     OBJBandPolicyTests.cpp
+    OBJSourceLayoutTests.cpp
+    OBJArtworkSnapshotTests.cpp
+    ArtworkReconstructionPoolTests.cpp
+    ArtworkReconstructionVariantTests.cpp
+    ArtworkSourcePinsTests.cpp
+    ArtworkSourceRangeTests.cpp
+    ArtworkSourceRevisionIndexTests.cpp
+    BitmapArtworkSnapshotTests.cpp
+    AffineBitmapFootprintTests.cpp
+    OBJScanlineVisibilityTests.cpp
     RecordedCaseTests.cpp
     ScalePolicyTests.cpp
     TextureRepackPolicyTests.cpp
+    TextureChangePolicyTests.cpp
     TextureMipTests.cpp
     TextureReconstructionTests.cpp
     TextureCacheLifetimeTests.cpp
+    TextureSourceSnapshotTests.cpp
     WidescreenProfileTests.cpp
     WideGamePatchTests.cpp
+    "${CMAKE_SOURCE_DIR}/src/WideRomMatcher.cpp"
+    "${CMAKE_SOURCE_DIR}/src/sha1/sha1.c"
+    "${CMAKE_SOURCE_DIR}/src/CRC32.cpp"
     WideWindowPolicyTests.cpp
     WideDisplayPolicyTests.cpp
     WideCapturePolicyTests.cpp
     WideTransitionPolicyTests.cpp
     "${CMAKE_SOURCE_DIR}/src/frontend/ScreenLayout.cpp"
+    "${CMAKE_SOURCE_DIR}/src/GPU3D_Texcache.cpp"
+    "${CMAKE_SOURCE_DIR}/src/xxhash/xxhash.c"
     "${CMAKE_SOURCE_DIR}/src/WholeSceneCapturePolicy.cpp"
+    "${CMAKE_SOURCE_DIR}/src/NativeCapturePresentation.cpp"
+    "${CMAKE_SOURCE_DIR}/src/LCDRouteShadow.cpp"
+    "${CMAKE_SOURCE_DIR}/src/VRAMDisplayAuthority.cpp"
     "${CMAKE_SOURCE_DIR}/src/WholeSceneCompositorInput.cpp"
+    "${CMAKE_SOURCE_DIR}/src/WholeSceneCoordinator.cpp"
     "${CMAKE_SOURCE_DIR}/src/WholeSceneOutputPlan.cpp"
+    "${CMAKE_SOURCE_DIR}/src/WholeSceneNativeProductLedger.cpp"
     "${CMAKE_SOURCE_DIR}/src/WholeSceneOBJBandPolicy.cpp"
     "${CMAKE_SOURCE_DIR}/src/WholeSceneScalePolicy.cpp")
 

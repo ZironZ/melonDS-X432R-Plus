@@ -18,7 +18,9 @@
 
 #include "CartCommon.h"
 #include "../NDS.h"
+#include "../MovieDetector.h"
 #include "../Utils.h"
+#include "../widescreen/Profile.h"
 
 // CartCommon: base functionality common to all NDS cartridges
 
@@ -52,6 +54,9 @@ CartCommon::CartCommon(std::unique_ptr<u8[]>&& rom, u32 len, u32 chipid, bool ba
     ROMMask = ROMLength - 1;
 
     memcpy(&Header, ROM.get(), sizeof(Header));
+    // Identify immutable source bytes once. Inserting this cartridge may
+    // re-encrypt its secure area, including when the same cart is reinserted.
+    VisibilityProfile = WideGamePatches::MatchVisibilityROM(Header, ROM.get(), ROMLength);
     IsDSi = Header.IsDSi() && !badDSiDump;
     DSiBase = Header.DSiRegionStart << 19;
 }
@@ -251,6 +256,8 @@ void CartCommon::ROMCommandStart(NDSCartSlot& cartslot, const u8* cmd)
                         ROMAddr = 0x8000 + (ROMAddr & 0x1FF);
                 }
             }
+            if (cartslot.Num == 0 && cartslot.NDS.GPU.MovieObserver)
+                cartslot.NDS.GPU.MovieObserver->CardRead(ROM.get(), ROMLength, ROMAddr, cartslot.NDS.NumFrames);
             return;
 
         default:

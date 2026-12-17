@@ -213,7 +213,7 @@
            <item>
             <widget class="QComboBox" name="cbx3DTextureAnisotropy">
              <property name="whatsThis">
-              <string>&lt;p&gt;Keep distant or angled textures clearer and reduce shimmer. Higher levels may cost performance. Some textures can develop edge artifacts, and preparing new textures may briefly cause stutter.&lt;/p&gt;</string>
+              <string>&lt;p&gt;Keep distant or angled textures clearer and reduce shimmer. Higher levels may cost performance. Some textures can develop edge artifacts, and preparing new textures may briefly cause stutter. Vulkan also supports filtering at 1x resolution; preserving native guest pixels requires a separate display render and adds GPU work.&lt;/p&gt;</string>
              </property>
              <item>
               <property name="text">
@@ -481,7 +481,7 @@
            <item row="0" column="0">
             <widget class="QCheckBox" name="cb3DTextureScalingLegacyAlphaHandling">
              <property name="whatsThis">
-              <string>&lt;p&gt;Skip color padding around transparent texture edges before upscaling. Use this to compare how padding affects edge colors; disabling padding can restore halos or stray colors. Overrides More thorough transparent-edge padding. This is separate from the transparency-scaling algorithm and is not limited to Classic OpenGL.&lt;/p&gt;</string>
+              <string>&lt;p&gt;Skip color padding around transparent texture edges before upscaling. Use this to compare how padding affects edge colors; disabling padding can restore halos or stray colors. This is separate from the transparency-scaling algorithm and is not limited to Classic OpenGL.&lt;/p&gt;</string>
              </property>
              <property name="text">
               <string>Disable transparent-edge color padding</string>
@@ -490,8 +490,11 @@
            </item>
            <item row="0" column="1">
             <widget class="QCheckBox" name="cb3DTextureScalingQualityAlphaHandling">
+             <property name="toolTip">
+              <string>Standard edge padding already fills every transparent texel that has a nontransparent neighbor. Additional passes produce the same colors.</string>
+             </property>
              <property name="whatsThis">
-              <string>&lt;p&gt;Use more thorough color padding around fully transparent areas of cutout textures before upscaling. This can reduce edge artifacts, but may cause more stutter when new textures appear. When off, a faster limited padding pass is used. Has no effect while transparent-edge color padding is disabled.&lt;/p&gt;</string>
+              <string>&lt;p&gt;Standard edge padding already fills every transparent texel that has a nontransparent neighbor. Additional passes produce the same colors.&lt;/p&gt;</string>
              </property>
              <property name="text">
               <string>More thorough transparent-edge padding</string>
@@ -521,7 +524,7 @@
            <item row="1" column="1">
             <widget class="QCheckBox" name="cb3DTextureScalingDeferred">
              <property name="whatsThis">
-              <string>&lt;p&gt;Show eligible new textures at their original detail first, then upscale them after they have been reused and remained stable. This can reduce pauses when textures change, but you may notice them become sharper a moment later. Applies to supported palette-based textures; it does not delay every texture or the game's updates.&lt;/p&gt;</string>
+              <string>&lt;p&gt;Show eligible new textures at their original detail first, then upscale them after they have been reused and remained stable. This can reduce pauses when textures change, but you may notice them become sharper a moment later. Applies to whole palette-based and direct-color textures. Cropped and edge-padded texture variants use their usual paths.&lt;/p&gt;</string>
              </property>
              <property name="text">
               <string>Defer texture upscaling</string>
@@ -843,7 +846,7 @@
            <item row="0" column="2">
             <widget class="QCheckBox" name="cbWholeScene2DScaleCaptureBacked">
              <property name="whatsThis">
-              <string>&lt;p&gt;Allow supported images that the game copies internally from the DS display to use enhanced rendering. Helps some menus, overlays, and games that reuse 3D images between screens. Unsupported copies keep their original rendering. This controls in-game display copies, not screenshots or video recording.&lt;/p&gt;</string>
+              <string>&lt;p&gt;Keep more detail when games reuse screen images in menus, overlays or on the other screen. In Postprocessing, turn this on to use Filter frames before blending. Vulkan uses this setting in Hybrid and Postprocessing and requires High-resolution display capture under Rendering adjustments.&lt;/p&gt;</string>
              </property>
              <property name="text">
               <string>Enhance captured screen images</string>
@@ -930,6 +933,16 @@
              </property>
             </widget>
            </item>
+           <item row="10" column="0">
+            <widget class="QCheckBox" name="cbWholeScene2DScaleLegacyFilteredCapture">
+             <property name="text">
+              <string>Filter frames before blending (legacy)</string>
+             </property>
+             <property name="toolTip">
+              <string>When a game blends the current scene with a captured frame, apply the screen filter to the new scene before blending. This can soften edges in games such as Hotel Dusk.</string>
+             </property>
+            </widget>
+           </item>
            <item row="4" column="0">
             <widget class="QCheckBox" name="cbWholeScene2DScaleFinalUpscale3DSharpenSplitCoverage">
              <property name="whatsThis">
@@ -983,7 +996,7 @@
            <item row="5" column="2">
             <widget class="QCheckBox" name="cbWholeScene2DScaleHybridCleanLegacyCandidate">
              <property name="whatsThis">
-              <string>&lt;p&gt;In Hybrid mode, use Native Stack Upscale to combine simple 3D and 2D scenes without capture, screen masks, or alpha blending. This can avoid overlay artifacts without an extra rendering pass. Other scenes keep their normal Hybrid path.&lt;/p&gt;</string>
+              <string>&lt;p&gt;Use Native Stack Upscale for simple scenes to reduce overlay artifacts. Games can still save the result for use on another screen. Scenes that reuse captured images or need complex blending keep the usual Hybrid rendering.&lt;/p&gt;</string>
              </property>
              <property name="text">
               <string>Use simpler composition for basic scenes</string>
@@ -1013,7 +1026,7 @@
             <item row="12" column="0" colspan="3">
             <widget class="QCheckBox" name="cbWholeScene2DScaleHybridStrictAffineTopTextBG">
              <property name="whatsThis">
-              <string>&lt;p&gt;Also upscale supported ordinary tile backgrounds in scenes with improved rotation and scaling. These layers can contain scenery, menus, or text; this does not specifically detect written text. Requires sprite and background artwork upscaling. Supported edges use the selected transparency reconstruction.&lt;/p&gt;</string>
+              <string>&lt;p&gt;Upscale additional tile backgrounds, including scenery, menus and text, when improved rotation and scaling is on. OpenGL also requires Upscale sprite and background artwork.&lt;/p&gt;</string>
              </property>
              <property name="text">
               <string>Upscale additional tile backgrounds</string>
@@ -1102,10 +1115,10 @@
       <string>Display settings</string>
      </property>
      <layout class="QGridLayout" name="gridLayout_2">
-      <item row="7" column="1">
+      <item row="9" column="1">
        <widget class="QSpinBox" name="sbVSyncInterval">
         <property name="whatsThis">
-         <string>&lt;p&gt;Choose how many monitor refreshes to wait between presented frames. For roughly 60 frames per second, use 1 on a 60 Hz monitor or 2 on a 120 Hz monitor. Other refresh rates may not divide evenly. Requires VSync.&lt;/p&gt;</string>
+         <string>&lt;p&gt;Sets how many monitor refreshes occur between frames. For smooth 60 FPS gameplay, use 1 at 60 Hz, 2 at 120 Hz, or 4 at 240 Hz. For other refresh rates, leave this at 1. Higher values can slow down emulation.&lt;/p&gt;</string>
         </property>
         <property name="minimum">
          <number>1</number>
@@ -1115,17 +1128,14 @@
         </property>
        </widget>
       </item>
-      <item row="5" column="0" colspan="2">
-       <widget class="QCheckBox" name="cbGLDisplay">
-        <property name="whatsThis">
-         <string>&lt;p&gt;Use OpenGL to display the DS screens in the window. This can improve frame pacing and is required by the OpenGL 3D renderers.&lt;/p&gt;</string>
-        </property>
-        <property name="text">
-         <string>OpenGL display</string>
-        </property>
+      <item row="7" column="0" colspan="2">
+       <widget class="QComboBox" name="cbxDisplayMethod">
+        <item><property name="text"><string>Automatic (recommended)</string></property></item>
+        <item><property name="text"><string>OpenGL</string></property></item>
+        <item><property name="text"><string>Qt (compatibility)</string></property></item>
        </widget>
       </item>
-      <item row="4" column="0" colspan="2">
+      <item row="6" column="0" colspan="2">
        <spacer name="verticalSpacer">
         <property name="orientation">
          <enum>Qt::Orientation::Vertical</enum>
@@ -1141,17 +1151,17 @@
         </property>
        </spacer>
       </item>
-      <item row="6" column="0" colspan="2">
+      <item row="8" column="0" colspan="2">
        <widget class="QCheckBox" name="cbVSync">
         <property name="whatsThis">
-         <string>&lt;p&gt;Synchronize video output to the monitor's refresh cycle to reduce screen tearing. Requires OpenGL display.&lt;/p&gt;</string>
+         <string>&lt;p&gt;Synchronize video output to the monitor's refresh cycle to reduce screen tearing. Available with OpenGL display or the native Vulkan window.&lt;/p&gt;</string>
         </property>
         <property name="text">
          <string>VSync</string>
         </property>
        </widget>
       </item>
-      <item row="7" column="0">
+      <item row="9" column="0">
        <widget class="QLabel" name="label_2">
         <property name="sizePolicy">
          <sizepolicy hsizetype="Fixed" vsizetype="Fixed">
@@ -1204,6 +1214,23 @@
         </property>
        </widget>
       </item>
+      <item row="4" column="0" colspan="2">
+       <widget class="QRadioButton" name="rb3DVulkan">
+        <property name="whatsThis">
+         <string>Uses Vulkan for 2D and 3D rendering, with optional high-resolution display capture. Requires a compatible Vulkan device.</string>
+        </property>
+        <property name="text">
+         <string>Vulkan (Experimental)</string>
+        </property>
+       </widget>
+      </item>
+
+      <item row="8" column="0" colspan="2">
+       <widget class="QCheckBox" name="cbVulkanHighResolutionCapture">
+        <property name="text"><string>High-resolution display capture</string></property>
+        <property name="whatsThis"><string>Keep a high-resolution copy when a game captures the screen for later use. The game still reads the original DS pixels. Required for Enhance captured screen images on Vulkan.</string></property>
+       </widget>
+      </item>
      </layout>
     </widget>
    </item>
@@ -1212,7 +1239,10 @@
  <tabstops>
   <tabstop>rb3DSoftware</tabstop>
   <tabstop>rb3DOpenGL</tabstop>
-  <tabstop>cbGLDisplay</tabstop>
+  <tabstop>rb3DCompute</tabstop>
+  <tabstop>rb3DVulkan</tabstop>
+  <tabstop>cbVulkanHighResolutionCapture</tabstop>
+  <tabstop>cbxDisplayMethod</tabstop>
   <tabstop>cbVSync</tabstop>
   <tabstop>sbVSyncInterval</tabstop>
   <tabstop>cbSoftwareThreaded</tabstop>
@@ -1254,6 +1284,7 @@
   <tabstop>cbWholeScene2DScaleFinalUpscale3DRepresentativeSemantics</tabstop>
   <tabstop>cbWholeScene2DScaleFinalUpscale3DSplitSemantics</tabstop>
   <tabstop>cbWholeScene2DScaleFinalUpscale3DSharpenSplitCoverage</tabstop>
+  <tabstop>cbWholeScene2DScaleLegacyFilteredCapture</tabstop>
   <tabstop>cbWholeScene2DScaleOverlayLegacyUnderlay</tabstop>
   <tabstop>cbWholeScene2DScaleHybridWindowEdgeAssist</tabstop>
   <tabstop>cbWholeScene2DScaleHybridTarget2AlphaBlendAssist</tabstop>

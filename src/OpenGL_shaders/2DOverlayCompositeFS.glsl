@@ -3,6 +3,7 @@
 
 #version 140
 
+#ifndef VULKAN_HYBRID_COMPOSITE
 uniform sampler2D OverlayBlackTex;
 uniform sampler2D OverlayWhiteTex;
 uniform sampler2D Direct3DTexture;
@@ -62,12 +63,25 @@ layout(std140) uniform ubScanlineConfig
 smooth in vec2 fTexcoord;
 
 out vec4 oColor;
+#endif
 
 ivec4 gRowBGPrio;
 bool gRowEnable3D;
 int gRowBlendCnt;
 int gRowBlendEffect;
 ivec3 gRowBlendCoef;
+
+#ifndef VULKAN_HYBRID_COMPOSITE
+int HybridBGOffset(int line) { return uScanline[line].BGOffset[0].x; }
+void LoadHybridRow(int line)
+{
+    gRowBGPrio = uScanline[line].BGPrio;
+    gRowEnable3D = uScanline[line].Enable3D;
+    gRowBlendCnt = uScanline[line].BlendCnt;
+    gRowBlendEffect = uScanline[line].BlendEffect;
+    gRowBlendCoef = uScanline[line].BlendCoef;
+}
+#endif
 
 struct StackEffectInfo
 {
@@ -117,7 +131,7 @@ ivec2 Direct3DCoord(ivec2 coord)
     if (!uDirect3DPresentationSpace)
     {
         int line = clamp((coord.y * 192) / max(outputSize.y, 1), 0, 191);
-        int bgOffsetX = uScanline[line].BGOffset[0].x;
+        int bgOffsetX = HybridBGOffset(line);
         float directScaleX = float(directSize.x) / 256.0;
         directCoord.x += int(round(float(bgOffsetX) * directScaleX));
     }
@@ -749,11 +763,7 @@ void main()
     ivec2 size = textureSize(OverlayBlackTex, 0);
     ivec2 coord = clamp(ivec2(floor(fTexcoord * vec2(size))), ivec2(0), size - ivec2(1));
     int line = clamp((coord.y * 192) / max(size.y, 1), 0, 191);
-    gRowBGPrio = uScanline[line].BGPrio;
-    gRowEnable3D = uScanline[line].Enable3D;
-    gRowBlendCnt = uScanline[line].BlendCnt;
-    gRowBlendEffect = uScanline[line].BlendEffect;
-    gRowBlendCoef = uScanline[line].BlendCoef;
+    LoadHybridRow(line);
 
     vec3 overlayBlack = clamp(texelFetch(OverlayBlackTex, coord, 0).rgb, 0.0, 1.0);
     vec3 overlayWhite = clamp(texelFetch(OverlayWhiteTex, coord, 0).rgb, 0.0, 1.0);

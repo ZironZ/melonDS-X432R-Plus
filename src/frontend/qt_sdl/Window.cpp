@@ -77,7 +77,12 @@
 #include "ArchiveUtil.h"
 #include "CameraManager.h"
 #include "Window.h"
+#include "GraphicsPreparationNotice.h"
 #include "AboutDialog.h"
+
+#if defined(BUILD_VIDEO_SETTINGS_TESTS) && defined(_WIN32)
+bool TestDesktopOpenGLAvailable();
+#endif
 
 using namespace melonDS;
 
@@ -844,6 +849,7 @@ MainWindow::MainWindow(int id, EmuInstance* inst, QWidget* parent) :
             onEmuStart();
     }
 
+    new GraphicsPreparationNotice(this, emuThread);
     QObject::connect(qApp, &QApplication::applicationStateChanged, this, &MainWindow::onAppStateChanged);
     applyInterfaceSettings();
 
@@ -921,13 +927,37 @@ void MainWindow::closeEvent(QCloseEvent* event)
     QMainWindow::closeEvent(event);
 }
 
+#ifdef VULKANRENDERER_ENABLED
+#include "ScreenVulkan.h"
+#endif
+
+bool MainWindow::hasVulkanPresentation() const
+{
+#ifdef VULKANRENDERER_ENABLED
+    return dynamic_cast<ScreenPanelVulkan*>(panel) != nullptr;
+#else
+    return false;
+#endif
+}
+
+void MainWindow::releasePresentation()
+{
+    if (panel) panel->releasePresentation();
+}
+
 void MainWindow::createScreenPanel()
 {
-    auto oldpanel = panel;
-    panel = nullptr;
-    if (oldpanel) delete oldpanel;
+    if (hasVulkanPresentation()) emuThread->deinitContext(windowID);
+    ScreenPanel* oldpanel;
+    {
+        QMutexLocker lock(&emuInstance->renderLock);
+        oldpanel = panel;
+        panel = nullptr;
+    }
+    if (oldpanel) { oldpanel->releasePresentation(); delete oldpanel; }
 
     hasOGL = emuInstance->usesOpenGL();
+    ScreenPanel* nextPanel = nullptr;
 
     if (hasOGL)
     {
@@ -944,6 +974,18 @@ void MainWindow::createScreenPanel()
         {
             if (WideMelon::NeedsPresentation())
             {
+#if defined(BUILD_VIDEO_SETTINGS_TESTS) && defined(_WIN32)
+                // The first panel is created before the test runner starts.
+                // A modal error here would leave unattended tests waiting forever.
+                const auto args = QCoreApplication::arguments();
+                if (args.contains("--test-video-settings") || args.contains("--test-vulkan-window-lifecycle"))
+                {
+                    const bool supported = TestDesktopOpenGLAvailable();
+                    std::fprintf(stderr, "Expanded View failed to create OpenGL 3.2. Qt probe: %s\n",
+                        supported ? "available" : "unavailable");
+                    std::exit(supported ? EXIT_FAILURE : 77);
+                }
+#endif
                 QMessageBox::critical(this, tr("Widescreen requires OpenGL"),
                     tr("Could not create the OpenGL context required by widescreen. "
                        "Set WidescreenMethod to 0 in the [3D.GL] section of melonDS.toml to turn widescreen off before restarting."));
@@ -952,7 +994,8 @@ void MainWindow::createScreenPanel()
             Log(Platform::LogLevel::Error, "Failed to create OpenGL context, falling back to Software Renderer.\n");
             hasOGL = false;
 
-            globalCfg.SetBool("Screen.UseGL", false);
+            if (globalCfg.GetInt("Screen.DisplayMethod") == Config::DisplayOpenGL)
+                globalCfg.SetInt("Screen.DisplayMethod", Config::DisplayQt);
             globalCfg.SetInt("3D.Renderer", renderer3D_Software);
 
             delete panelGL;
@@ -962,24 +1005,35 @@ void MainWindow::createScreenPanel()
         if (windowID != 0)
             emuThread->returnGL();
 
-        panel = panelGL;
+        nextPanel = panelGL;
     }
 
     if (!hasOGL)
     {
+#ifdef VULKANRENDERER_ENABLED
+        if (emuInstance->usesVulkanPresentation())
+            nextPanel = new ScreenPanelVulkan(this);
+        else
+#endif
+        {
         ScreenPanelNative* panelNative = new ScreenPanelNative(this);
-        panel = panelNative;
-        panel->show();
+        nextPanel = panelNative;
+        }
+        nextPanel->show();
+    }
+    {
+        QMutexLocker lock(&emuInstance->renderLock);
+        panel = nextPanel;
     }
     setCentralWidget(panel);
 
     if (hasMenu)
     {
-        actScreenFiltering->setEnabled(hasOGL);
+        actScreenFiltering->setEnabled(hasOGL || hasVulkanPresentation());
         for (int i = 0; i < 5; i++)
-            actScreenSharpening[i]->setEnabled(hasOGL);
+            actScreenSharpening[i]->setEnabled(hasOGL || hasVulkanPresentation());
         for (int i = 0; i < screenLCDGhosting_MAX; i++)
-            actLCDGhosting[i]->setEnabled(hasOGL);
+            actLCDGhosting[i]->setEnabled(hasOGL || hasVulkanPresentation());
         actWholeScene2DDebugView->setEnabled(hasOGL);
         actTextureScalingDebugView->setEnabled(hasOGL);
         actWholeScene2DTimingLog->setEnabled(hasOGL);
@@ -989,7 +1043,10 @@ void MainWindow::createScreenPanel()
     }
     panel->osdSetEnabled(showOSD);
 
-    connect(emuThread, SIGNAL(windowUpdate()), panel, SLOT(repaint()));
+    if (!hasVulkanPresentation())
+        connect(emuThread, SIGNAL(windowUpdate()), panel, SLOT(repaint()));
+    connect(emuThread, SIGNAL(autoScreenSizingChange(int)), panel, SLOT(onAutoScreenSizingChanged(int)));
+    connect(emuThread, SIGNAL(widescreenPresentationChange()), panel, SLOT(onScreenLayoutChanged()));
 
     connect(this, SIGNAL(screenLayoutChange()), panel, SLOT(onScreenLayoutChanged()));
     emit screenLayoutChange();
@@ -1008,6 +1065,11 @@ bool MainWindow::supportsComputeShaders() const
 #if defined(__APPLE__) || !defined(OGLRENDERER_ENABLED)
     return false;
 #else
+#ifdef BUILD_VIDEO_SETTINGS_TESTS
+    if (qEnvironmentVariableIsSet("MELONDS_TEST_NO_GL_COMPUTE") &&
+        QCoreApplication::arguments().contains("--test-video-settings"))
+        return false;
+#endif
     // Software display may not have created a context yet. Do not rewrite
     // saved GPU settings until capabilities are known.
     return !hasOGL || GLVersion.major == 0 || GLAD_GL_VERSION_4_3;
@@ -1024,6 +1086,9 @@ void MainWindow::initOpenGL()
 
 void MainWindow::deinitOpenGL()
 {
+#ifdef VULKANRENDERER_ENABLED
+    if (auto* vulkan = dynamic_cast<ScreenPanelVulkan*>(panel)) { vulkan->releasePresentation(); return; }
+#endif
     if (!hasOGL) return;
 
     ScreenPanelGL* glpanel = static_cast<ScreenPanelGL*>(panel);
@@ -1032,6 +1097,9 @@ void MainWindow::deinitOpenGL()
 
 void MainWindow::setGLSwapInterval(int intv)
 {
+#ifdef VULKANRENDERER_ENABLED
+    if (auto* vulkan = dynamic_cast<ScreenPanelVulkan*>(panel)) { vulkan->setSwapInterval(intv); return; }
+#endif
     if (!hasOGL) return;
 
     ScreenPanelGL* glpanel = static_cast<ScreenPanelGL*>(panel);
@@ -1734,12 +1802,17 @@ void MainWindow::onLoadState()
         return;
     }
 
-    if (emuThread->loadState(filename))
+    QString error;
+    if (emuThread->loadState(filename, error))
     {
         if (slot > 0) emuInstance->osdAddMessage(0, "State loaded from slot %d", slot);
         else          emuInstance->osdAddMessage(0, "State loaded from file");
 
         actUndoStateLoad->setEnabled(true);
+    }
+    else if (!error.isEmpty())
+    {
+        QMessageBox::warning(this, tr("Could not load save state"), error);
     }
     else
     {
@@ -2011,7 +2084,7 @@ void MainWindow::onInputConfigFinished(int res)
 void MainWindow::onOpenVideoSettings()
 {
     VideoSettingsDialog* dlg = VideoSettingsDialog::openDlg(this);
-    connect(dlg, &VideoSettingsDialog::updateVideoSettings, this, &MainWindow::onUpdateVideoSettings);
+    connect(dlg, &VideoSettingsDialog::updateVideoSettings, this, &MainWindow::onUpdateVideoSettings, Qt::UniqueConnection);
 }
 
 void MainWindow::onOpenWholeScene2DDebugView()
@@ -2460,6 +2533,7 @@ void MainWindow::refreshScreenPresentationSettings()
     panel->setFilter(filter);
     panel->setSharpenStrength(sharpen);
     panel->setLCDGhostingMode(ghosting);
+    panel->update();
     emit screenPresentationSettingsChanged(filter, sharpen, ghosting);
 }
 

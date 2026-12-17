@@ -19,6 +19,8 @@
 #include <string.h>
 #include "NDS.h"
 #include "GPU.h"
+#include "LCDRouteShadow.h"
+#include "CaptureCopyTracker.h"
 #include "WideMelon.h"
 
 #include "ARMJIT.h"
@@ -99,6 +101,16 @@ GPU::~GPU() noexcept
 
 void GPU::ResetVRAMCache() noexcept
 {
+    ++FlatABGRevision;
+    if (EngineAOperandRevision) ++EngineAOperandRevision;
+    ++FlatBBGRevision;
+    ++FlatBGExtPalRevision[0];
+    ++FlatBGExtPalRevision[1];
+    ++FlatBOBJExtPalRevision;
+    ++FlatAOBJRevision;
+    ++FlatBOBJRevision;
+    ++FlatAOBJExtPalRevision;
+    ++VRAMMappingGeneration;
     for (int i = 0; i < 9; i++)
         VRAMDirty[i] = NonStupidBitField<128*1024/VRAMDirtyGranularity>();
 
@@ -127,6 +139,7 @@ void GPU::ResetVRAMCache() noexcept
 
 void GPU::Reset() noexcept
 {
+    if (auto* shadow = LCDRouteShadow::Current()) shadow->authority.Reset();
     ScreensEnabled = false;
     ScreenSwap = false;
 
@@ -211,10 +224,13 @@ void GPU::DoSavestate(Savestate* file) noexcept
 
     if (file->Saving)
     {
-        SyncAllVRAMCaptures();
+        // Materialize the guest bytes without giving up the live feedback producer.
+        SyncAllVRAMCaptures(false);
     }
-
-    memset(VRAMCaptureBlockFlags, 0, sizeof(VRAMCaptureBlockFlags));
+    else
+    {
+        memset(VRAMCaptureBlockFlags, 0, sizeof(VRAMCaptureBlockFlags));
+    }
 
     file->VarBool(&ScreensEnabled);
     file->VarBool(&ScreenSwap);
@@ -302,20 +318,23 @@ void GPU::DoSavestate(Savestate* file) noexcept
     GPU2D_B.DoSavestate(file);
     GPU3D.DoSavestate(file);
 
-    // PostSavestate resets the OpenGL renderer after both saves and loads.
-    // Repopulate its discarded source caches even when saving did not change
-    // guest memory, including palettes and VRAM that the game leaves alone.
-    ResetVRAMCache();
-    OAMDirty = 0x3;
-    PaletteDirty = 0x5F;
-
-    Rend->PostSavestate();
+    if (!file->Saving)
+    {
+        ResetVRAMCache();
+        OAMDirty = 0x3;
+        PaletteDirty = 0x5F;
+        if (auto* shadow = LCDRouteShadow::Current()) shadow->authority.Reset();
+    }
+    const auto boundary = file->Saving ? SavestateBoundary::Save :
+        (file->Error ? SavestateBoundary::FailedLoad : SavestateBoundary::Load);
+    Rend->PostSavestate(boundary);
 }
 
 
 void GPU::SetRenderer(std::unique_ptr<Renderer>&& renderer) noexcept
 {
-    SyncAllVRAMCaptures();
+    SyncAllVRAMCaptures(true);
+    EngineAOperandRevision = 0; // The new renderer opts in when it retains its first row.
 
     bool good = false;
     if (renderer)
@@ -585,8 +604,16 @@ u16* GPU::GetUniqueBankCBF(u32 mask, u32 offset)
 
 #define MAP_RANGE_PTR(map, base, n) \
     for (int i = 0; i < n; i++) { VRAMMap_##map[(base)+i] |= bankmask; VRAMPtr_##map[(base)+i] = GetUniqueBankPtr(VRAMMap_##map[(base)+i], ((base)+i)<<14); }
+// A disabled layer can miss the entire interval between unmapping a bank
+// and mapping it back. Another view may have consumed its dirty bits in
+// the meantime. Invalidate the old flat view even if the mask comes back.
 #define UNMAP_RANGE_PTR(map, base, n) \
-    for (int i = 0; i < n; i++) { VRAMMap_##map[(base)+i] &= ~bankmask; VRAMPtr_##map[(base)+i] = GetUniqueBankPtr(VRAMMap_##map[(base)+i], ((base)+i)<<14); }
+    for (int i = 0; i < n; i++) { \
+        const u32 page = (base)+i; \
+        VRAMMap_##map[page] &= ~bankmask; \
+        VRAMPtr_##map[page] = GetUniqueBankPtr(VRAMMap_##map[page], page<<14); \
+        VRAMDirty_##map.Mapping[page] = 0x8000; \
+    }
 
 #define SET_RANGE_CBF(map, base) \
     for (int i = 0; i < 8; i++) { VRAMCBF_##map[(base)+i] = GetUniqueBankCBF(VRAMMap_##map[(base)+i], ((base)+i)); }
@@ -599,6 +626,9 @@ void GPU::MapVRAM_AB(u32 bank, u8 cnt) noexcept
     VRAMCNT[bank] = cnt;
 
     if (oldcnt == cnt) return;
+    ++VRAMMappingGeneration;
+
+    if (Rend) Rend->NotifyCaptureBankMapping(bank, cnt);
 
     u8 oldofs = (oldcnt >> 3) & 0x3;
     u8 ofs = (cnt >> 3) & 0x3;
@@ -663,6 +693,9 @@ void GPU::MapVRAM_CD(u32 bank, u8 cnt) noexcept
     VRAMCNT[bank] = cnt;
 
     if (oldcnt == cnt) return;
+    ++VRAMMappingGeneration;
+    if (Rend)
+        Rend->NotifyCaptureBankMapping(bank, cnt);
 
     VRAMSTAT &= ~(1 << (bank-2));
 
@@ -758,6 +791,7 @@ void GPU::MapVRAM_E(u32 bank, u8 cnt) noexcept
     VRAMCNT[bank] = cnt;
 
     if (oldcnt == cnt) return;
+    ++VRAMMappingGeneration;
 
     u32 bankmask = 1 << bank;
 
@@ -826,6 +860,7 @@ void GPU::MapVRAM_FG(u32 bank, u8 cnt) noexcept
     VRAMCNT[bank] = cnt;
 
     if (oldcnt == cnt) return;
+    ++VRAMMappingGeneration;
 
     u8 oldofs = (oldcnt >> 3) & 0x7;
     u8 ofs = (cnt >> 3) & 0x7;
@@ -934,6 +969,7 @@ void GPU::MapVRAM_H(u32 bank, u8 cnt) noexcept
     VRAMCNT[bank] = cnt;
 
     if (oldcnt == cnt) return;
+    ++VRAMMappingGeneration;
 
     u32 bankmask = 1 << bank;
 
@@ -992,6 +1028,7 @@ void GPU::MapVRAM_I(u32 bank, u8 cnt) noexcept
     VRAMCNT[bank] = cnt;
 
     if (oldcnt == cnt) return;
+    ++VRAMMappingGeneration;
 
     u32 bankmask = 1 << bank;
 
@@ -1091,10 +1128,8 @@ bool GPU::UsesDisplayFIFO()
 {
     if (((GPU2D_A.DispCnt >> 16) & 0x3) == 3)
         return true;
-    if ((CaptureCnt & (1<<25)) && ((CaptureCnt >> 29) & 0x3) != 0)
-        return true;
-
-    return false;
+    const auto sources = DisplayCaptureLayout::DecodeSources(CaptureCnt);
+    return sources.FIFO && sources.ReadsB();
 }
 
 void GPU::SampleDisplayFIFO(u32 offset, u32 num)
@@ -1151,6 +1186,9 @@ void GPU::StartHBlank(u32 line) noexcept
     DispStat[0] |= (1<<1);
     DispStat[1] |= (1<<1);
 
+    if (!line)
+        if (auto* shadow = LCDRouteShadow::Current()) shadow->BeginScanout();
+
     bool resetregs = (VCount == 262);
 
     // note: this should be done around 48 cycles after the scanline start
@@ -1162,7 +1200,12 @@ void GPU::StartHBlank(u32 line) noexcept
         // draw
         // note: this should start 48 cycles after the scanline start
         if (line < 192)
+        {
+            if (auto* shadow = LCDRouteShadow::Current()) shadow->Latch(*this, line);
             Rend->DrawScanline(line);
+            if (auto* shadow = LCDRouteShadow::Current(); shadow && CaptureEnable)
+                shadow->authority.CaptureWrite(CaptureCnt, VCount, VRAMMap_LCDC);
+        }
         if (line < 191)
             Rend->DrawSprites(line+1);
 
@@ -1482,38 +1525,51 @@ bool GPU::MakeVRAMFlat_TexPalCoherent(NonStupidBitField<128*1024/VRAMDirtyGranul
 
 bool GPU::MakeVRAMFlat_ABGCoherent(NonStupidBitField<512*1024/VRAMDirtyGranularity>& dirty) noexcept
 {
-    return CopyLinearVRAM<16*1024>(VRAMFlat_ABG, VRAMMap_ABG, dirty, &GPU::ReadVRAM_ABG<u64>);
+    const bool changed = CopyLinearVRAM<16*1024>(VRAMFlat_ABG, VRAMMap_ABG, dirty, &GPU::ReadVRAM_ABG<u64>,
+        EngineAOperandRevision ? &EngineAOperandRevision : nullptr);
+    if (changed) ++FlatABGRevision;
+    return changed;
 }
 bool GPU::MakeVRAMFlat_BBGCoherent(NonStupidBitField<128*1024/VRAMDirtyGranularity>& dirty) noexcept
 {
-    return CopyLinearVRAM<16*1024>(VRAMFlat_BBG, VRAMMap_BBG, dirty, &GPU::ReadVRAM_BBG<u64>);
+    return CopyLinearVRAM<16*1024>(VRAMFlat_BBG, VRAMMap_BBG, dirty, &GPU::ReadVRAM_BBG<u64>, &FlatBBGRevision);
 }
 
 bool GPU::MakeVRAMFlat_AOBJCoherent(NonStupidBitField<256*1024/VRAMDirtyGranularity>& dirty) noexcept
 {
-    return CopyLinearVRAM<16*1024>(VRAMFlat_AOBJ, VRAMMap_AOBJ, dirty, &GPU::ReadVRAM_AOBJ<u64>);
+    const bool changed = CopyLinearVRAM<16*1024>(VRAMFlat_AOBJ, VRAMMap_AOBJ, dirty, &GPU::ReadVRAM_AOBJ<u64>);
+    if (changed) ++FlatAOBJRevision;
+    return changed;
 }
 bool GPU::MakeVRAMFlat_BOBJCoherent(NonStupidBitField<128*1024/VRAMDirtyGranularity>& dirty) noexcept
 {
-    return CopyLinearVRAM<16*1024>(VRAMFlat_BOBJ, VRAMMap_BOBJ, dirty, &GPU::ReadVRAM_BOBJ<u64>);
+    return CopyLinearVRAM<16*1024>(VRAMFlat_BOBJ, VRAMMap_BOBJ, dirty, &GPU::ReadVRAM_BOBJ<u64>, &FlatBOBJRevision);
 }
 
 bool GPU::MakeVRAMFlat_ABGExtPalCoherent(NonStupidBitField<32*1024/VRAMDirtyGranularity>& dirty) noexcept
 {
-    return CopyLinearVRAM<8*1024>(VRAMFlat_ABGExtPal, VRAMMap_ABGExtPal, dirty, &GPU::ReadVRAM_ABGExtPal<u64>);
+    const bool changed = CopyLinearVRAM<8*1024>(VRAMFlat_ABGExtPal, VRAMMap_ABGExtPal, dirty, &GPU::ReadVRAM_ABGExtPal<u64>,
+        EngineAOperandRevision ? &EngineAOperandRevision : nullptr);
+    if (changed) ++FlatBGExtPalRevision[0];
+    return changed;
 }
 bool GPU::MakeVRAMFlat_BBGExtPalCoherent(NonStupidBitField<32*1024/VRAMDirtyGranularity>& dirty) noexcept
 {
-    return CopyLinearVRAM<8*1024>(VRAMFlat_BBGExtPal, VRAMMap_BBGExtPal, dirty, &GPU::ReadVRAM_BBGExtPal<u64>);
+    return CopyLinearVRAM<8*1024>(VRAMFlat_BBGExtPal, VRAMMap_BBGExtPal, dirty, &GPU::ReadVRAM_BBGExtPal<u64>, &FlatBGExtPalRevision[1]);
 }
 
 bool GPU::MakeVRAMFlat_AOBJExtPalCoherent(NonStupidBitField<8*1024/VRAMDirtyGranularity>& dirty) noexcept
 {
-    return CopyLinearVRAM<8*1024>(VRAMFlat_AOBJExtPal, &VRAMMap_AOBJExtPal, dirty, &GPU::ReadVRAM_AOBJExtPal<u64>);
+    const bool changed = CopyLinearVRAM<8*1024>(VRAMFlat_AOBJExtPal, &VRAMMap_AOBJExtPal, dirty, &GPU::ReadVRAM_AOBJExtPal<u64>,
+        EngineAOperandRevision ? &EngineAOperandRevision : nullptr);
+    if (changed) ++FlatAOBJExtPalRevision;
+    return changed;
 }
 bool GPU::MakeVRAMFlat_BOBJExtPalCoherent(NonStupidBitField<8*1024/VRAMDirtyGranularity>& dirty) noexcept
 {
-    return CopyLinearVRAM<8*1024>(VRAMFlat_BOBJExtPal, &VRAMMap_BOBJExtPal, dirty, &GPU::ReadVRAM_BOBJExtPal<u64>);
+    const bool changed = CopyLinearVRAM<8*1024>(VRAMFlat_BOBJExtPal, &VRAMMap_BOBJExtPal, dirty, &GPU::ReadVRAM_BOBJExtPal<u64>);
+    if (changed) ++FlatBOBJExtPalRevision;
+    return changed;
 }
 
 
@@ -1563,6 +1619,7 @@ void GPU::VRAMCBFlagsOr(u32 bank, u32 block, u16 val)
 
 void GPU::CheckCaptureStart()
 {
+    if (auto* shadow = LCDRouteShadow::Current()) shadow->authority.Begin(CaptureCnt);
     u32 dstbank = (CaptureCnt >> 16) & 0x3;
     if (!(VRAMMap_LCDC & (1<<dstbank)))
         return;
@@ -1590,8 +1647,8 @@ void GPU::CheckCaptureStart()
         // we have an old capture here, and it was at a different offset/size
         // sync it and invalidate it
 
-        Rend->SetVRAMCaptureSyncReason(2);
-        Rend->SyncVRAMCapture(dstbank, oldstart, oldsize, (oldflags & CBFlag_Complete), true);
+        Rend->SyncVRAMCapture(dstbank, oldstart, oldsize, (oldflags & CBFlag_Complete), true,
+                              CaptureSync::Reallocate);
         VRAMCBFlagsClear(dstbank, oldstart);
     }
 
@@ -1621,9 +1678,12 @@ void GPU::CheckCaptureEnd()
     VRAMCBFlagsOr(dstbank, dstoff, CBFlag_Complete);
 }
 
-void GPU::SyncVRAMCaptureBlock(u32 block, bool write)
+void GPU::SyncVRAMCaptureBlock(u32 block, bool write, u32 offset, u32 bytes)
 {
-    u16 flags = VRAMCaptureBlockFlags[block];
+    const u16 flags = VRAMCaptureBlockFlags[block];
+    // Only narrow a known store after the core allocation has retired.
+    // Reads, aliases and allocation invalidation still publish the bank.
+    Rend->PublishPendingCaptureBlock(block, offset, write && !(flags & CBFlag_IsCapture) ? bytes : 0);
     if (!(flags & CBFlag_IsCapture)) return;
 
     // sync the capture which contains this block
@@ -1635,15 +1695,15 @@ void GPU::SyncVRAMCaptureBlock(u32 block, bool write)
     {
         if (write)
         {
-            Rend->SetVRAMCaptureSyncReason(1);
-            Rend->SyncVRAMCapture(bank, start, len, (flags & CBFlag_Complete), true);
+            Rend->SyncVRAMCapture(bank, start, len, (flags & CBFlag_Complete), true,
+                                  CaptureSync::BeforeWrite);
             VRAMCBFlagsClear(bank, start);
         }
         return;
     }
 
-    Rend->SetVRAMCaptureSyncReason(write ? 1 : 0);
-    Rend->SyncVRAMCapture(bank, start, len, (flags & CBFlag_Complete), write);
+    Rend->SyncVRAMCapture(bank, start, len, (flags & CBFlag_Complete), write,
+                          write ? CaptureSync::BeforeWrite : CaptureSync::Read);
 
     if (write)
     {
@@ -1658,8 +1718,9 @@ void GPU::SyncVRAMCaptureBlock(u32 block, bool write)
     }
 }
 
-void GPU::SyncAllVRAMCaptures()
+void GPU::SyncAllVRAMCaptures(bool invalidate)
 {
+    if (Rend) Rend->PublishPendingCaptures();
     for (u32 b = 0; b < 16; b++)
     {
         u16 flags = VRAMCaptureBlockFlags[b];
@@ -1672,9 +1733,11 @@ void GPU::SyncAllVRAMCaptures()
         u32 start = flags & 0x3;
         u32 len = (flags >> 6) & 0x3;
 
-        Rend->SetVRAMCaptureSyncReason(3);
-        Rend->SyncVRAMCapture(bank, start, len, (flags & CBFlag_Complete), true);
-        VRAMCBFlagsClear(bank, start);
+        // Each capture can span several blocks, including a wrap within its bank.
+        if ((b & 3) != start) continue;
+        Rend->SyncVRAMCapture(bank, start, len, (flags & CBFlag_Complete), invalidate,
+                              CaptureSync::Bulk);
+        if (invalidate) VRAMCBFlagsClear(bank, start);
     }
 }
 
@@ -1687,15 +1750,42 @@ int GPU::GetCaptureBlock_LCDC(u32 offset)
     return -1;
 }
 
-bool GPU::IsCompleteCaptureCopy(u32 source, u32 bytes) const
+std::optional<DisplayCaptureLayout> GPU::GetVRAMDisplayCapture(const VRAMDisplayRow& row) const
 {
-    if (source < 0x06800000 || source >= 0x06880000 ||
-        (source & 0x1FFFF) != 0 || bytes != 256 * 192 * 2) return false;
-    const u32 bank = (source - 0x06800000) >> 17;
-    const u16 flags = VRAMCaptureBlockFlags[bank << 2];
-    return (VRAMMap_LCDC & (1u << bank)) &&
-        (flags & (CBFlag_IsCapture | CBFlag_Complete)) == (CBFlag_IsCapture | CBFlag_Complete) &&
-        (flags & 3) == 0 && ((flags >> 6) & 3) == 3;
+    if (!row.Mapped) return {};
+    const u16 flags = VRAMCaptureBlockFlags[row.Bank * 4 + row.Address / DisplayCaptureLayout::BlockBytes];
+    if (!(flags & CBFlag_IsCapture)) return {};
+    const DisplayCaptureLayout layout {row.Bank, flags & 3u, (flags >> 6) & 3u};
+    if (!row.WordOffset(layout)) return {};
+    return layout;
+}
+
+std::optional<DisplayCaptureLayout> GPU::GetCompletedCaptureLayout(u32 bank,u32 block) const
+{
+    if (bank>=4 || block>=4) return {};
+    const u16 flags=VRAMCaptureBlockFlags[bank*4+block];
+    if ((flags&(CBFlag_IsCapture|CBFlag_Complete))!=(CBFlag_IsCapture|CBFlag_Complete)) return {};
+    return DisplayCaptureLayout{bank,flags&3u,(flags>>6u)&3u};
+}
+
+std::optional<GPU::CaptureCopy> GPU::ObserveCaptureCopy(CaptureCopyTracker& tracker, u32 source,
+                                                        u32 destination, u32 bytes) const
+{
+    // Even a rejected copy can overwrite an older RAM snapshot or map a
+    // retained row back into VRAM. Observe every transfer before filtering.
+    const auto offset = tracker.ObserveDMA(source, destination, bytes, NDS.MainRAMMask);
+    if (!offset) return {};
+
+    constexpr u32 bankBytes = DisplayCaptureLayout::BankBytes;
+    const u32 address = source - 0x06800000u;
+    if (address >= 4 * bankBytes || address % bankBytes) return {};
+    const u32 bank = address / bankBytes;
+    const auto layout = GetCompletedCaptureLayout(bank, 0);
+    if (!(VRAMMap_LCDC & (1u << bank)) || !layout || layout->Start || layout->Size != 3)
+        return {};
+
+    // Consumers validate the retained product before doing any full-image comparison.
+    return CaptureCopy{bank, *offset, NDS.MainRAM + *offset};
 }
 
 bool GPU::HasUnsyncedVRAMCaptureBlock(u32 block) const
@@ -1715,6 +1805,7 @@ void GPU::SyncVRAMCaptureBlockForRead(u32 block)
 
 void GPU::NotifyVRAMWrite(u32 bank, u32 offset, u32 bytes, bool changed) noexcept
 {
+    if (VRAMWriteObserver) VRAMWriteObserver->GuestWrite(bank, offset, bytes);
     if (Rend)
         Rend->NotifyVRAMWrite(bank, offset, bytes, changed);
 }

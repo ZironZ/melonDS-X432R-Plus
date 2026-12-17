@@ -45,7 +45,7 @@ jobs:
             install_deps: >
               pkg install -y cmake kf6-extra-cmake-modules pkgconf ninja
               qt6-base qt6-multimedia qt6-svg sdl2 libarchive zstd enet
-              faad2
+              faad2 vulkan-headers vulkan-loader shaderc
 
           - os: netbsd
             os_name: NetBSD
@@ -66,14 +66,14 @@ jobs:
             install_deps: >
               pkgin -y install cmake extra-cmake-modules pkgconf
               ninja-build qt6-qtbase qt6-qtmultimedia qt6-qtsvg SDL2
-              libarchive zstd enet faad2
+              libarchive zstd enet faad2 vulkan-headers vulkan-loader shaderc
 
           - os: openbsd
             os_name: OpenBSD
             install_deps: >
               pkg_add -v cmake kf6-extra-cmake-modules pkgconf ninja
               qt6-qtbase qt6-qtmultimedia qt6-qtsvg sdl2 libarchive zstd
-              enet faad
+              enet faad vulkan-headers vulkan-loader shaderc
 
 
     name: ${{ matrix.os_name }} / ${{ matrix.arch }}
@@ -110,12 +110,15 @@ jobs:
       run: >
         cmake -S "$GITHUB_WORKSPACE" -B /tmp/build -G Ninja
         -DCMAKE_BUILD_TYPE=Release -DMELONDS_EMBED_BUILD_INFO=ON
+        -DENABLE_VULKANRENDERER=ON
         -DBUILD_POLICY_TESTS=ON -DBUILD_DEBUG_EXPORT_TESTS=OFF
         -DBUILD_RENDERER_SHADER_TESTS=OFF
 
     - name: Build
       run: |
         cmake --build /tmp/build
+        test -s /tmp/build/src/VulkanShaderPack.h
+        ldd /tmp/build/melonDS | grep -i vulkan
     - name: Test policies
       run: ctest --test-dir /tmp/build --output-on-failure --no-tests=error --timeout 300 --output-junit test-results.xml
 

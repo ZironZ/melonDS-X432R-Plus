@@ -29,6 +29,7 @@
 namespace melonDS
 {
 class NDS;
+namespace WideGamePatches { struct VisibilityProfile; }
 }
 namespace melonDS::NDSCart
 {
@@ -87,6 +88,7 @@ public:
     [[nodiscard]] u32 ID() const { return ChipID; }
     [[nodiscard]] const u8* GetROM() const { return ROM.get(); }
     [[nodiscard]] u32 GetROMLength() const { return ROMLength; }
+    const WideGamePatches::VisibilityProfile* GetVisibilityProfile() const { return VisibilityProfile; }
 
 protected:
     u32 ROMRead32();
@@ -98,6 +100,7 @@ protected:
     std::unique_ptr<u8[]> ROM = nullptr;
     u32 ROMLength = 0;
     u32 ROMMask = 0;
+    const WideGamePatches::VisibilityProfile* VisibilityProfile = nullptr;
     u32 ChipID = 0;
     bool IsDSi = false;
     bool DSiMode = false;

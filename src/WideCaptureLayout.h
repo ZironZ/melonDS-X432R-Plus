@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include <array>
+#include <algorithm>
+#include <cstdint>
 
 namespace melonDS
 {
@@ -15,6 +17,34 @@ struct WideCaptureStrips
     constexpr int StripWidth() const { return (ViewWidth - Gap()) / 2; }
     constexpr int PackedWidth() const { return StripWidth() * 2; }
     constexpr int RightSource() const { return StripWidth() + Gap(); }
+};
+
+// Match GL's cheap packed strips for one-axis expansion. Rectangular captures
+// keep a full canvas, including the original center and corner provenance.
+struct WideCaptureStorage
+{
+    unsigned Width,Height,Scale;
+    unsigned OverlapX=0,OverlapY=0;
+    constexpr unsigned StoredWidth()const{return (Height==192?Width-256+2*OverlapX:Width)*Scale;}
+    constexpr unsigned StoredHeight()const{return (Width==256?Height-192+2*OverlapY:Height)*Scale;}
+    constexpr unsigned Pixels()const{return StoredWidth()*StoredHeight();}
+    unsigned SlotCapacity(std::uint64_t maximumBytes,unsigned desired)const
+    {
+        const auto bytes=std::uint64_t(Pixels())*4;
+        return bytes?unsigned(std::min<std::uint64_t>(maximumBytes/bytes,desired)):0;
+    }
+    constexpr std::array<unsigned,2> Expanded(unsigned x,unsigned y)const
+    {
+        if(Height==192&&x>=((Width-256)/2+OverlapX)*Scale)x+=(256-2*OverlapX)*Scale;
+        if(Width==256&&y>=((Height-192)/2+OverlapY)*Scale)y+=(192-2*OverlapY)*Scale;
+        return {x,y};
+    }
+    constexpr std::array<unsigned,2> Stored(unsigned x,unsigned y)const
+    {
+        if(Height==192&&x>=((Width+256)/2-OverlapX)*Scale)x-=(256-2*OverlapX)*Scale;
+        if(Width==256&&y>=((Height+192)/2-OverlapY)*Scale)y-=(192-2*OverlapY)*Scale;
+        return {x,y};
+    }
 };
 
 // Proof of an untransformed screen copy, independent of sprite size/order.

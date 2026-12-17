@@ -27,6 +27,7 @@
 #include <QSignalBlocker>
 #include <QTimer>
 #include <QSpinBox>
+#include <QStyle>
 #include <QFormLayout>
 #include <QStandardItemModel>
 #include <QVBoxLayout>
@@ -38,8 +39,10 @@
 #include "Config.h"
 #include "GPU.h"
 #include "RendererSettings.h"
+#include "WholeSceneScalePolicy.h"
 #include "WideMelon.h"
 #include "WideGamePatches.h"
+#include "widescreen/Hooks.h"
 #include "NDS.h"
 #include "main.h"
 
@@ -49,8 +52,7 @@
 
 bool VideoSettingsDialog::UsesGL()
 {
-    auto& cfg = emuInstance->getGlobalConfig();
-    return WideMelon::NeedsPresentation() || cfg.GetBool("Screen.UseGL") || (cfg.GetInt("3D.Renderer") != renderer3D_Software);
+    return emuInstance->usesOpenGL();
 }
 
 VideoSettingsDialog* VideoSettingsDialog::currentDlg = nullptr;
@@ -65,7 +67,7 @@ using TextureFilterMipDepth = melonDS::RendererSettings::TextureFilterMipDepth;
 
 int ReadScaleAlgorithmConfig(Config::Table& cfg, const char* algorithmKey, bool allowXBRZ)
 {
-    auto algorithm = melonDS::RendererSettings::GetGLScaleAlgorithm(cfg.GetInt(algorithmKey));
+    auto algorithm = melonDS::RendererSettings::GetScaleAlgorithm(cfg.GetInt(algorithmKey));
     if (!allowXBRZ && algorithm == GLScaleAlgorithm::XBRZ)
         algorithm = GLScaleAlgorithm::Spline36;
     return melonDS::RendererSettings::GetGLScaleAlgorithmIndex(algorithm);
@@ -73,7 +75,7 @@ int ReadScaleAlgorithmConfig(Config::Table& cfg, const char* algorithmKey, bool 
 
 void WriteScaleAlgorithmConfig(Config::Table& cfg, const char* algorithmKey, int index, bool allowXBRZ)
 {
-    auto algorithm = melonDS::RendererSettings::GetGLScaleAlgorithm(index);
+    auto algorithm = melonDS::RendererSettings::GetScaleAlgorithm(index);
     if (!allowXBRZ && algorithm == GLScaleAlgorithm::XBRZ)
         algorithm = GLScaleAlgorithm::Spline36;
     cfg.SetInt(algorithmKey, melonDS::RendererSettings::GetGLScaleAlgorithmIndex(algorithm));
@@ -288,6 +290,7 @@ void VideoSettingsDialog::setupEnhancementSections()
 
     affineGroup = new QGroupBox(tr("Sprite and background enhancements"), ui->groupBoxWholeScene2DScaling);
     affineGroup->setObjectName("groupAffine");
+    affineGroup->setWhatsThis(tr("Use Hybrid at a resolution above 1× to enhance supported sprites and backgrounds."));
     ui->gridLayoutWholeScene2DScaling->addWidget(affineGroup, 6, 0, 1, 3);
     auto* affineLayout = new QVBoxLayout(affineGroup);
     affineBasicLayout = new QGridLayout;
@@ -326,6 +329,7 @@ void VideoSettingsDialog::setupEnhancementSections()
     connect(nnedi3PremultipliedRGB, &QCheckBox::toggled, this, [this](bool enabled) {
         emuInstance->getGlobalConfig().SetBool("3D.GL.HybridNNEDI3PremultipliedRGB", enabled);
         emit updateVideoSettings(false);
+        setEnabled();
     });
     affineLayout->addWidget(affineReconstructionGroup);
     auto changeReconstruction = [this]()
@@ -383,140 +387,223 @@ void VideoSettingsDialog::setupEnhancementSections()
 void VideoSettingsDialog::setEnabled()
 {
     auto& cfg = emuInstance->getGlobalConfig();
-    int renderer = cfg.GetInt("3D.Renderer");
-    if (WideMelon::NeedsPresentation() && renderer == renderer3D_Software) renderer = renderer3D_OpenGL;
+    int renderer = RendererBackend::AvailableRenderer(cfg.GetInt("3D.Renderer"));
+    if (RendererBackend::RequiresOpenGLView(renderer, WideMelon::CurrentConfiguration()) && !RendererBackend::RequiresOpenGL(renderer))
+        renderer = renderer3D_OpenGL;
 
     bool softwareRenderer = renderer == renderer3D_Software;
-    bool advancedSettings = UsesGL() && ui->cbAdvancedVideoSettings->isChecked();
-    const int configuredWholeSceneMode = melonDS::RendererSettings::GetWholeScene2DScaleModeIndex(
-        melonDS::RendererSettings::GetWholeScene2DScaleMode(cfg.GetInt("3D.GL.WholeScene2DScaleMode")));
-    PopulateWholeScene2DScaleModeCombo(ui->cbxWholeScene2DScaleMode, advancedSettings, configuredWholeSceneMode);
-    const int wholeSceneModeIndex = configuredWholeSceneMode;
-
-    auto wholeSceneAlgorithm = melonDS::RendererSettings::GetGLScaleAlgorithm(ReadScaleAlgorithmCombo(ui->cbxWholeScene2DScaleAlgorithm));
-    auto wholeSceneMode = melonDS::RendererSettings::GetWholeScene2DScaleMode(wholeSceneModeIndex);
-    bool wholeSceneEnabled = UsesGL() && ui->cbWholeScene2DScale->isChecked();
-    bool wholeSceneLegacyMode = wholeSceneMode == melonDS::RendererSettings::WholeScene2DScaleMode::LegacyNativeUpscale;
-    bool wholeSceneHighResMode = wholeSceneMode == melonDS::RendererSettings::WholeScene2DScaleMode::HighResCompositor;
-    bool wholeSceneFinalMode = wholeSceneMode == melonDS::RendererSettings::WholeScene2DScaleMode::FinalNativeUpscale;
-    bool wholeSceneOverlayMode = wholeSceneMode == melonDS::RendererSettings::WholeScene2DScaleMode::OverlayOperatorUpscale;
-    bool wholeSceneHybridMode = wholeSceneMode == melonDS::RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale;
-    bool wholeSceneFinalLikeMode = wholeSceneFinalMode || wholeSceneOverlayMode || wholeSceneHybridMode;
-    bool showFinalUpscaleRender3DNative =
-        wholeSceneEnabled && (wholeSceneFinalMode || (advancedSettings && wholeSceneFinalLikeMode));
-    bool anisotropicFiltering = UsesGL() && (ReadAnisotropyCombo(ui->cbx3DTextureAnisotropy) > 1);
-    bool alphaAwareFiltering = anisotropicFiltering && ui->cb3DTextureFilterMipmapAlphaHandling->isChecked();
-    bool textureScalingVisible = UsesGL() && ui->cb3DTextureScaling->isChecked();
-    auto textureScalingAlgorithm = melonDS::RendererSettings::GetGLScaleAlgorithm(ReadScaleAlgorithmCombo(ui->cbx3DTextureScalingAlgorithm));
-    bool spriteUVInsetApplicable = UsesGL() && (anisotropicFiltering || textureScalingVisible);
-    bool smart2DFilteringApplicable = UsesGL() && (anisotropicFiltering || textureScalingVisible);
-    bool edgeExtendApplicable = UsesGL() && textureScalingVisible;
-    bool spriteUVInsetVisible = advancedSettings && spriteUVInsetApplicable;
-    bool smart2DFilteringVisible = advancedSettings && smart2DFilteringApplicable;
-    bool translucentTextureGuardApplicable = UsesGL() && anisotropicFiltering;
-    bool translucentTextureGuardVisible = advancedSettings && translucentTextureGuardApplicable;
+    ui->cbxGLResolution->setVisible(true);
+    const int maxScale = renderer == renderer3D_Vulkan ? RendererBackend::MaxVulkanScale() : 16;
+    if (auto* model = qobject_cast<QStandardItemModel*>(ui->cbxGLResolution->model()))
+        for (int i = 0; i < model->rowCount(); ++i)
+        {
+            model->item(i)->setEnabled(i < maxScale);
+            setItemHelp(ui->cbxGLResolution, i, i < maxScale ? QString() :
+                tr("This resolution exceeds the Vulkan device limits for the current viewport."));
+        }
+    ui->cbGLMSAA->setVisible(!softwareRenderer);
+    ui->cbVulkanHighResolutionCapture->setEnabled(vulkanScale() > 1);
+    const bool glSettings = RendererBackend::RequiresOpenGL(renderer);
+    bool advancedSettings = glSettings && ui->cbAdvancedVideoSettings->isChecked();
+    const bool vulkanEnhanced=renderer==renderer3D_Vulkan&&vulkanScale()>1;
+    const bool vulkanTextures=renderer==renderer3D_Vulkan;
+    const bool textureControls=glSettings||vulkanTextures;
+    const bool textureAdvanced=textureControls&&ui->cbAdvancedVideoSettings->isChecked();
+    const bool vulkanTextureScaling=vulkanEnhanced&&ui->cb3DTextureScaling->isChecked();
+    const bool alphaMipControls=glSettings||vulkanTextures;
+    bool anisotropicFiltering = textureControls && (ReadAnisotropyCombo(ui->cbx3DTextureAnisotropy) > 1);
+    bool alphaAwareFiltering = alphaMipControls && anisotropicFiltering && ui->cb3DTextureFilterMipmapAlphaHandling->isChecked();
+    const int sourceMipScale=std::min(vulkanScale(), melonDS::RendererSettings::MaxVulkanTextureScale);
+    const bool vulkanSourceMips=vulkanTextureScaling&&(sourceMipScale>1 && (sourceMipScale&(sourceMipScale-1))==0)&&anisotropicFiltering;
+    const bool vulkanSourceMipAlpha=vulkanSourceMips&&ui->cb3DTextureScalingSourceMips->isChecked();
+    bool textureScalingVisible = textureControls && ui->cb3DTextureScaling->isChecked();
+    const bool textureScalingActive = textureScalingVisible && (glSettings || vulkanEnhanced);
+    auto textureScalingAlgorithm = melonDS::RendererSettings::GetScaleAlgorithm(ReadScaleAlgorithmCombo(ui->cbx3DTextureScalingAlgorithm));
+    bool spriteUVInsetApplicable = (glSettings||vulkanEnhanced) && (anisotropicFiltering || textureScalingVisible || vulkanTextureScaling);
+    bool smart2DFilteringApplicable = textureControls && (anisotropicFiltering || textureScalingVisible || vulkanTextureScaling);
+    bool edgeExtendApplicable = (glSettings && textureScalingVisible)||vulkanTextureScaling;
+    bool spriteUVInsetVisible = textureAdvanced && spriteUVInsetApplicable;
+    bool smart2DFilteringVisible = textureAdvanced && smart2DFilteringApplicable;
+    bool translucentTextureGuardApplicable = textureControls && anisotropicFiltering;
+    bool translucentTextureGuardVisible = textureAdvanced && translucentTextureGuardApplicable;
     bool highRes3D = ui->cbxGLResolution->currentIndex() > 0;
-    bool wholeSceneFinal3DResolve =
-        wholeSceneEnabled &&
-        wholeSceneFinalLikeMode &&
-        highRes3D &&
-        !ui->cbWholeScene2DScaleFinalUpscaleRender3DNative->isChecked();
-    bool wholeSceneSplit3D =
-        wholeSceneFinal3DResolve &&
-        ui->cbWholeScene2DScaleFinalUpscale3DSplitSemantics->isChecked();
-    bool wholeSceneSupportsSourceBoundaryGuard =
-        wholeSceneAlgorithm == melonDS::RendererSettings::GLScaleAlgorithm::Spline36 ||
-        melonDS::RendererSettings::IsGLArtCNNAlgorithm(wholeSceneAlgorithm) ||
-        melonDS::RendererSettings::IsGLCuNNyAlgorithm(wholeSceneAlgorithm) ||
-        wholeSceneAlgorithm == melonDS::RendererSettings::GLScaleAlgorithm::NNEDI3 ||
-        wholeSceneAlgorithm == melonDS::RendererSettings::GLScaleAlgorithm::XBRZ;
-    bool gpuTextureAlgorithm = UsesGL() && ui->cb3DTextureScaling->isChecked();
+    bool gpuTextureAlgorithm = glSettings && ui->cb3DTextureScaling->isChecked();
 
-    ui->btnRecommendedDefaults->setEnabled(!softwareRenderer ||
-        (!computeShadersAvailable && ui->rb3DOpenGL->isEnabled()));
+    ui->btnRecommendedDefaults->setEnabled(!softwareRenderer || (!computeShadersAvailable && ui->rb3DOpenGL->isEnabled()));
+    setControlToolTip(ui->btnRecommendedDefaults, tr("Apply the balanced enhancement preset for the selected renderer."));
     ui->cbAdvancedVideoSettings->setEnabled(true);
-    ui->cbGLDisplay->setEnabled(softwareRenderer);
+    {
+        QSignalBlocker block(ui->cbxDisplayMethod);
+        const bool required = emuInstance->requiresOpenGLDisplay();
+        ui->cbxDisplayMethod->setItemText(Config::DisplayOpenGL, required ? tr("OpenGL (required)") : tr("OpenGL"));
+        ui->cbxDisplayMethod->setCurrentIndex(required ? Config::DisplayOpenGL : cfg.GetInt("Screen.DisplayMethod"));
+        ui->cbxDisplayMethod->setEnabled(!required);
+    }
     ui->cbSoftwareThreaded->setEnabled(softwareRenderer);
-    ui->cbxGLResolution->setEnabled(!softwareRenderer);
+    ui->cbxGLResolution->setEnabled(textureControls);
     ui->cbBetterPolygons->setEnabled(renderer == renderer3D_OpenGL);
     ui->cbReadable3DTextureCache->setVisible(advancedSettings);
     ui->cbReadable3DTextureCache->setEnabled(renderer == renderer3D_OpenGL);
-    ui->cbx3DTextureAnisotropy->setEnabled(UsesGL());
-    ui->lbl3DTextureAnisotropy->setEnabled(UsesGL());
+    setControlToolTip(ui->cbReadable3DTextureCache, tr("Classic OpenGL stores cached textures as RGBA8 for inspection. This option applies only to that renderer."));
+    ui->cbx3DTextureAnisotropy->setEnabled(textureControls);
+    ui->lbl3DTextureAnisotropy->setEnabled(textureControls);
     ui->cb3DTexture2DAtlasProtection->setVisible(true);
     ui->cb3DTexture2DAtlasProtection->setEnabled(smart2DFilteringApplicable);
     ui->cbxComputeHiResCoords->setVisible(true);
-    SetLayoutVisible(ui->horizontalLayout3DTextureFilterMipDepth, advancedSettings && anisotropicFiltering);
-    ui->cb3DTextureFilterBinaryAlphaHandling->setVisible(advancedSettings && anisotropicFiltering);
-    ui->cb3DTextureFilterMipmapAlphaHandling->setVisible(advancedSettings && anisotropicFiltering);
-    ui->cb3DTextureFilterMipmapTopologyHandling->setVisible(advancedSettings && alphaAwareFiltering);
-    ui->cb3DTextureFilterMipmapSubrectHandling->setVisible(advancedSettings && alphaAwareFiltering);
+    SetLayoutVisible(ui->horizontalLayout3DTextureFilterMipDepth, textureAdvanced && anisotropicFiltering);
+    ui->cb3DTextureFilterBinaryAlphaHandling->setVisible(textureAdvanced && anisotropicFiltering);
+    ui->cb3DTextureFilterMipmapAlphaHandling->setVisible(textureAdvanced && alphaMipControls && anisotropicFiltering);
+    ui->cb3DTextureFilterMipmapTopologyHandling->setVisible(textureAdvanced && alphaAwareFiltering);
+    ui->cb3DTextureFilterMipmapSubrectHandling->setVisible(textureAdvanced && alphaAwareFiltering);
     ui->cb3DTextureFilterSmart2D->setVisible(smart2DFilteringVisible);
     ui->cb3DTextureFilterTranslucentGuard->setVisible(translucentTextureGuardVisible);
     ui->cb3DTextureFilterSpriteUVInset->setVisible(spriteUVInsetVisible);
     ui->cb3DHighPrecisionTextureCoordinates->setVisible(
-        advancedSettings && renderer == renderer3D_OpenGLCompute);
+        textureAdvanced && (renderer == renderer3D_OpenGLCompute || vulkanTextures));
     ui->cbx3DTextureFilterMipDepth->setEnabled(anisotropicFiltering);
     ui->lbl3DTextureFilterMipDepth->setEnabled(anisotropicFiltering);
     ui->cb3DTextureFilterBinaryAlphaHandling->setEnabled(anisotropicFiltering);
-    ui->cb3DTextureFilterMipmapAlphaHandling->setEnabled(anisotropicFiltering);
+    ui->cb3DTextureFilterMipmapAlphaHandling->setEnabled(alphaMipControls && anisotropicFiltering);
     ui->cb3DTextureFilterMipmapTopologyHandling->setEnabled(alphaAwareFiltering);
     ui->cb3DTextureFilterMipmapSubrectHandling->setEnabled(alphaAwareFiltering);
     ui->cb3DTextureFilterSmart2D->setEnabled(smart2DFilteringApplicable);
     ui->cb3DTextureFilterTranslucentGuard->setEnabled(translucentTextureGuardApplicable);
     ui->cb3DTextureFilterSpriteUVInset->setEnabled(spriteUVInsetApplicable);
     ui->cb3DHighPrecisionTextureCoordinates->setEnabled(
-        renderer == renderer3D_OpenGLCompute && highRes3D);
-    ui->cb3DTextureScaling->setEnabled(UsesGL());
-    SetLayoutVisible(ui->horizontalLayout3DTextureScalingAlgorithm, UsesGL() && ui->cb3DTextureScaling->isChecked());
+        (renderer == renderer3D_OpenGLCompute || vulkanTextures) && highRes3D);
+    ui->cb3DTextureScaling->setEnabled(glSettings || vulkanEnhanced);
+    SetLayoutVisible(ui->horizontalLayout3DTextureScalingAlgorithm, textureScalingVisible);
     ui->cb3DTextureScalingFrequentChangePolicy->setVisible(textureScalingVisible);
     ui->cb3DTextureScalingDeferred->setVisible(textureScalingVisible);
     SetCompactGridOptions(ui->gridLayout3DTextureScalingOptions, {
-        {ui->cb3DTextureScalingLegacyAlphaHandling, advancedSettings && textureScalingVisible},
-        {ui->cb3DTextureScalingQualityAlphaHandling, advancedSettings && textureScalingVisible},
-        {ui->cb3DTextureScalingNativeMipFloor, advancedSettings && textureScalingVisible && anisotropicFiltering},
-        {ui->cb3DTextureScalingSourceMips, advancedSettings && textureScalingVisible && anisotropicFiltering},
-        {ui->cb3DHighPrecisionTextureCoordinates, advancedSettings && renderer == renderer3D_OpenGLCompute},
+        {ui->cb3DTextureScalingLegacyAlphaHandling, (advancedSettings && textureScalingVisible)||
+            (textureAdvanced&&vulkanTextureScaling)},
+        {ui->cb3DTextureScalingQualityAlphaHandling, (advancedSettings && textureScalingVisible)||
+            (textureAdvanced&&vulkanTextures&&(vulkanTextureScaling||alphaAwareFiltering||vulkanSourceMipAlpha))},
+        {ui->cb3DTextureScalingNativeMipFloor, textureAdvanced && (textureScalingVisible||vulkanTextureScaling) && anisotropicFiltering},
+        {ui->cb3DTextureScalingSourceMips, (advancedSettings && textureScalingVisible && anisotropicFiltering)||
+            (textureAdvanced&&vulkanTextureScaling&&anisotropicFiltering)},
+        {ui->cb3DHighPrecisionTextureCoordinates, textureAdvanced && (renderer == renderer3D_OpenGLCompute || vulkanTextures)},
         {ui->cb3DTextureFilterSpriteUVInset, spriteUVInsetVisible},
     }, 1);
     if (artifactOptionsLayout)
         SetCompactGridOptions(artifactOptionsLayout, {
             {ui->cb3DTexture2DAtlasProtection, true},
-            {ui->cb3DTextureScalingAlphaXBRZ, !advancedSettings},
-            {ui->cb3DTextureFilterSmart2D, advancedSettings},
-            {ui->cb3DTextureScalingEdgeExtendUnusedMargins, advancedSettings},
-            {ui->reconstruction3DOptions, advancedSettings},
+            {ui->cb3DTextureScalingAlphaXBRZ, !textureAdvanced},
+            {ui->cb3DTextureFilterSmart2D, textureAdvanced},
+            {ui->cb3DTextureScalingEdgeExtendUnusedMargins, advancedSettings||(textureAdvanced&&vulkanTextureScaling)},
+            {ui->reconstruction3DOptions, advancedSettings||(textureAdvanced&&vulkanTextureScaling)},
         }, 1);
-    ui->cbx3DTextureScalingAlgorithm->setEnabled(UsesGL() && ui->cb3DTextureScaling->isChecked());
-    ui->lbl3DTextureScalingAlgorithm->setEnabled(UsesGL() && ui->cb3DTextureScaling->isChecked());
-    ui->cb3DTextureScalingFrequentChangePolicy->setEnabled(UsesGL() && ui->cb3DTextureScaling->isChecked());
-    ui->cb3DTextureScalingDeferred->setEnabled(UsesGL() && ui->cb3DTextureScaling->isChecked());
+    ui->cbx3DTextureScalingAlgorithm->setEnabled(textureScalingActive);
+    ui->lbl3DTextureScalingAlgorithm->setEnabled(textureScalingActive);
+    ui->cb3DTextureScalingFrequentChangePolicy->setEnabled(
+        (glSettings && ui->cb3DTextureScaling->isChecked()) || vulkanTextureScaling);
+    ui->cb3DTextureScalingDeferred->setEnabled(textureScalingActive);
     ui->cb3DTextureScalingNativeMipFloor->setEnabled(
-        UsesGL() && ui->cb3DTextureScaling->isChecked() && anisotropicFiltering);
+        textureControls && (textureScalingVisible||vulkanTextureScaling) && anisotropicFiltering);
     ui->cb3DTextureScalingSourceMips->setEnabled(
-        UsesGL() && ui->cb3DTextureScaling->isChecked() && anisotropicFiltering);
+        (glSettings && ui->cb3DTextureScaling->isChecked() && anisotropicFiltering)||vulkanSourceMips);
     ui->cb3DTextureScalingEdgeExtendUnusedMargins->setEnabled(edgeExtendApplicable);
-    ui->cbReconstructCompatible3D->setEnabled(UsesGL() && ui->cb3DTextureScaling->isChecked());
+    ui->cbReconstructCompatible3D->setEnabled((glSettings && ui->cb3DTextureScaling->isChecked())||
+        (vulkanTextureScaling&&!ui->cb3DTextureScalingSourceMips->isChecked()));
     ui->cbReconstructCompatible3DEdgeContext->setEnabled(ui->cbReconstructCompatible3D->isEnabled() && ui->cbReconstructCompatible3D->isChecked());
     ui->cbReconstructCompatible3DFractionalAlpha->setEnabled(ui->cbReconstructCompatible3D->isEnabled() && ui->cbReconstructCompatible3D->isChecked());
-    ui->cb3DTextureScalingLegacyAlphaHandling->setEnabled(UsesGL() && ui->cb3DTextureScaling->isChecked() && gpuTextureAlgorithm);
-    ui->cb3DTextureScalingQualityAlphaHandling->setEnabled(UsesGL() && ui->cb3DTextureScaling->isChecked() &&
-                                                           gpuTextureAlgorithm && !ui->cb3DTextureScalingLegacyAlphaHandling->isChecked());
-    ui->cb3DTextureScalingAlphaXBRZ->setEnabled(textureScalingVisible);
-    if (textureAlphaRow) textureAlphaRow->setVisible(advancedSettings && textureScalingVisible);
-    if (textureAlphaCombo) textureAlphaCombo->setEnabled(textureScalingVisible);
-    ui->cbWholeScene2DScale->setEnabled(UsesGL());
+    ui->cb3DTextureScalingLegacyAlphaHandling->setEnabled((glSettings && ui->cb3DTextureScaling->isChecked() && gpuTextureAlgorithm)||vulkanTextureScaling);
+    ui->cb3DTextureScalingQualityAlphaHandling->setEnabled(false);
+    ui->cb3DTextureScalingAlphaXBRZ->setEnabled(textureScalingActive);
+    if (textureAlphaRow) textureAlphaRow->setVisible(textureAdvanced && textureScalingVisible);
+    if (textureAlphaCombo) textureAlphaCombo->setEnabled(textureScalingActive);
+    ui->cbxComputeHiResCoords->setEnabled(renderer == renderer3D_OpenGLCompute || vulkanTextures);
+    ui->cbGLMSAA->setEnabled(glSettings || renderer==renderer3D_Vulkan);
+    if(renderer==renderer3D_Vulkan || renderer==renderer3D_OpenGLCompute)
+        setControlHelp(ui->cbGLMSAA,tr("Force DS polygon-edge anti-aliasing. When unchecked, the game controls anti-aliasing."));
+    else setControlHelp(ui->cbGLMSAA,tr("Enable multisample anti-aliasing with the Classic OpenGL renderer."));
+
+    syncScreenScalingControls(renderer);
+    // Setup signals can reach here before the cutscene menu has copied the
+    // scaler labels. Decorate them only once all three menus exist.
+    if (cutsceneScaler)
+        configureComputeOptions(computeShadersAvailable);
+    updateTabVisibility(ui->cbAdvancedVideoSettings->isChecked());
+}
+
+void VideoSettingsDialog::setAffineControlsVisible(bool hybrid, bool enabled, bool advanced)
+{
+    SetCompactGridOptions(affineBasicLayout, {
+        {ui->cbWholeScene2DScaleHybridStrictAffineHighRes, hybrid},
+        {ui->cbWholeScene2DScaleHybridStrictAffineSourceEnhancement, advanced && enabled && hybrid},
+    }, 1);
+    SetCompactGridOptions(affineAssemblyLayout, {
+        {ui->cbWholeScene2DScaleHybridStrictAffineConnectedSources, advanced && enabled && hybrid},
+        {ui->cbWholeScene2DScaleHybridStrictAffineOpaqueAssemblies, advanced && enabled && hybrid},
+    }, 1);
+    affineGroup->setVisible(hybrid);
+    affineGroup->setEnabled(enabled);
+    affineAssemblyGroup->setVisible(advanced);
+    affineReconstructionGroup->setVisible(advanced);
+    affineEdgeGroup->setVisible(advanced);
+}
+
+void VideoSettingsDialog::syncScreenScalingControls(int renderer)
+{
+    if (!settingsTabs) return;
+    using Settings = melonDS::RendererSettings;
+    using Mode = Settings::WholeScene2DScaleMode;
+    auto& cfg = emuInstance->getGlobalConfig();
+    const bool vulkan = renderer == renderer3D_Vulkan;
+    const bool hardware = vulkan || RendererBackend::RequiresOpenGL(renderer);
+    const bool advancedSettings = hardware && ui->cbAdvancedVideoSettings->isChecked();
+    const bool wholeSceneEnabled = hardware && cfg.GetBool("3D.GL.WholeScene2DScale");
+    const int scale = vulkanScale();
+    const bool postOnly = vulkan && !Settings::SupportsVulkanHybrid(scale);
+    const int configuredMode = cfg.GetInt("3D.GL.WholeScene2DScaleMode");
+    const auto mode = vulkan ? Settings::GetVulkanSceneMode(configuredMode)
+                             : Settings::GetWholeScene2DScaleMode(configuredMode);
+    const int algorithm = cfg.GetInt("3D.GL.WholeScene2DScaleAlgorithm");
+    const auto wholeSceneAlgorithm = Settings::SupportedScaleAlgorithm(
+        Settings::GetScaleAlgorithm(algorithm), vulkan || computeShadersAvailable);
+    {
+        // Restore shared preferences without writing the current backend's
+        // temporary fallback to the configuration.
+        QSignalBlocker enableBlock(ui->cbWholeScene2DScale);
+        QSignalBlocker algorithmBlock(ui->cbxWholeScene2DScaleAlgorithm);
+        ui->cbWholeScene2DScale->setChecked(cfg.GetBool("3D.GL.WholeScene2DScale"));
+        PopulateWholeScene2DScaleModeCombo(ui->cbxWholeScene2DScaleMode, advancedSettings,
+                                          Settings::GetWholeScene2DScaleModeIndex(mode));
+        SetScaleAlgorithmCombo(ui->cbxWholeScene2DScaleAlgorithm, algorithm);
+    }
+    updateScreenModeHelp(postOnly);
+    const bool wholeSceneLegacyMode = mode == Mode::LegacyNativeUpscale;
+    const bool wholeSceneHighResMode = mode == Mode::HighResCompositor;
+    const bool wholeSceneFinalMode = mode == Mode::FinalNativeUpscale;
+    const bool wholeSceneOverlayMode = mode == Mode::OverlayOperatorUpscale;
+    const bool wholeSceneHybridMode = mode == Mode::ConservativeHybridUpscale;
+    const bool active = wholeSceneEnabled && !postOnly;
+    const bool hybridActive = active && wholeSceneHybridMode;
+    const bool native3D = ui->cbWholeScene2DScaleFinalUpscaleRender3DNative->isChecked();
+    const bool supportsNative3D = Settings::SupportsNative3DProducer(mode);
+    const bool showFinalUpscaleRender3DNative =
+        wholeSceneEnabled && (wholeSceneFinalMode || (advancedSettings && supportsNative3D));
+    const bool wholeSceneFinal3DResolve = active && supportsNative3D && scale > 1 && !native3D;
+    const bool wholeSceneSplit3D = wholeSceneFinal3DResolve &&
+        ui->cbWholeScene2DScaleFinalUpscale3DSplitSemantics->isChecked();
+    const bool wholeSceneSupportsSourceBoundaryGuard =
+        wholeSceneAlgorithm == GLScaleAlgorithm::Spline36 ||
+        Settings::IsGLArtCNNAlgorithm(wholeSceneAlgorithm) ||
+        Settings::IsGLCuNNyAlgorithm(wholeSceneAlgorithm) ||
+        wholeSceneAlgorithm == GLScaleAlgorithm::NNEDI3 ||
+        wholeSceneAlgorithm == GLScaleAlgorithm::XBRZ;
+
+    if (cutsceneGroup)
+    {
+        cutsceneGroup->setVisible(ui->cbAdvancedVideoSettings->isChecked());
+        cutsceneGroup->setEnabled(hybridActive && scale > 1);
+    }
+    ui->cbWholeScene2DScale->setEnabled(hardware);
     SetLayoutVisible(ui->horizontalLayoutWholeScene2DScaleMode, wholeSceneEnabled);
     SetLayoutVisible(ui->horizontalLayoutWholeScene2DScaleAlgorithm, wholeSceneEnabled);
     SetLayoutVisible(ui->horizontalLayoutWholeScene2DScaleFragmentationFallback, advancedSettings && wholeSceneEnabled);
-    SetCompactGridOptions(affineBasicLayout, {
-        {ui->cbWholeScene2DScaleHybridStrictAffineHighRes, wholeSceneHybridMode},
-        {ui->cbWholeScene2DScaleHybridStrictAffineSourceEnhancement, advancedSettings && wholeSceneEnabled && wholeSceneHybridMode},
-    }, 1);
-    SetCompactGridOptions(affineAssemblyLayout, {
-        {ui->cbWholeScene2DScaleHybridStrictAffineConnectedSources, advancedSettings && wholeSceneEnabled && wholeSceneHybridMode},
-        {ui->cbWholeScene2DScaleHybridStrictAffineOpaqueAssemblies, advancedSettings && wholeSceneEnabled && wholeSceneHybridMode},
-    }, 1);
+    setAffineControlsVisible(hardware && wholeSceneHybridMode, hybridActive, advancedSettings);
     SetCompactGridOptions(compatibilityLayout, {
         {ui->cbWholeScene2DScaleExactFinalFallback, advancedSettings && wholeSceneEnabled && wholeSceneLegacyMode},
         {ui->cbWholeScene2DScaleForegroundOverlay, advancedSettings && wholeSceneEnabled && wholeSceneLegacyMode},
@@ -524,7 +611,7 @@ void VideoSettingsDialog::setEnabled()
         {ui->cbWholeScene2DScaleSourceBoundaryGuard, advancedSettings && wholeSceneEnabled && wholeSceneLegacyMode &&
                                                        wholeSceneSupportsSourceBoundaryGuard},
         {ui->cbWholeScene2DScaleNoWrapFilterTaps, advancedSettings && wholeSceneEnabled && wholeSceneHighResMode &&
-                                                 wholeSceneAlgorithm == melonDS::RendererSettings::GLScaleAlgorithm::Spline36},
+                                                 wholeSceneAlgorithm == Settings::GLScaleAlgorithm::Spline36},
     }, 1);
     ui->cbWholeScene2DScaleFinalUpscaleRender3DNative->setVisible(showFinalUpscaleRender3DNative);
     SetCompactGridOptions(ui->gridLayoutWholeScene2DScaleOptions, {
@@ -533,6 +620,7 @@ void VideoSettingsDialog::setEnabled()
         {ui->cbWholeScene2DScaleFinalUpscale3DRepresentativeSemantics, advancedSettings && wholeSceneFinal3DResolve},
         {ui->cbWholeScene2DScaleFinalUpscale3DSplitSemantics, advancedSettings && wholeSceneFinal3DResolve},
         {ui->cbWholeScene2DScaleFinalUpscale3DSharpenSplitCoverage, advancedSettings && wholeSceneSplit3D},
+        {ui->cbWholeScene2DScaleLegacyFilteredCapture, advancedSettings && wholeSceneEnabled && wholeSceneFinalMode},
         {ui->cbWholeScene2DScaleOverlayLegacyUnderlay, advancedSettings && wholeSceneEnabled && (wholeSceneOverlayMode || wholeSceneHybridMode)},
         {ui->cbWholeScene2DScaleHybridWindowEdgeAssist, advancedSettings && wholeSceneEnabled && wholeSceneHybridMode},
         {ui->cbWholeScene2DScaleHybridTarget2AlphaBlendAssist, advancedSettings && wholeSceneEnabled && wholeSceneHybridMode},
@@ -541,72 +629,80 @@ void VideoSettingsDialog::setEnabled()
         {ui->cbWholeScene2DScaleHybridCleanLegacyCandidate, advancedSettings && wholeSceneEnabled && wholeSceneHybridMode},
         {ui->cbWholeScene2DScaleHybridStrictAffineTopTextBG, advancedSettings && wholeSceneEnabled && wholeSceneHybridMode},
     }, 1);
-    affineGroup->setVisible(UsesGL() && wholeSceneHybridMode);
-    affineGroup->setEnabled(wholeSceneEnabled);
-    affineAssemblyGroup->setVisible(advancedSettings);
-    affineReconstructionGroup->setVisible(advancedSettings);
-    affineEdgeGroup->setVisible(advancedSettings);
     compatibilityGroup->setVisible(wholeSceneEnabled && (advancedSettings || wholeSceneFinalMode));
     experimentsGroup->setVisible(advancedSettings);
     SetLayoutVisible(ui->horizontalLayoutWholeScene2DScaleFinalUpscale3DFilter, advancedSettings && wholeSceneFinal3DResolve);
     ui->cbxWholeScene2DScaleMode->setEnabled(wholeSceneEnabled);
     ui->lblWholeScene2DScaleMode->setEnabled(wholeSceneEnabled);
-    ui->cbWholeScene2DScaleSourceBoundaryGuard->setEnabled(wholeSceneEnabled && wholeSceneLegacyMode &&
+    ui->cbWholeScene2DScaleSourceBoundaryGuard->setEnabled(active && wholeSceneLegacyMode &&
                                                            wholeSceneSupportsSourceBoundaryGuard);
     ui->cbxWholeScene2DScaleAlgorithm->setEnabled(wholeSceneEnabled);
     ui->lblWholeScene2DScaleAlgorithm->setEnabled(wholeSceneEnabled);
-    ui->cbxWholeScene2DScaleFragmentationFallback->setEnabled(wholeSceneEnabled);
-    ui->lblWholeScene2DScaleFragmentationFallback->setEnabled(wholeSceneEnabled);
-    ui->cbWholeScene2DScaleExactFinalFallback->setEnabled(wholeSceneEnabled && wholeSceneLegacyMode);
-    ui->cbWholeScene2DScaleForegroundOverlay->setEnabled(wholeSceneEnabled && wholeSceneLegacyMode);
-    ui->cbWholeScene2DScaleCaptureBacked->setEnabled(wholeSceneEnabled);
+    auto* fallbackChoices=ui->cbxWholeScene2DScaleFragmentationFallback;
+    if (auto* choices=qobject_cast<QStandardItemModel*>(fallbackChoices->model()))
+    {
+        if (auto* final=choices->item(fallbackChoices->findData(int(WholeScene2DFragmentationFallback::FinalNative))))
+        {
+            final->setEnabled(wholeSceneHybridMode);
+            setItemHelp(fallbackChoices, final->row(), wholeSceneHybridMode ? QString() : tr("Final-native fallback applies to Hybrid screen upscaling."));
+        }
+    }
+    fallbackChoices->setEnabled(active);
+    ui->lblWholeScene2DScaleFragmentationFallback->setEnabled(active);
+    ui->cbWholeScene2DScaleExactFinalFallback->setEnabled(active && wholeSceneLegacyMode);
+    ui->cbWholeScene2DScaleForegroundOverlay->setEnabled(active && wholeSceneLegacyMode);
     ui->cbWholeScene2DScaleDebugTint->setEnabled(wholeSceneEnabled);
     ui->cbWholeScene2DScaleNoWrapFilterTaps->setEnabled(
-        wholeSceneEnabled && wholeSceneHighResMode &&
-        wholeSceneAlgorithm == melonDS::RendererSettings::GLScaleAlgorithm::Spline36);
+        active && wholeSceneHighResMode &&
+        wholeSceneAlgorithm == Settings::GLScaleAlgorithm::Spline36);
     ui->cbWholeScene2DScaleFinalUpscaleRender3DNative->setEnabled(showFinalUpscaleRender3DNative);
     ui->cbWholeScene2DScaleFinalUpscale3DCoverageAware->setEnabled(wholeSceneFinal3DResolve);
     ui->cbWholeScene2DScaleFinalUpscale3DRepresentativeSemantics->setEnabled(wholeSceneFinal3DResolve);
     ui->cbWholeScene2DScaleFinalUpscale3DSplitSemantics->setEnabled(wholeSceneFinal3DResolve);
     ui->cbWholeScene2DScaleFinalUpscale3DSharpenSplitCoverage->setEnabled(wholeSceneSplit3D);
-    ui->cbWholeScene2DScaleOverlayLegacyUnderlay->setEnabled(wholeSceneEnabled && (wholeSceneOverlayMode || wholeSceneHybridMode));
-    ui->cbWholeScene2DScaleHybridWindowEdgeAssist->setEnabled(wholeSceneEnabled && wholeSceneHybridMode);
-    ui->cbWholeScene2DScaleHybridTarget2AlphaBlendAssist->setEnabled(wholeSceneEnabled && wholeSceneHybridMode);
-    ui->cbWholeScene2DScaleHybridNativeEffectGuard->setEnabled(wholeSceneEnabled && wholeSceneHybridMode);
-    ui->cbWholeScene2DScaleHybridForeground2DBase->setEnabled(wholeSceneEnabled && wholeSceneHybridMode);
-    ui->cbWholeScene2DScaleHybridCleanLegacyCandidate->setEnabled(wholeSceneEnabled && wholeSceneHybridMode);
-    ui->cbWholeScene2DScaleHybridStrictAffineHighRes->setEnabled(wholeSceneEnabled && wholeSceneHybridMode);
-    ui->cbWholeScene2DScaleHybridStrictAffineSourceEnhancement->setEnabled(
-        wholeSceneEnabled && wholeSceneHybridMode &&
-        ui->cbWholeScene2DScaleHybridStrictAffineHighRes->isChecked());
-    const bool reconstructionEnabled = wholeSceneEnabled && wholeSceneHybridMode &&
-        ui->cbWholeScene2DScaleHybridStrictAffineHighRes->isChecked();
+    ui->cbWholeScene2DScaleOverlayLegacyUnderlay->setEnabled(active && (wholeSceneOverlayMode || wholeSceneHybridMode));
+    ui->cbWholeScene2DScaleHybridWindowEdgeAssist->setEnabled(hybridActive);
+    ui->cbWholeScene2DScaleHybridTarget2AlphaBlendAssist->setEnabled(hybridActive);
+    ui->cbWholeScene2DScaleHybridNativeEffectGuard->setEnabled(hybridActive);
+    ui->cbWholeScene2DScaleHybridForeground2DBase->setEnabled(hybridActive);
+    ui->cbWholeScene2DScaleHybridCleanLegacyCandidate->setEnabled(hybridActive && !(vulkan && native3D));
+    ui->cbWholeScene2DScaleHybridStrictAffineHighRes->setEnabled(hybridActive);
+    const bool reconstructionEnabled = hybridActive && ui->cbWholeScene2DScaleHybridStrictAffineHighRes->isChecked();
+    const bool artwork = reconstructionEnabled && ui->cbWholeScene2DScaleHybridStrictAffineSourceEnhancement->isChecked();
+    ui->cbWholeScene2DScaleHybridStrictAffineSourceEnhancement->setEnabled(reconstructionEnabled);
     affineReconstructionGroup->setEnabled(reconstructionEnabled);
-    const auto effectiveAlpha = melonDS::RendererSettings::ResolveAffineAlphaReconstruction(
-        melonDS::RendererSettings::GetAffineAlphaReconstruction(cfg.GetInt("3D.GL.HybridAffineAlpha")),
+    const auto effectiveAlpha = Settings::ResolveAffineAlphaReconstruction(
+        Settings::GetAffineAlphaReconstruction(cfg.GetInt("3D.GL.HybridAffineAlpha")),
         wholeSceneAlgorithm);
-    const auto automaticAlpha = melonDS::RendererSettings::ResolveAffineAlphaReconstruction(
-        melonDS::RendererSettings::AffineAlphaReconstruction::Automatic, wholeSceneAlgorithm);
+    const auto automaticAlpha = Settings::ResolveAffineAlphaReconstruction(
+        Settings::AffineAlphaReconstruction::Automatic, wholeSceneAlgorithm);
     affineAlphaCombo->setItemText(affineAlphaCombo->findData(5), tr("Automatic (%1)").arg(
         affineAlphaCombo->itemText(affineAlphaCombo->findData(static_cast<int>(automaticAlpha)))));
-    nnedi3PremultipliedRGB->setEnabled(reconstructionEnabled &&
-        ui->cbWholeScene2DScaleHybridStrictAffineSourceEnhancement->isChecked() &&
-        melonDS::RendererSettings::IsGLNNEDI3Algorithm(wholeSceneAlgorithm) &&
-        effectiveAlpha ==
-            melonDS::RendererSettings::AffineAlphaReconstruction::NNEDI3);
+    const bool supportsPremultiplied = artwork && melonDS::UsePremultipliedArtworkRGB(true, wholeSceneAlgorithm, effectiveAlpha);
+    nnedi3PremultipliedRGB->setEnabled(supportsPremultiplied);
     ui->cbWholeScene2DScaleHybridStrictAffineConnectedSources->setEnabled(reconstructionEnabled);
     ui->cbWholeScene2DScaleHybridStrictAffineOpaqueAssemblies->setEnabled(reconstructionEnabled);
-    ui->cbWholeScene2DScaleHybridStrictAffineTopTextBG->setEnabled(reconstructionEnabled &&
-        ui->cbWholeScene2DScaleHybridStrictAffineSourceEnhancement->isChecked());
-    ui->cbWholeScene2DScaleHybridStrictAffineMaskedOBJMLAA->setEnabled(
-        wholeSceneEnabled && wholeSceneHybridMode &&
-        ui->cbWholeScene2DScaleHybridStrictAffineHighRes->isChecked());
+    ui->cbWholeScene2DScaleHybridStrictAffineTopTextBG->setEnabled(vulkan ? reconstructionEnabled : artwork);
+    ui->cbWholeScene2DScaleHybridStrictAffineMaskedOBJMLAA->setEnabled(reconstructionEnabled);
     ui->lblWholeScene2DScaleFinalUpscale3DFilter->setEnabled(wholeSceneFinal3DResolve);
     ui->cbxWholeScene2DScaleFinalUpscale3DFilter->setEnabled(wholeSceneFinal3DResolve);
-    ui->cbxComputeHiResCoords->setEnabled(renderer == renderer3D_OpenGLCompute);
-    ui->cbGLMSAA->setEnabled(UsesGL());
 
-    updateTabVisibility(ui->cbAdvancedVideoSettings->isChecked());
+    // Postprocessing uses the captured image for legacy filtering even
+    // though Hybrid's foreground reconstruction is inactive.
+    const bool producer = active && ui->cbVulkanHighResolutionCapture->isChecked();
+    const bool premultiplied = supportsPremultiplied && nnedi3PremultipliedRGB->isChecked();
+    const bool captureAvailable = vulkan ? producer && !premultiplied : wholeSceneEnabled;
+    ui->cbWholeScene2DScaleCaptureBacked->setEnabled(captureAvailable);
+    ui->cbWholeScene2DScaleLegacyFilteredCapture->setEnabled(
+        wholeSceneFinalMode && captureAvailable && ui->cbWholeScene2DScaleCaptureBacked->isChecked());
+
+    if (wholeSceneEnabled && postOnly)
+        screenScalingHint->setText(tr("Displaying native DS pixels at 1×. Your selected mode and algorithm will resume at an enhanced resolution."));
+    else if (wholeSceneEnabled && !vulkan && !computeShadersAvailable &&
+             Settings::ScaleAlgorithmRequiresCompute(Settings::GetScaleAlgorithm(algorithm)))
+        screenScalingHint->setText(tr("Using Spline36 on this device. Your selected algorithm requires OpenGL compute shaders."));
+    else
+        screenScalingHint->setText(tr("Hybrid keeps 3D sharp while upscaling supported sprites and backgrounds. Try Postprocessing if a scene looks wrong."));
 }
 
 void VideoSettingsDialog::applyTexture2DAtlasProtection(bool enabled)
@@ -724,8 +820,8 @@ VideoSettingsDialog::VideoSettingsDialog(QWidget* parent) : QDialog(parent), ui(
     widescreenMethodCombo->addItem(tr("Off"), WideMelon::Off);
     widescreenMethodCombo->addItem(tr("Expanded view (recommended)"), WideMelon::Renderer);
     widescreenMethodCombo->addItem(tr("Game patch (experimental)"), WideMelon::GamePatch);
-    widescreenMethodCombo->setItemData(widescreenMethodCombo->findData(WideMelon::GamePatch),
-        tr("Includes 542 nonempty published patch variants. Most have not been tested with this emulator. Matching uses the published game ID and header CRC; translated or modified games may behave differently."), Qt::ToolTipRole);
+    setItemHelp(widescreenMethodCombo, widescreenMethodCombo->findData(WideMelon::GamePatch),
+        tr("Includes 542 nonempty published patch variants. Most have not been tested with this emulator. Matching uses the published game ID and header CRC; translated or modified games may behave differently."));
     setControlHelp(widescreenMethodCombo, tr(
         "<p><b>Off:</b> Use the original screen shape.</p>"
         "<p><b>Expanded view (recommended):</b> Show more scenery while keeping menus and interface proportions. "
@@ -735,7 +831,7 @@ VideoSettingsDialog::VideoSettingsDialog(QWidget* parent) : QDialog(parent), ui(
         "If no patch is available, the game keeps its original picture.</p>"
         "<p>Reset or reopen the game to apply changes. Use a fresh boot when changing methods: "
         "saved states can retain patches from the previous method.</p>"
-        "<p>Supports Classic OpenGL and Compute. With multiple emulator instances open, "
+        "<p>Supports Classic OpenGL, Compute and Vulkan. With multiple emulator instances open, "
         "close the other instances before resetting to apply widescreen changes.</p>"));
     const bool oldNative = !cfg.GetBool("3D.GL.WidescreenCustom") &&
         cfg.GetInt("3D.GL.WidescreenWidth") == 256 && cfg.GetInt("3D.GL.WidescreenHeight") == 192;
@@ -764,7 +860,7 @@ VideoSettingsDialog::VideoSettingsDialog(QWidget* parent) : QDialog(parent), ui(
     widescreenCombo->setCurrentIndex(std::max(0, widescreenCombo->findData(cfg.GetBool("3D.GL.WidescreenCustom") ? 0 :
         wideHeight > 192 ? -wideHeight : cfg.GetInt("3D.GL.WidescreenWidth"))));
     widescreenCombo->setWhatsThis(tr("Reveals additional 3D scenery at the sides in compatible games. "
-        "Works with Classic OpenGL or Compute and keeps 2D content centered on the selected displays. "
+        "Works with Classic OpenGL, Compute or Vulkan and keeps 2D content centered on the selected displays. "
         "Some games hide off-screen objects or use effects that cannot extend beyond the original screen. "
         "The 3:4 and 9:16 options extend the scene vertically for rotated games. After a 90-degree screen rotation, these appear as 4:3 and 16:9. "
         "Custom lets you choose an aspect ratio and expand the field of view on both axes. "
@@ -869,7 +965,7 @@ VideoSettingsDialog::VideoSettingsDialog(QWidget* parent) : QDialog(parent), ui(
     widescreenExtendWindows->setObjectName("widescreenExtendWindows");
     widescreenExtendWindows->setChecked(cfg.GetBool("3D.GL.WidescreenExtendWindows"));
     widescreenExtendWindows->setWhatsThis(tr("Extend supported screen masks, the areas a game hides, and solid transition effects into the extra screen area. "
-        "Uses the same rules across games, but cannot extend every effect. "
+        "Continues letterboxed 3D cutscenes, sky bands, and repeating location or season banners at the sides. Inset dialogue frames stay within the original picture. "
         "Disable this if borders or transitions look wrong. Without it, masked scenes may have black margins. "
         "Reset or reopen the game to apply changes."));
     wideLayout->addWidget(widescreenExtendWindows);
@@ -883,12 +979,23 @@ VideoSettingsDialog::VideoSettingsDialog(QWidget* parent) : QDialog(parent), ui(
         "and works with regular, rotated-game and Custom aspect ratios. "
         "Reset or reopen the game to apply changes."));
     wideLayout->addWidget(widescreenExpandNarrowBorders);
-    widescreenGameFixes = new QCheckBox(tr("Fix missing objects (experimental)"), wideGroup);
+    widescreenGameFixes = new QCheckBox(tr("Game-specific widescreen fixes (experimental)"), wideGroup);
     widescreenGameFixes->setObjectName("widescreenGameFixes");
     widescreenGameFixes->setChecked(cfg.GetBool("3D.GL.WidescreenGameFixes"));
-    widescreenGameFixes->setToolTip(tr("Helps keep scenery, characters, and items visible at the edges of the expanded view. Supports tested USA versions of Mario Kart DS, Zelda: Phantom Hourglass, Dragon Quest Monsters: Joker, and Final Fantasy Tactics A2. Works with preset and Custom views. These experimental fixes may affect game behavior or performance. Reset or reopen the game to apply changes; use a fresh boot when turning fixes off."));
-    widescreenGameFixes->setWhatsThis(widescreenGameFixes->toolTip());
     wideLayout->addWidget(widescreenGameFixes);
+
+    widescreenLoadWiderMaps = new QCheckBox(tr("Show more of the map in Pokémon"), wideGroup);
+    widescreenLoadWiderMaps->setObjectName("widescreenLoadWiderMaps");
+    widescreenLoadWiderMaps->setChecked(cfg.GetBool("3D.GL.WidescreenLoadWiderMaps"));
+    widescreenLoadWiderMaps->setToolTip(tr("Requires game-specific widescreen fixes. Loads more nearby scenery in Black, White, Black 2, and White 2 to suit your screen shape and field of view. Very wide or tall views can still show the edge of the map. To turn this on or off, save in-game first, then restart the game. Save states only work with the setting they were created with."));
+    auto* mapRow = new QHBoxLayout;
+    auto* style = widescreenGameFixes->style();
+    const int indent = style->pixelMetric(QStyle::PM_IndicatorWidth, nullptr, widescreenGameFixes)
+                     + style->pixelMetric(QStyle::PM_CheckBoxLabelSpacing, nullptr, widescreenGameFixes);
+    mapRow->setContentsMargins(indent, 0, 0, 0);
+    mapRow->addWidget(widescreenLoadWiderMaps);
+    wideLayout->addLayout(mapRow);
+    connect(widescreenGameFixes, &QCheckBox::toggled, this, &VideoSettingsDialog::updateWidescreenControls);
     connect(widescreenExtendWindows, &QCheckBox::toggled, this, &VideoSettingsDialog::updateWidescreenControls);
     connect(widescreenCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &VideoSettingsDialog::updateWidescreenControls);
     for (auto* spin : {widescreenAspectWidth, widescreenAspectHeight, widescreenFOVPercent})
@@ -957,7 +1064,8 @@ VideoSettingsDialog::VideoSettingsDialog(QWidget* parent) : QDialog(parent), ui(
             this, &VideoSettingsDialog::applyRecommendedDefaults);
 
     oldRenderer = cfg.GetInt("3D.Renderer");
-    oldGLDisplay = cfg.GetBool("Screen.UseGL");
+    oldVulkanHighResolutionCapture = cfg.GetBool("3D.Vulkan.HighResolutionCapture");
+    oldDisplayMethod = cfg.GetInt("Screen.DisplayMethod");
     oldVSync = cfg.GetBool("Screen.VSync");
     oldVSyncInterval = cfg.GetInt("Screen.VSyncInterval");
     oldSoftThreaded = cfg.GetBool("3D.Soft.Threaded");
@@ -1007,6 +1115,7 @@ VideoSettingsDialog::VideoSettingsDialog(QWidget* parent) : QDialog(parent), ui(
     oldWholeScene2D.FinalUpscale3DRepresentativeSemantics = cfg.GetBool("3D.GL.WholeScene2DScaleFinalUpscale3DRepresentativeSemantics");
     oldWholeScene2D.FinalUpscale3DSplitSemantics = cfg.GetBool("3D.GL.WholeScene2DScaleFinalUpscale3DSplitSemantics");
     oldWholeScene2D.FinalUpscale3DSharpenSplitCoverage = cfg.GetBool("3D.GL.WholeScene2DScaleFinalUpscale3DSharpenSplitCoverage");
+    oldWholeScene2D.LegacyFilteredCapture = cfg.GetBool("3D.GL.WholeScene2DScaleLegacyFilteredCapture");
     oldWholeScene2D.OverlayLegacyUnderlay = cfg.GetBool("3D.GL.WholeScene2DScaleOverlayLegacyUnderlay");
     oldWholeScene2D.HybridWindowEdgeAssist = cfg.GetBool("3D.GL.WholeScene2DScaleHybridWindowEdgeAssist");
     oldWholeScene2D.HybridTarget2AlphaBlendAssist = cfg.GetBool("3D.GL.WholeScene2DScaleHybridTarget2AlphaBlendAssist");
@@ -1026,34 +1135,51 @@ VideoSettingsDialog::VideoSettingsDialog(QWidget* parent) : QDialog(parent), ui(
     grp3DRenderer->addButton(ui->rb3DSoftware, renderer3D_Software);
     grp3DRenderer->addButton(ui->rb3DOpenGL,   renderer3D_OpenGL);
     grp3DRenderer->addButton(ui->rb3DCompute,  renderer3D_OpenGLCompute);
+    grp3DRenderer->addButton(ui->rb3DVulkan,   renderer3D_Vulkan);
+#ifndef VULKANRENDERER_ENABLED
+    ui->rb3DVulkan->hide();
+#endif
 #if QT_VERSION < QT_VERSION_CHECK(5, 15, 0)
     connect(grp3DRenderer, SIGNAL(buttonClicked(int)), this, SLOT(onChange3DRenderer(int)));
 #else
     connect(grp3DRenderer, SIGNAL(idClicked(int)), this, SLOT(onChange3DRenderer(int)));
 #endif
-    grp3DRenderer->button(WideMelon::NeedsPresentation() && oldRenderer == renderer3D_Software
-        ? renderer3D_OpenGL : oldRenderer)->setChecked(true);
+    const int available = RendererBackend::AvailableRenderer(oldRenderer);
+    grp3DRenderer->button(RendererBackend::RequiresOpenGLView(available, WideMelon::CurrentConfiguration()) && !RendererBackend::RequiresOpenGL(available)
+        ? renderer3D_OpenGL : available)->setChecked(true);
     if (WideMelon::NeedsPresentation())
     {
         ui->rb3DSoftware->setEnabled(false);
-        ui->rb3DSoftware->setWhatsThis(tr("Widescreen requires Classic OpenGL or Compute. Turn widescreen off and reset or reopen the game to use Software."));
+        ui->rb3DVulkan->setEnabled(!RendererBackend::RequiresOpenGLView(renderer3D_Vulkan, WideMelon::CurrentConfiguration()));
+        ui->rb3DSoftware->setWhatsThis(tr("Widescreen requires Classic OpenGL, Compute or Vulkan. Turn widescreen off and reset or reopen the game to use Software."));
     }
 
 #ifndef OGLRENDERER_ENABLED
     ui->rb3DOpenGL->setEnabled(false);
 #endif
 
+#ifdef VULKANRENDERER_ENABLED
+    if (!RendererBackend::VulkanAvailable())
+    {
+        ui->rb3DVulkan->setEnabled(false);
+        ui->rb3DVulkan->setText(tr("Vulkan (Unavailable)"));
+        ui->rb3DVulkan->setToolTip(tr("Vulkan requires a compatible Vulkan 1.1 driver and the shader compiler supplied with melonDS."));
+    }
+#endif
     ui->rb3DCompute->setEnabled(computeShadersAvailable);
-
-    ui->cbGLDisplay->setChecked(oldGLDisplay != 0);
 
     ui->cbVSync->setChecked(oldVSync != 0);
     ui->sbVSyncInterval->setValue(oldVSyncInterval);
 
     ui->cbSoftwareThreaded->setChecked(oldSoftThreaded);
-
+    ui->cbVulkanHighResolutionCapture->setChecked(oldVulkanHighResolutionCapture);
+    connect(ui->cbVulkanHighResolutionCapture, &QCheckBox::toggled, this, [this](bool enabled) {
+        emuInstance->getGlobalConfig().SetBool("3D.Vulkan.HighResolutionCapture", enabled);
+        setEnabled();
+        emit updateVideoSettings(false);
+    });
     for (int i = 1; i <= 16; i++)
-        ui->cbxGLResolution->addItem(QString("%1x native (%2x%3)").arg(i).arg(256*i).arg(192*i));
+        ui->cbxGLResolution->addItem(QString("%1x native (%2x%3)").arg(i).arg(256*i).arg(192*i), i);
     ui->cbxGLResolution->setCurrentIndex(oldGLScale-1);
 
     ui->cbBetterPolygons->setChecked(oldGLBetterPolygons != 0);
@@ -1104,6 +1230,7 @@ VideoSettingsDialog::VideoSettingsDialog(QWidget* parent) : QDialog(parent), ui(
     ui->cbWholeScene2DScaleFinalUpscale3DRepresentativeSemantics->setChecked(oldWholeScene2D.FinalUpscale3DRepresentativeSemantics != 0);
     ui->cbWholeScene2DScaleFinalUpscale3DSplitSemantics->setChecked(oldWholeScene2D.FinalUpscale3DSplitSemantics != 0);
     ui->cbWholeScene2DScaleFinalUpscale3DSharpenSplitCoverage->setChecked(oldWholeScene2D.FinalUpscale3DSharpenSplitCoverage != 0);
+    ui->cbWholeScene2DScaleLegacyFilteredCapture->setChecked(oldWholeScene2D.LegacyFilteredCapture != 0);
     ui->cbWholeScene2DScaleOverlayLegacyUnderlay->setChecked(oldWholeScene2D.OverlayLegacyUnderlay != 0);
     ui->cbWholeScene2DScaleHybridWindowEdgeAssist->setChecked(oldWholeScene2D.HybridWindowEdgeAssist != 0);
     ui->cbWholeScene2DScaleHybridTarget2AlphaBlendAssist->setChecked(oldWholeScene2D.HybridTarget2AlphaBlendAssist != 0);
@@ -1133,32 +1260,52 @@ VideoSettingsDialog::VideoSettingsDialog(QWidget* parent) : QDialog(parent), ui(
     setVsyncControlEnable(UsesGL());
 
     setupTabbedLayout(wideGroup);
-    configureComputeOptions();
     setEnabled();
 }
 
-void VideoSettingsDialog::configureComputeOptions()
+void VideoSettingsDialog::configureComputeOptions(bool openGLComputeAvailable)
 {
-    if (computeShadersAvailable) return;
-    const QString help = tr("Requires compute shader support, which is unavailable here. Use Spline36 or xBRZ for color, and a non-neural transparency option.");
-    auto disable = [&help](QComboBox* combo, int index)
+    const bool textureCompute = openGLComputeAvailable || ui->rb3DVulkan->isChecked();
+    const QString help = tr("Unavailable for this renderer without OpenGL compute shaders. The preference is retained; color uses Spline36 and transparency uses Bilinear instead.");
+    const auto available = [this, &help](QComboBox* combo, int index, bool supported)
     {
+        if (!combo) return;
         auto* model = qobject_cast<QStandardItemModel*>(combo->model());
         if (!model || index < 0) return;
-        model->item(index)->setEnabled(false);
-        combo->setItemText(index, tr("%1 (requires compute shaders)").arg(combo->itemText(index)));
-        combo->setItemData(index, help, Qt::ToolTipRole);
-        combo->setItemData(index, help, Qt::WhatsThisRole);
+        constexpr int LabelRole = Qt::UserRole + 100;
+        if (!combo->itemData(index, LabelRole).isValid())
+            combo->setItemData(index, combo->itemText(index), LabelRole);
+        const auto label = combo->itemData(index, LabelRole).toString();
+        model->item(index)->setEnabled(supported);
+        combo->setItemText(index, supported ? label : tr("%1 (unavailable here)").arg(label));
+        const QString tip = supported ? QString() : combo == cutsceneScaler
+            ? tr("This video scaler requires OpenGL 4.3. Your selection is saved and uses Spline36 on this device.")
+            : help;
+        setItemHelp(combo, index, tip);
     };
-    for (auto* combo : {ui->cbx3DTextureScalingAlgorithm, ui->cbxWholeScene2DScaleAlgorithm})
+    for (auto* combo : {ui->cbx3DTextureScalingAlgorithm, ui->cbxWholeScene2DScaleAlgorithm, cutsceneScaler})
+    {
+        if (!combo) continue;
         for (int i = 0; i < combo->count(); ++i)
-            if (melonDS::RendererSettings::ScaleAlgorithmRequiresCompute(
-                    melonDS::RendererSettings::GetGLScaleAlgorithm(combo->itemData(i).toInt())))
-                disable(combo, i);
-    disable(textureAlphaCombo, textureAlphaCombo->findData(
-        static_cast<int>(melonDS::RendererSettings::TextureAlpha::NNEDI3)));
-    disable(affineAlphaCombo, affineAlphaCombo->findData(
-        static_cast<int>(melonDS::RendererSettings::AffineAlphaReconstruction::NNEDI3)));
+        {
+            const int value = combo->itemData(i).toInt();
+            const auto algorithm = combo == cutsceneScaler ? melonDS::RendererSettings::CutsceneAlgorithm(value)
+                                                          : melonDS::RendererSettings::GetScaleAlgorithm(value);
+            if (melonDS::RendererSettings::ScaleAlgorithmRequiresCompute(algorithm))
+                available(combo, i, textureCompute);
+        }
+    }
+    if (textureAlphaCombo)
+        available(textureAlphaCombo, textureAlphaCombo->findData(
+            static_cast<int>(melonDS::RendererSettings::TextureAlpha::NNEDI3)), textureCompute);
+    available(affineAlphaCombo, affineAlphaCombo->findData(
+        static_cast<int>(melonDS::RendererSettings::AffineAlphaReconstruction::NNEDI3)), textureCompute);
+}
+
+int VideoSettingsDialog::vulkanScale() const
+{
+    return std::clamp(ui->cbxGLResolution->currentIndex() + 1,
+        1, ui->rb3DVulkan->isChecked() ? RendererBackend::MaxVulkanScale() : 16);
 }
 
 VideoSettingsDialog::~VideoSettingsDialog()
@@ -1190,6 +1337,22 @@ void VideoSettingsDialog::updateWidescreenControls()
     const auto* profile = cart ? melonDS::WideGamePatches::FindCommunity(cart->GetHeader().GameCode,cart->GetHeader().HeaderCRC16) : nullptr;
     // Allow setting a preference before loading a game, but do not offer
     // controls that have no effect for a known unsupported game.
+    QString visibilityHelp = tr("Keeps objects visible at the edges of an expanded view in supported games. "
+        "These experimental fixes may affect game behavior or performance. "
+        "Turning them off also disables wider Pokémon maps. If you use wider maps, save in-game first. "
+        "Reset or reopen the game to apply changes.");
+    if (cart)
+    {
+        const auto rules = melonDS::WideGamePatches::FindRendererRules(cart->GetHeader().GameCode);
+        if (rules.DistantScenery)
+            visibilityHelp += tr(" This cartridge supports expanded visibility and distant scenery.");
+        else if (rules.PaddedBoxTest || melonDS::WideGamePatches::HasFramePatch(cart->GetVisibilityProfile()))
+            visibilityHelp += tr(" A visibility fix is available for this cartridge.");
+        else
+            visibilityHelp += tr(" No visibility fix matches this cartridge.");
+    }
+    setControlHelp(widescreenGameFixes, visibilityHelp);
+
     const bool patchAvailable = !cart || profile;
     widescreenPatchRatio->setEnabled(patchAvailable);
     widescreenPatchCustomControls->setEnabled(!cart || (profile && profile->CustomAspect));
@@ -1256,7 +1419,9 @@ void VideoSettingsDialog::updateWidescreenControls()
     widescreenExtendWindows->setVisible(renderer && advanced);
     widescreenExpandNarrowBorders->setVisible(renderer && advanced);
     widescreenGameFixes->setVisible(renderer && advanced);
-    widescreenGameFixes->setEnabled(enabled);
+    widescreenGameFixes->setEnabled(renderer && enabled);
+    widescreenLoadWiderMaps->setVisible(renderer && advanced);
+    widescreenLoadWiderMaps->setEnabled(widescreenGameFixes->isEnabled() && widescreenGameFixes->isChecked());
     widescreenExtendWindows->setEnabled(renderer && enabled);
     widescreenExpandNarrowBorders->setEnabled(renderer && enabled && widescreenExtendWindows->isChecked());
 }
@@ -1272,6 +1437,7 @@ void VideoSettingsDialog::on_VideoSettingsDialog_accepted()
     emuInstance->getGlobalConfig().SetInt("3D.GL.WidescreenPatchAspectWidth",selected.width()?selected.width():widescreenPatchWidth->value());
     emuInstance->getGlobalConfig().SetInt("3D.GL.WidescreenPatchAspectHeight",selected.height()?selected.height():widescreenPatchHeight->value());
     emuInstance->getGlobalConfig().SetBool("3D.GL.WidescreenGameFixes",widescreenGameFixes->isChecked());
+    emuInstance->getGlobalConfig().SetBool("3D.GL.WidescreenLoadWiderMaps", widescreenLoadWiderMaps->isChecked());
     emuInstance->getGlobalConfig().SetBool("3D.GL.WidescreenCustom", wideChoice == 0);
     emuInstance->getGlobalConfig().SetInt("3D.GL.WidescreenAspectWidth", widescreenAspectWidth->value());
     emuInstance->getGlobalConfig().SetInt("3D.GL.WidescreenAspectHeight", widescreenAspectHeight->value());
@@ -1302,11 +1468,12 @@ void VideoSettingsDialog::on_VideoSettingsDialog_rejected()
         return;
     }
 
-    bool old_gl = UsesGL();
+    const auto previousDisplay = emuInstance->windowDisplay();
 
     auto& cfg = emuInstance->getGlobalConfig();
     cfg.SetInt("3D.Renderer", oldRenderer);
-    cfg.SetBool("Screen.UseGL", oldGLDisplay);
+    cfg.SetBool("3D.Vulkan.HighResolutionCapture", oldVulkanHighResolutionCapture);
+    cfg.SetInt("Screen.DisplayMethod", oldDisplayMethod);
     cfg.SetBool("Screen.VSync", oldVSync);
     cfg.SetInt("Screen.VSyncInterval", oldVSyncInterval);
     cfg.SetBool("3D.Soft.Threaded", oldSoftThreaded);
@@ -1353,6 +1520,7 @@ void VideoSettingsDialog::on_VideoSettingsDialog_rejected()
     cfg.SetBool("3D.GL.WholeScene2DScaleFinalUpscale3DRepresentativeSemantics", oldWholeScene2D.FinalUpscale3DRepresentativeSemantics);
     cfg.SetBool("3D.GL.WholeScene2DScaleFinalUpscale3DSplitSemantics", oldWholeScene2D.FinalUpscale3DSplitSemantics);
     cfg.SetBool("3D.GL.WholeScene2DScaleFinalUpscale3DSharpenSplitCoverage", oldWholeScene2D.FinalUpscale3DSharpenSplitCoverage);
+    cfg.SetBool("3D.GL.WholeScene2DScaleLegacyFilteredCapture", oldWholeScene2D.LegacyFilteredCapture);
     cfg.SetBool("3D.GL.WholeScene2DScaleOverlayLegacyUnderlay", oldWholeScene2D.OverlayLegacyUnderlay);
     cfg.SetBool("3D.GL.WholeScene2DScaleHybridWindowEdgeAssist", oldWholeScene2D.HybridWindowEdgeAssist);
     cfg.SetBool("3D.GL.WholeScene2DScaleHybridTarget2AlphaBlendAssist", oldWholeScene2D.HybridTarget2AlphaBlendAssist);
@@ -1364,6 +1532,8 @@ void VideoSettingsDialog::on_VideoSettingsDialog_rejected()
     cfg.SetInt("3D.GL.HybridAffineSampling", oldAffineSampling);
     cfg.SetBool("3D.GL.HybridNNEDI3PremultipliedRGB", oldNNEDI3PremultipliedRGB);
     cfg.SetBool("3D.GL.WholeScene2DScaleHybridStrictAffineSourceEnhancement", oldWholeScene2D.HybridStrictAffineSourceEnhancement);
+    cfg.SetInt("3D.GL.CutsceneScaler", oldCutsceneScaler);
+    cfg.SetBool("3D.GL.CutsceneTextures", oldCutsceneTextures);
     cfg.SetBool("3D.GL.WholeScene2DScaleHybridStrictAffineConnectedSources", oldWholeScene2D.HybridStrictAffineConnectedSources);
     cfg.SetBool("3D.GL.WholeScene2DScaleHybridStrictAffineOpaqueAssemblies", oldWholeScene2D.HybridStrictAffineOpaqueAssemblies);
     cfg.SetBool("3D.GL.WholeScene2DScaleHybridStrictAffineTopTextBG", oldWholeScene2D.HybridStrictAffineTopTextBG);
@@ -1371,25 +1541,40 @@ void VideoSettingsDialog::on_VideoSettingsDialog_rejected()
     cfg.SetBool("3D.GL.HiresCoordinates", oldHiresCoordinates);
     cfg.SetBool("3D.GL.MSAA", oldGLMSAA);
 
-    emit updateVideoSettings(old_gl != UsesGL());
+    emit updateVideoSettings(previousDisplay != emuInstance->windowDisplay());
 
     closeDlg();
 }
 
 void VideoSettingsDialog::setVsyncControlEnable(bool hasOGL)
 {
-    ui->cbVSync->setEnabled(hasOGL);
-    ui->sbVSyncInterval->setEnabled(hasOGL);
+    const bool nativeVulkan = emuInstance->usesVulkanPresentation();
+    const bool supported = hasOGL || nativeVulkan;
+    ui->cbVSync->setEnabled(supported);
+    ui->sbVSyncInterval->setEnabled(supported && ui->cbVSync->isChecked());
+    ui->label_2->setEnabled(ui->sbVSyncInterval->isEnabled());
 }
 
 void VideoSettingsDialog::applyRecommendedDefaults()
 {
-    if (!computeShadersAvailable && ui->rb3DOpenGL->isEnabled() && !ui->rb3DOpenGL->isChecked())
+    const bool vulkan=ui->rb3DVulkan->isChecked();
+    if (!vulkan && !computeShadersAvailable && ui->rb3DOpenGL->isEnabled() && !ui->rb3DOpenGL->isChecked())
         ui->rb3DOpenGL->click();
     auto& cfg = emuInstance->getGlobalConfig();
+    {
+        const QSignalBlocker blocker(cutsceneScaler);
+        const QSignalBlocker textureBlocker(cutsceneTextures);
+        cutsceneScaler->setCurrentIndex(cutsceneScaler->findData(melonDS::RendererSettings::CutsceneAuto));
+        cfg.SetInt("3D.GL.CutsceneScaler", melonDS::RendererSettings::CutsceneAuto);
+        cutsceneTextures->setChecked(false);
+        cutsceneTextures->setEnabled(true);
+        cfg.SetBool("3D.GL.CutsceneTextures", false);
+    }
     cfg.SetInt("3D.GL.ScaleFactor", 4);
-    cfg.SetBool("3D.GL.BetterPolygons", true);
-    cfg.SetBool("3D.GL.ReadableTextureCache", false);
+    if(!vulkan){
+        cfg.SetBool("3D.GL.BetterPolygons", true);
+        cfg.SetBool("3D.GL.ReadableTextureCache", false);
+    }
     cfg.SetBool("3D.GL.HiresCoordinates", true);
     cfg.SetBool("3D.GL.MSAA", false);
 
@@ -1410,13 +1595,15 @@ void VideoSettingsDialog::applyRecommendedDefaults()
     cfg.SetBool("3D.GL.TextureScalingNativeMipFloor", false);
     cfg.SetBool("3D.GL.TextureScalingSourceMips", false);
 
-    cfg.SetBool("3D.GL.WholeScene2DScale", true);
     const int screenAlgorithm = melonDS::RendererSettings::GetGLScaleAlgorithmIndex(GLScaleAlgorithm::Spline36);
+    cfg.SetBool("3D.GL.WholeScene2DScale", true);
     WriteScaleAlgorithmConfig(cfg, "3D.GL.WholeScene2DScaleAlgorithm", screenAlgorithm, true);
+    cfg.SetInt("3D.GL.WholeScene2DScaleMode", int(WholeScene2DScaleMode::ConservativeHybridUpscale));
+    if (vulkan)
+    {
+        cfg.SetBool("3D.Vulkan.HighResolutionCapture", true);
+    }
     cfg.SetBool("3D.GL.WholeScene2DScaleSourceBoundaryGuard", false);
-    cfg.SetInt("3D.GL.WholeScene2DScaleMode",
-               melonDS::RendererSettings::GetWholeScene2DScaleModeIndex(
-                   WholeScene2DScaleMode::ConservativeHybridUpscale));
     cfg.SetInt("3D.GL.WholeScene2DScaleFragmentationFallback",
                melonDS::RendererSettings::GetWholeScene2DFragmentationFallbackIndex(
                    WholeScene2DFragmentationFallback::Off));
@@ -1433,6 +1620,7 @@ void VideoSettingsDialog::applyRecommendedDefaults()
     cfg.SetBool("3D.GL.WholeScene2DScaleFinalUpscale3DRepresentativeSemantics", false);
     cfg.SetBool("3D.GL.WholeScene2DScaleFinalUpscale3DSplitSemantics", true);
     cfg.SetBool("3D.GL.WholeScene2DScaleFinalUpscale3DSharpenSplitCoverage", false);
+    cfg.SetBool("3D.GL.WholeScene2DScaleLegacyFilteredCapture", false);
     cfg.SetBool("3D.GL.WholeScene2DScaleOverlayLegacyUnderlay", false);
     cfg.SetBool("3D.GL.WholeScene2DScaleHybridWindowEdgeAssist", true);
     cfg.SetBool("3D.GL.WholeScene2DScaleHybridTarget2AlphaBlendAssist", true);
@@ -1464,10 +1652,14 @@ void VideoSettingsDialog::applyRecommendedDefaults()
     setComboIndex(affineAlphaCombo, affineAlphaCombo->findData(5));
     setComboIndex(affineSamplingCombo, affineSamplingCombo->findData(0));
     setComboIndex(ui->cbxGLResolution, 3);
-    setChecked(ui->cbBetterPolygons, true);
-    setChecked(ui->cbReadable3DTextureCache, false);
-    setChecked(ui->cbxComputeHiResCoords, true);
-    setChecked(ui->cbGLMSAA, false);
+    setChecked(ui->cbGLMSAA,false);
+    setChecked(ui->cbxComputeHiResCoords,true);
+    if(!vulkan){
+        setChecked(ui->cbBetterPolygons,true);
+        setChecked(ui->cbReadable3DTextureCache,false);
+    }else{
+        setChecked(ui->cbVulkanHighResolutionCapture,true);
+    }
 
     {
         QSignalBlocker blocker(ui->cbx3DTextureAnisotropy);
@@ -1531,6 +1723,7 @@ void VideoSettingsDialog::applyRecommendedDefaults()
     setChecked(ui->cbWholeScene2DScaleFinalUpscale3DRepresentativeSemantics, false);
     setChecked(ui->cbWholeScene2DScaleFinalUpscale3DSplitSemantics, true);
     setChecked(ui->cbWholeScene2DScaleFinalUpscale3DSharpenSplitCoverage, false);
+    setChecked(ui->cbWholeScene2DScaleLegacyFilteredCapture, false);
     setChecked(ui->cbWholeScene2DScaleOverlayLegacyUnderlay, false);
     setChecked(ui->cbWholeScene2DScaleHybridWindowEdgeAssist, true);
     setChecked(ui->cbWholeScene2DScaleHybridTarget2AlphaBlendAssist, true);
@@ -1559,36 +1752,32 @@ void VideoSettingsDialog::applyRecommendedDefaults()
 
 void VideoSettingsDialog::onChange3DRenderer(int renderer)
 {
-    if (WideMelon::NeedsPresentation() && renderer == renderer3D_Software) return;
-    bool old_gl = UsesGL();
+    if (RendererBackend::RequiresOpenGLView(renderer, WideMelon::CurrentConfiguration()) && !RendererBackend::RequiresOpenGL(renderer)) return;
+    const auto previousDisplay = emuInstance->windowDisplay();
 
     auto& cfg = emuInstance->getGlobalConfig();
     cfg.SetInt("3D.Renderer", renderer);
 
     setEnabled();
 
-    emit updateVideoSettings(old_gl != UsesGL());
+    emit updateVideoSettings(previousDisplay != emuInstance->windowDisplay());
 }
 
-void VideoSettingsDialog::on_cbGLDisplay_stateChanged(int state)
+void VideoSettingsDialog::on_cbxDisplayMethod_currentIndexChanged(int index)
 {
-    bool old_gl = UsesGL();
-
-    auto& cfg = emuInstance->getGlobalConfig();
-    cfg.SetBool("Screen.UseGL", (state != 0));
-
-    setVsyncControlEnable(UsesGL());
-
-    emit updateVideoSettings(old_gl != UsesGL());
+    const auto previousDisplay = emuInstance->windowDisplay();
+    emuInstance->getGlobalConfig().SetInt("Screen.DisplayMethod", index);
+    setEnabled();
+    emit updateVideoSettings(previousDisplay != emuInstance->windowDisplay());
 }
 
 void VideoSettingsDialog::on_cbVSync_stateChanged(int state)
 {
     bool vsync = (state != 0);
-    ui->sbVSyncInterval->setEnabled(vsync);
 
     auto& cfg = emuInstance->getGlobalConfig();
     cfg.SetBool("Screen.VSync", vsync);
+    setVsyncControlEnable(UsesGL());
 
     emit updateVideoSettings(false);
 }
@@ -1783,6 +1972,7 @@ void VideoSettingsDialog::setTextureAlpha(int value)
         QSignalBlocker comboBlock(textureAlphaCombo);
         textureAlphaCombo->setCurrentIndex(textureAlphaCombo->findData(value));
     }
+    setEnabled();
     emit updateVideoSettings(false);
 }
 
@@ -1811,6 +2001,7 @@ void VideoSettingsDialog::on_cb3DTextureScalingSourceMips_stateChanged(int state
 {
     auto& cfg = emuInstance->getGlobalConfig();
     cfg.SetBool("3D.GL.TextureScalingSourceMips", (state != 0));
+    setEnabled();
 
     emit updateVideoSettings(false);
 }
@@ -1856,8 +2047,9 @@ void VideoSettingsDialog::on_cb3DTextureScalingFrequentChangePolicy_stateChanged
 
 void VideoSettingsDialog::on_cbWholeScene2DScale_stateChanged(int state)
 {
+    if (!settingsTabs) return; // Initial population is not a backend edit.
     auto& cfg = emuInstance->getGlobalConfig();
-    cfg.SetBool("3D.GL.WholeScene2DScale", (state != 0));
+    cfg.SetBool("3D.GL.WholeScene2DScale", state != 0);
     setEnabled();
 
     emit updateVideoSettings(false);
@@ -1873,9 +2065,17 @@ void VideoSettingsDialog::on_cbWholeScene2DScaleSourceBoundaryGuard_stateChanged
 
 void VideoSettingsDialog::on_cbxWholeScene2DScaleMode_currentIndexChanged(int idx)
 {
+    if (!settingsTabs) return;
     Q_UNUSED(idx);
     auto& cfg = emuInstance->getGlobalConfig();
-    cfg.SetInt("3D.GL.WholeScene2DScaleMode", ReadWholeScene2DScaleModeCombo(ui->cbxWholeScene2DScaleMode));
+    const int mode = ReadWholeScene2DScaleModeCombo(ui->cbxWholeScene2DScaleMode);
+    if (ui->rb3DVulkan->isChecked() && mode != int(WholeScene2DScaleMode::FinalNativeUpscale) &&
+        !melonDS::RendererSettings::SupportsVulkanHybrid(vulkanScale()))
+    {
+        setEnabled();
+        return;
+    }
+    cfg.SetInt("3D.GL.WholeScene2DScaleMode", mode);
     setEnabled();
 
     emit updateVideoSettings(false);
@@ -1883,6 +2083,7 @@ void VideoSettingsDialog::on_cbxWholeScene2DScaleMode_currentIndexChanged(int id
 
 void VideoSettingsDialog::on_cbxWholeScene2DScaleAlgorithm_currentIndexChanged(int idx)
 {
+    if (!settingsTabs) return;
     Q_UNUSED(idx);
     auto& cfg = emuInstance->getGlobalConfig();
     WriteScaleAlgorithmConfig(cfg, "3D.GL.WholeScene2DScaleAlgorithm",
@@ -1922,6 +2123,7 @@ void VideoSettingsDialog::on_cbWholeScene2DScaleCaptureBacked_stateChanged(int s
 {
     auto& cfg = emuInstance->getGlobalConfig();
     cfg.SetBool("3D.GL.WholeScene2DScaleCaptureBacked", (state != 0));
+    if (settingsTabs) setEnabled();
 
     emit updateVideoSettings(false);
 }
@@ -1982,6 +2184,15 @@ void VideoSettingsDialog::on_cbWholeScene2DScaleFinalUpscale3DSharpenSplitCovera
 {
     auto& cfg = emuInstance->getGlobalConfig();
     cfg.SetBool("3D.GL.WholeScene2DScaleFinalUpscale3DSharpenSplitCoverage", (state != 0));
+
+    setEnabled();
+    emit updateVideoSettings(false);
+}
+
+void VideoSettingsDialog::on_cbWholeScene2DScaleLegacyFilteredCapture_stateChanged(int state)
+{
+    auto& cfg = emuInstance->getGlobalConfig();
+    cfg.SetBool("3D.GL.WholeScene2DScaleLegacyFilteredCapture", (state != 0));
 
     setEnabled();
     emit updateVideoSettings(false);

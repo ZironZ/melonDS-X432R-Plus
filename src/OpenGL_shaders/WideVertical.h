@@ -1,7 +1,8 @@
 // Copyright 2026 ZironZ
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
-static const char* kWideVerticalFS = R"(#version 140
+#include "../WideColorShader.h"
+static const std::string kWideVerticalSource = ::melonDS::WithWideColorRules(R"(#version 140
 uniform sampler2D InputA;
 uniform sampler2D InputB;
 uniform int uHeight;
@@ -24,28 +25,14 @@ layout(std140) uniform ubFinalPassConfig
 smooth in vec3 fTexcoord;
 out vec4 oTopColor;
 out vec4 oBottomColor;
+// SHARED_WIDE_COLOR_RULES
 ivec3 effect(ivec3 c, int mode, int factor)
 {
-    if (mode == 2) c += ((63-c)*factor+8)>>4;
-    if (mode == 3) c -= (c*factor+7)>>4;
-    return c;
+    return WideColorEffect(c,mode,factor);
 }
 ivec4 source(vec4 raw, uint policy, uint backdropPolicy)
 {
-    if (raw.a == 0.0) policy = backdropPolicy;
-    if ((policy & 1u) == 0u) return ivec4(0);
-    uint bg = policy >> 9;
-    ivec3 c = ivec3(raw.rgb*255.0)>>2;
-    if ((policy & 2u) == 0u || raw.a == 0.0)
-        c = ivec3((bg & 31u)*2u, ((bg>>5)&31u)*2u+((bg>>15)&1u), (bg>>9)&62u);
-    if ((policy & (1u << 25)) != 0u)
-    {
-        ivec3 back = ivec3((bg & 31u)*2u, ((bg>>5)&31u)*2u+((bg>>15)&1u), (bg>>9)&62u);
-        int a = (int(raw.a*255.0)>>3)+1;
-        c = (c*a+back*(32-a)+16)>>5;
-    }
-    else c = effect(c, int((policy>>2)&3u), int((policy>>4)&31u));
-    return ivec4((c<<2)|(c>>6), 255);
+    return WideComposeRGBA8(raw,policy,backdropPolicy,1);
 }
 vec4 display(vec4 raw, uint policy, uint backdropPolicy, int engine)
 {
@@ -55,8 +42,7 @@ vec4 display(vec4 raw, uint policy, uint backdropPolicy, int engine)
     else if (uModes[engine] != 0 && (policy & 1u) != 0u)
         c = (uModes[engine] == 3 ? ivec4(raw*255.0) : source(raw,policy,backdropPolicy)).rgb>>2;
     ivec2 m = uPresentation[engine].yz;
-    if (m.x == 1) c += ((63-c)*m.y)>>4;
-    if (m.x == 2) c -= (c*m.y+15)>>4;
+    c=WideMasterBrightness(c,m.x,m.y);
     c = (c<<2)|(c>>6);
     return vec4(vec3(c)/255.0,1);
 }
@@ -98,4 +84,5 @@ void main()
     oTopColor = uDisplays.x ? (swap ? main : sub) : vec4(0,0,0,1);
     oBottomColor = uDisplays.y ? (swap ? sub : main) : vec4(0,0,0,1);
 }
-)";
+)");
+static const char* kWideVerticalFS=kWideVerticalSource.c_str();

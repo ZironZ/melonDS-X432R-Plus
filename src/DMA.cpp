@@ -20,6 +20,8 @@
 #include "NDS.h"
 #include "DSi.h"
 #include "DMA.h"
+#include "MovieDetector.h"
+#include "LCDRouteShadow.h"
 #include "GPU.h"
 #include "GPU3D.h"
 #include "DMA_Timings.h"
@@ -184,6 +186,10 @@ void DMA::Start()
         CurDstAddr = DstAddr;
 
     //printf("ARM%d DMA%d %08X %02X %08X->%08X %d bytes %dbit\n", CPU?7:9, Num, Cnt, StartMode, CurSrcAddr, CurDstAddr, RemCount*((Cnt&0x04000000)?4:2), (Cnt&0x04000000)?32:16);
+
+    if (!CPU && !InProgress && SrcAddrInc == 1 && (DstAddrInc == 1 || DstAddrInc == 3))
+        if (auto* shadow = LCDRouteShadow::Current())
+            shadow->authority.BeginCopy(Num, NDS.GPU, CurSrcAddr, CurDstAddr, RemCount, (Cnt & (1u << 26)) ? 4u : 2u);
 
     IsGXFIFODMA = (CPU == 0 && (CurSrcAddr>>24) == 0x02 && CurDstAddr == 0x04000400 && DstAddrInc == 0);
 
@@ -622,6 +628,9 @@ void DMA::Run9()
         const u32 bytes = count * ((Cnt & (1u << 26)) ? 4u : 2u);
         const u32 source = CurSrcAddr - bytes;
         const u32 destination = CurDstAddr - bytes;
+        if (NDS.GPU.MovieObserver && destination >= 0x06800000 && destination < 0x06880000)
+            NDS.GPU.MovieObserver->CompletedDMA(NDS.GPU, source, destination, bytes);
+        if (auto* shadow = LCDRouteShadow::Current()) shadow->authority.EndCopy(Num, NDS.GPU, source, destination, bytes);
         if ((destination >> 24) == 2 ||
             ((destination >> 24) == 6 && destination < 0x06400000))
             NDS.GPU.GetRenderer().NotifyDMA9Copy(source, destination, bytes);

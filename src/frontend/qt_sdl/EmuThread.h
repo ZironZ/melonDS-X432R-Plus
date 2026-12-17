@@ -124,7 +124,7 @@ public:
     int insertGBAAddon(int type, QString& errorstr);
 
     int saveState(const QString& filename);
-    int loadState(const QString& filename);
+    int loadState(const QString& filename, QString& error);
     int undoStateLoad();
 
     int importSavefile(const QString& filename);
@@ -133,6 +133,8 @@ public:
 
     bool emuIsRunning();
     bool emuIsActive();
+    bool isPreparingGraphics() const { return preparingGraphics.load(); }
+    int getAutoScreenSizing() const { return autoScreenSizing.load(); }
 
     void initContext(int win);
     void deinitContext(int win);
@@ -156,6 +158,7 @@ public:
 signals:
     void windowUpdate();
     void windowTitleChange(QString title);
+    void graphicsPreparationChanged();
 
     void windowEmuStart();
     void windowEmuStop();
@@ -175,6 +178,7 @@ signals:
     void syncVolumeLevel();
 
 private:
+    std::atomic_bool preparingGraphics{false};
     void handleMessages(bool frameReady);
 
     void updateRenderer();
@@ -217,7 +221,7 @@ private:
 
     EmuInstance* emuInstance;
 
-    int autoScreenSizing;
+    std::atomic<int> autoScreenSizing {0};
     float lastPatchAspect = 0.f;
 
     int lastVideoRenderer = -1;
@@ -225,7 +229,6 @@ private:
     double perfCountsSec;
 
     bool useOpenGL;
-    int videoRenderer;
     bool videoSettingsDirty;
 
     std::atomic_bool wholeSceneTimingLogEnabled;

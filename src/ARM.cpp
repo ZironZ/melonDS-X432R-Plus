@@ -22,6 +22,7 @@
 #include "NDS.h"
 #include "DSi.h"
 #include "ARM.h"
+#include "MovieDetector.h"
 #include "ARMInterpreter.h"
 #include "AREngine.h"
 #include "ARMJIT.h"
@@ -614,6 +615,15 @@ void ARMv5::Execute()
         }
     }
 
+#ifdef JIT_ENABLED
+    const auto* hooks = mode == CPUExecuteMode::JIT ? NDS.AREngine.GetThumbHooks(NDS.MainRAMMask) : nullptr;
+#endif
+#ifdef JIT_ENABLED
+    auto* movie = mode == CPUExecuteMode::JIT ? NDS.GPU.MovieObserver : nullptr;
+    // Settings may be enabled after the return block is already compiled.
+    // Periodically inspect warm blocks too while a return site is unknown.
+    const bool discoverMovie = movie && !movie->ReturnSite && (NDS.NumFrames % 61) < 16;
+#endif
     while (NDS.ARM9Timestamp < NDS.ARM9Target)
     {
 #ifdef JIT_ENABLED
@@ -629,8 +639,23 @@ void ARMv5::Execute()
                 return;
             }
 
+            if (hooks && (CPSR & 0x20) && hooks->Contains(instrAddr))
+                NDS.AREngine.OnThumbEntry(instrAddr);
             JitBlockEntry block = NDS.JIT.LookUpBlock(0, FastBlockLookup,
                 instrAddr - FastBlockLookupStart, instrAddr);
+            if (movie && movie->DSMDTileSite && instrAddr < ITCMSize)
+            {
+                const u32 site = instrAddr & (sizeof(ITCM) - 1);
+                const u32 offset = site - movie->DSMDTileSite;
+                if (offset == 0 || offset == 0xa0 || offset == 0x2e4)
+                    movie->ObserveDSMD(NDS.GPU, offset);
+            }
+            if (movie && (movie->WatchRAM || movie->CopyReturn)) {
+                const u32 from = movie->PreviousPC;
+                movie->PreviousPC = instrAddr;
+                if (!block || instrAddr == movie->CopyReturn || instrAddr == movie->ReturnSite || (discoverMovie && !movie->ReturnSite))
+                    movie->ObserveReturn(NDS.GPU, instrAddr, from);
+            }
             if (block)
                 ARM_Dispatch(this, block);
             else

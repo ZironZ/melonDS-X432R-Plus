@@ -33,6 +33,10 @@ struct CommandLineOptions
     std::optional<QString> gbaRomPath;
     std::optional<QString> gbaRomArchivePath;
     std::optional<QString> rendererTestPath;
+#ifdef BUILD_VIDEO_SETTINGS_TESTS
+    bool videoSettingsTest = false;
+    bool vulkanWindowLifecycleTest = false;
+#endif
     bool fullscreen;
     bool boot;
 };

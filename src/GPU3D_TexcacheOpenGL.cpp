@@ -1,4 +1,6 @@
 #include "GPU3D_TexcacheOpenGL.h"
+#include "GPU3D_TextureMipPolicy.h"
+#include "TextureReconstructionRules.h"
 #include "OpenGL_shaders/2DAlphaReplaceFS.h"
 #include "OpenGL_shaders/2DMidpointAlphaFS.h"
 #include "OpenGL_shaders/3DAlphaAwareMipFS.h"
@@ -45,35 +47,14 @@ extern const char* k2DXBRZ_FreescaleFS;
 
 namespace
 {
-int MipmapLevelCount(u32 width, u32 height, u32 minDimension)
+int MipmapLevelCount(u32 width,u32 height,u32 minimum)
 {
-    int levels = 1;
-    u32 levelWidth = width;
-    u32 levelHeight = height;
-    while (levelWidth > 1 || levelHeight > 1)
-    {
-        u32 nextWidth = std::max<u32>(1, levelWidth >> 1);
-        u32 nextHeight = std::max<u32>(1, levelHeight >> 1);
-        if (minDimension > 1 && (nextWidth < minDimension || nextHeight < minDimension))
-            break;
-
-        levelWidth = nextWidth;
-        levelHeight = nextHeight;
-        levels++;
-    }
-    return levels;
+    return TextureMipmapLevelCount(width,height,minimum);
 }
 
 int NativeLimitedMipmapLevelCount(u32 width, u32 height, u32 scaleFactor, u32 minDimension)
 {
-    int levels = MipmapLevelCount(width, height, minDimension);
-    int nativeScaleLevels = 1;
-    while (scaleFactor > 1)
-    {
-        scaleFactor >>= 1;
-        nativeScaleLevels++;
-    }
-    return std::min(levels, nativeScaleLevels);
+    return TextureNativeMipmapLevelCount(width,height,scaleFactor,minDimension);
 }
 
 bool IsPowerOfTwo(u32 value)
@@ -339,13 +320,13 @@ GLuint TexcacheOpenGLLoader::GenerateTexture(u32 width, u32 height, u32 layers, 
     return texarray;
 }
 
-void TexcacheOpenGLLoader::UploadTexture(GLuint handle, u32 width, u32 height, u32 layer, void* data)
+void TexcacheOpenGLLoader::UploadTexture(GLuint handle, u32 width, u32 height, u32 layer, const void* data)
 {
     UploadTextureLevel(handle, width, height, layer, 0, data);
     QueueMipmapGeneration(handle);
 }
 
-void TexcacheOpenGLLoader::UploadTextureLevel(GLuint handle, u32 width, u32 height, u32 layer, u32 level, void* data)
+void TexcacheOpenGLLoader::UploadTextureLevel(GLuint handle, u32 width, u32 height, u32 layer, u32 level, const void* data)
 {
     glBindTexture(GL_TEXTURE_2D_ARRAY, handle);
     glTexSubImage3D(GL_TEXTURE_2D_ARRAY,
@@ -431,134 +412,76 @@ std::string TexcacheOpenGLLoader::BuildTexcacheRepackShaderSource(bool filterabl
     return source;
 }
 
-bool TexcacheOpenGLLoader::EnsureArtCNNPrograms()
+bool TexcacheOpenGLLoader::ScaleProgram::Ensure(const char* name, const char* fragment, const char* secondSampler)
 {
-    if (ArtCNNProgramsReady)
-        return true;
-    if (ArtCNNProgramsFailed)
+    if (Id) return true;
+    if (Failed) return false;
+    if (!OpenGL::CompileVertexFragmentProgram(Id, k2DFullscreenPassVS, fragment, name,
+            {{"vPosition", 0}}, {{"oColor", 0}}))
+    {
+        Failed = true;
+        return false;
+    }
+    glUseProgram(Id);
+    glUniform1i(glGetUniformLocation(Id, "Source"), 0);
+    if (secondSampler)
+        glUniform1i(glGetUniformLocation(Id, secondSampler), 1);
+    return true;
+}
+
+bool TexcacheOpenGLLoader::EnsureScalePrograms()
+{
+    using RGB = RendererSettings::GLScaleAlgorithm;
+    using TA = RendererSettings::TextureAlpha;
+
+    // NNEDI3 resolves through Spline36. The other neural paths also use
+    // Spline36 for chroma. Direct RGBA output needs no cache repack.
+    const bool separateAlpha = !TextureReconstruction::ColorSuppliesAlpha(ScaleAlgorithm, Alpha);
+    if ((ScaleAlgorithm != RGB::XBRZ || Alpha == TA::Spline36 || Alpha == TA::NNEDI3) &&
+        !Spline36Shader.Ensure("3DSpline36Shader", k2DSpline36FS))
+        return false;
+    if ((ScaleAlgorithm == RGB::XBRZ || Alpha == TA::XBRZ) &&
+        (!XBRZPreprocessShader.Ensure("3DXBRZPreprocessShader", k2DXBRZ_PreprocessFS) ||
+         !XBRZFreescaleShader.Ensure("3DXBRZFreescaleShader", k2DXBRZ_FreescaleFS, "InfoTex")))
         return false;
 
-    if (!OpenGL::CompileVertexFragmentProgram(RGBAToYUVAShader,
-            k2DFullscreenPassVS, k2DRGBAToYUVAFS,
-            "3DRGBAToYUVAShader",
-            {{"vPosition", 0}},
-            {{"oColor", 0}}))
-        goto fail;
+    const bool cunny = RendererSettings::IsGLCuNNyAlgorithm(ScaleAlgorithm);
+    const bool directRGB = cunny && kCuNNyModels[CuNNyModelIndex()].RGB;
+    if (cunny || RendererSettings::IsGLArtCNNAlgorithm(ScaleAlgorithm))
+    {
+        if (!RGBAToYUVAShader.Ensure("3DRGBAToYUVAShader", k2DRGBAToYUVAFS))
+            return false;
+        if (!directRGB && !ArtCNNYUVAToRGBA2xShader.Id)
+        {
+            if (!ArtCNNYUVAToRGBA2xShader.Ensure("3DArtCNNYUVAToRGBA2xShader", k2DArtCNN_YUVAToRGBA2xFS, "artcnn_luma"))
+                return false;
+            glUniform1i(glGetUniformLocation(ArtCNNYUVAToRGBA2xShader.Id, "AlphaSource"), 2);
+        }
+    }
+    if ((directRGB || (separateAlpha && Alpha != TA::Bilinear)) &&
+        !AlphaReplaceShader.Ensure("3DAlphaReplaceShader", k2DAlphaReplaceFS, "AlphaSource"))
+        return false;
+    return !separateAlpha || Alpha != TA::Bilinear ||
+           MidpointAlphaShader.Ensure("3DMidpointAlphaShader", k2DMidpointAlphaFS, "AlphaSource");
+}
 
-    if (!OpenGL::CompileVertexFragmentProgram(ArtCNNRepackShader,
-            k2DFullscreenPassVS, BuildTexcacheRepackShaderSource(false),
-            "3DArtCNNRepackShader",
-            {{"vPosition", 0}},
-            {{"oColor", 0}}))
-        goto fail;
-
-    if (!OpenGL::CompileVertexFragmentProgram(ArtCNNRepackFilterableShader,
-            k2DFullscreenPassVS, BuildTexcacheRepackShaderSource(true),
-            "3DArtCNNRepackFilterableShader",
-            {{"vPosition", 0}},
-            {{"oColor", 0}}))
-        goto fail;
-
-    if (!OpenGL::CompileVertexFragmentProgram(Spline36Shader,
-            k2DFullscreenPassVS, k2DSpline36FS,
-            "3DSpline36Shader",
-            {{"vPosition", 0}},
-            {{"oColor", 0}}))
-        goto fail;
-
-    if (!OpenGL::CompileVertexFragmentProgram(ArtCNNYUVAToRGBA2xShader,
-            k2DFullscreenPassVS, k2DArtCNN_YUVAToRGBA2xFS,
-            "3DArtCNNYUVAToRGBA2xShader",
-            {{"vPosition", 0}},
-            {{"oColor", 0}}))
-        goto fail;
-
-    if (!OpenGL::CompileVertexFragmentProgram(AlphaReplaceShader,
-            k2DFullscreenPassVS, k2DAlphaReplaceFS,
-            "3DAlphaReplaceShader",
-            {{"vPosition", 0}},
-            {{"oColor", 0}}))
-        goto fail;
-
-    if (!OpenGL::CompileVertexFragmentProgram(MidpointAlphaShader,
-            k2DFullscreenPassVS, k2DMidpointAlphaFS,
-            "3DMidpointAlphaShader",
-            {{"vPosition", 0}},
-            {{"oColor", 0}}))
-        goto fail;
-
-    if (!OpenGL::CompileVertexFragmentProgram(AlphaAwareMipShader,
-            k2DFullscreenPassVS, k3DAlphaAwareMipFS,
-            "3DAlphaAwareMipShader",
-            {{"vPosition", 0}},
-            {{"oColor", 0}}))
-        goto fail;
-
-    if (!OpenGL::CompileVertexFragmentProgram(XBRZPreprocessShader,
-            k2DFullscreenPassVS, k2DXBRZ_PreprocessFS,
-            "3DXBRZPreprocessShader",
-            {{"vPosition", 0}},
-            {{"oColor", 0}}))
-        goto fail;
-
-    if (!OpenGL::CompileVertexFragmentProgram(XBRZFreescaleShader,
-            k2DFullscreenPassVS, k2DXBRZ_FreescaleFS,
-            "3DXBRZFreescaleShader",
-            {{"vPosition", 0}},
-            {{"oColor", 0}}))
-        goto fail;
-
-    glUseProgram(RGBAToYUVAShader);
-    glUniform1i(glGetUniformLocation(RGBAToYUVAShader, "Source"), 0);
-
-    glUseProgram(ArtCNNRepackShader);
-    glUniform1i(glGetUniformLocation(ArtCNNRepackShader, "Source"), 0);
-    glUseProgram(ArtCNNRepackFilterableShader);
-    glUniform1i(glGetUniformLocation(ArtCNNRepackFilterableShader, "Source"), 0);
-
-    glUseProgram(Spline36Shader);
-    glUniform1i(glGetUniformLocation(Spline36Shader, "Source"), 0);
-
-    glUseProgram(ArtCNNYUVAToRGBA2xShader);
-    glUniform1i(glGetUniformLocation(ArtCNNYUVAToRGBA2xShader, "Source"), 0);
-    glUniform1i(glGetUniformLocation(ArtCNNYUVAToRGBA2xShader, "artcnn_luma"), 1);
-    glUniform1i(glGetUniformLocation(ArtCNNYUVAToRGBA2xShader, "AlphaSource"), 2);
-    glUniform1i(glGetUniformLocation(ArtCNNYUVAToRGBA2xShader, "uUseAlphaSource"), 0);
-
-    glUseProgram(AlphaReplaceShader);
-    glUniform1i(glGetUniformLocation(AlphaReplaceShader, "Source"), 0);
-    glUniform1i(glGetUniformLocation(AlphaReplaceShader, "AlphaSource"), 1);
-
-    glUseProgram(MidpointAlphaShader);
-    glUniform1i(glGetUniformLocation(MidpointAlphaShader, "Source"), 0);
-    glUniform1i(glGetUniformLocation(MidpointAlphaShader, "AlphaSource"), 1);
-
-    glUseProgram(AlphaAwareMipShader);
-    glUniform1i(glGetUniformLocation(AlphaAwareMipShader, "Source"), 0);
-
-    glUseProgram(XBRZPreprocessShader);
-    glUniform1i(glGetUniformLocation(XBRZPreprocessShader, "Source"), 0);
-
-    glUseProgram(XBRZFreescaleShader);
-    glUniform1i(glGetUniformLocation(XBRZFreescaleShader, "Source"), 0);
-    glUniform1i(glGetUniformLocation(XBRZFreescaleShader, "InfoTex"), 1);
-
-    ArtCNNProgramsReady = true;
-    return true;
-
-fail:
-    ArtCNNProgramsFailed = true;
-    return false;
+bool TexcacheOpenGLLoader::EnsureRepackProgram()
+{
+    auto& program = FilterableSampling ? ArtCNNRepackFilterableShader : ArtCNNRepackShader;
+    if (program.Id || program.Failed) return program.Id != 0;
+    const auto source = BuildTexcacheRepackShaderSource(FilterableSampling);
+    return program.Ensure(FilterableSampling ? "3DArtCNNRepackFilterableShader" : "3DArtCNNRepackShader",
+                          source.c_str());
 }
 
 bool TexcacheOpenGLLoader::EnsureArtCNNComputePrograms()
 {
-    if (ArtCNNComputeProgramsReady)
+    const int model = ArtCNNModelIndex();
+    if (ArtCNNComputeProgramsReady[model])
         return true;
-    if (ArtCNNComputeProgramsFailed)
+    if (ArtCNNComputeProgramsFailed[model])
         return false;
 
-    for (int model = 0; model < RendererSettings::GLArtCNNModelCount; model++)
     {
         for (int pass = 0; pass < 7; pass++)
         {
@@ -580,11 +503,11 @@ bool TexcacheOpenGLLoader::EnsureArtCNNComputePrograms()
         SetArtCNNComputeProgramDefaults(ArtCNNDepthToSpaceShaders[model]);
     }
 
-    ArtCNNComputeProgramsReady = true;
+    ArtCNNComputeProgramsReady[model] = true;
     return true;
 
 fail:
-    ArtCNNComputeProgramsFailed = true;
+    ArtCNNComputeProgramsFailed[model] = true;
     return false;
 }
 
@@ -717,33 +640,120 @@ static void DeleteProgramIfNeeded(GLuint& program)
     }
 }
 
-static GLuint CreateArtCNNTexture(GLenum internalFormat, int width, int height)
+bool TexcacheOpenGLLoader::EnsureScratch(GLuint& texture, GLenum format, u32 width, u32 height)
 {
-    GLuint tex = 0;
-    glGenTextures(1, &tex);
-    glBindTexture(GL_TEXTURE_2D, tex);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-
-    GLenum format = internalFormat == GL_RGBA8 ? GL_RGBA : GL_RGBA;
-    GLenum type = internalFormat == GL_RGBA8 ? GL_UNSIGNED_BYTE : GL_HALF_FLOAT;
-    glTexImage2D(GL_TEXTURE_2D, 0, internalFormat, width, height, 0, format, type, nullptr);
-    return tex;
+    if (texture) return true;
+    glGenTextures(1, &texture);
+    if (texture)
+    {
+        glBindTexture(GL_TEXTURE_2D, texture);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexImage2D(GL_TEXTURE_2D, 0, format, width, height, 0, GL_RGBA,
+                     format == GL_RGBA8 ? GL_UNSIGNED_BYTE : GL_HALF_FLOAT, nullptr);
+        GLint allocated = 0;
+        glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &allocated);
+        if (allocated > 0)
+        {
+            Work.Bytes += u64(width) * height * (format == GL_RGBA8 ? 4 : 8);
+            ScratchStats.ActiveBytes = Work.Bytes;
+            ScratchStats.PeakBytes = std::max(ScratchStats.PeakBytes, Work.Bytes + ScratchStats.IdleBytes);
+            ++ScratchStats.Created;
+            return true;
+        }
+        DeleteTextureIfNeeded(texture);
+    }
+    ++ScratchStats.Failed;
+    // Give the live request priority over retained workspaces. One retry
+    // only, since the idle list is empty on re-entry.
+    if (Idle.empty()) return false;
+    for (auto& set : Idle) DestroyWorkspace(set);
+    Idle.clear();
+    ScratchStats.IdleBytes = 0;
+    return EnsureScratch(texture, format, width, height);
 }
 
-static void ResizeArtCNNTexture(GLuint tex, GLenum internalFormat, int width, int height)
+void TexcacheOpenGLLoader::DestroyWorkspace(ScaleWorkspace& set)
 {
-    glBindTexture(GL_TEXTURE_2D, tex);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    const GLuint textures[] = {
+        set.Source, set.YUV, set.Conv0, set.Conv1, set.Conv2, set.Packed,
+        set.Vertical, set.Vertical4x, set.Luma2x, set.Luma4x, set.YUVA2x, set.RGBA2x,
+        set.AlphaOutput, set.ColorOutput, set.Output, set.XBRZInfo, set.CuNNy[0], set.CuNNy[1]
+    };
+    glDeleteTextures(std::size(textures), textures);
+    glDeleteTextures(set.Mips.size(), set.Mips.data());
+    set = {};
+    ++ScratchStats.Released;
+}
 
-    GLenum format = internalFormat == GL_RGBA8 ? GL_RGBA : GL_RGBA;
-    GLenum type = internalFormat == GL_RGBA8 ? GL_UNSIGNED_BYTE : GL_HALF_FLOAT;
-    glTexImage2D(GL_TEXTURE_2D, 0, internalFormat, width, height, 0, format, type, nullptr);
+void TexcacheOpenGLLoader::ReleaseWorkspaces()
+{
+    if (Work.Bytes) DestroyWorkspace(Work);
+    for (auto& set : Idle) DestroyWorkspace(set);
+    Idle.clear();
+    ScratchStats.ActiveBytes = ScratchStats.IdleBytes = 0;
+    // A framebuffer attachment may otherwise keep deleted storage alive.
+    if (ArtCNNOutputFB) glDeleteFramebuffers(1, &ArtCNNOutputFB);
+    ArtCNNOutputFB = 0;
+}
+
+void TexcacheOpenGLLoader::AdvanceWorkspaceFrame()
+{
+    constexpr u64 MaxIdleFrames = 120;
+    ++ScratchFrame;
+    if (Work.Bytes && ScratchFrame - Work.LastUse >= MaxIdleFrames)
+        ReleaseWorkspaces();
+    while (!Idle.empty() && ScratchFrame - Idle.front().LastUse >= MaxIdleFrames)
+    {
+        ScratchStats.IdleBytes -= Idle.front().Bytes;
+        DestroyWorkspace(Idle.front());
+        Idle.erase(Idle.begin());
+    }
+}
+
+void TexcacheOpenGLLoader::SelectWorkspace(u32 width, u32 height, u32 scale)
+{
+    // Only the owning GL command stream consumes this scratch. Every pass
+    // rewrites its input region before use, including hits in the idle list.
+    constexpr u64 IdleBudget = 4 * 1024 * 1024;
+    const auto matches = [&](const ScaleWorkspace& set) {
+        return set.Width == width && set.Height == height && set.Scale == scale;
+    };
+    if (!matches(Work))
+    {
+        ScaleWorkspace next{};
+        const auto found = std::find_if(Idle.begin(), Idle.end(), matches);
+        if (found != Idle.end())
+        {
+            next = *found;
+            ScratchStats.IdleBytes -= next.Bytes;
+            Idle.erase(found);
+            ++ScratchStats.Reused;
+        }
+        // Standalone loaders (e.g. movie surfaces) have no frame clock.
+        // Keep only the active set there.
+        if (Work.Bytes > IdleBudget || !ScratchFrame)
+            DestroyWorkspace(Work);
+        else if (Work.Bytes)
+        {
+            while (Idle.size() >= 16 || ScratchStats.IdleBytes + Work.Bytes > IdleBudget)
+            {
+                ScratchStats.IdleBytes -= Idle.front().Bytes;
+                DestroyWorkspace(Idle.front());
+                Idle.erase(Idle.begin());
+            }
+            ScratchStats.IdleBytes += Work.Bytes;
+            Idle.push_back(Work);
+        }
+        Work = next;
+        Work.Width = width;
+        Work.Height = height;
+        Work.Scale = scale;
+        ScratchStats.ActiveBytes = Work.Bytes;
+    }
+    Work.LastUse = ScratchFrame;
 }
 
 static bool IsColorAttachmentEnum(GLint buffer)
@@ -751,112 +761,51 @@ static bool IsColorAttachmentEnum(GLint buffer)
     return buffer >= GL_COLOR_ATTACHMENT0 && buffer <= GL_COLOR_ATTACHMENT31;
 }
 
-bool TexcacheOpenGLLoader::EnsureArtCNNTextures(u32 width, u32 height, u32 scaleFactor)
+bool TexcacheOpenGLLoader::EnsureArtCNNTextures(u32 width, u32 height, u32 scale)
 {
-    if (ArtCNNWidth == width && ArtCNNHeight == height && ArtCNNScaleFactor == scaleFactor &&
-        ArtCNNSourceTex != 0)
-        return true;
+    using Algorithm = RendererSettings::GLScaleAlgorithm;
+    using TA = RendererSettings::TextureAlpha;
+    SelectWorkspace(width, height, scale);
+    const auto rgba = [&](GLuint& texture, u32 factor) {
+        return EnsureScratch(texture, GL_RGBA8, width * factor, height * factor);
+    };
+    const auto half = [&](GLuint& texture, u32 x, u32 y) {
+        return EnsureScratch(texture, GL_RGBA16F, width * x, height * y);
+    };
 
-    DeleteTextureIfNeeded(ArtCNNSourceTex);
-    DeleteTextureIfNeeded(ArtCNNYUVTex);
-    DeleteTextureIfNeeded(ArtCNNConv0Tex);
-    DeleteTextureIfNeeded(ArtCNNConvWorkTex[0]);
-    DeleteTextureIfNeeded(ArtCNNConvWorkTex[1]);
-    DeleteTextureIfNeeded(ArtCNNPackedTex);
-    DeleteTextureIfNeeded(NNEDI3VerticalTex);
-    DeleteTextureIfNeeded(NNEDI3Vertical4xTex);
-    DeleteTextureIfNeeded(ArtCNNLuma2xTex);
-    DeleteTextureIfNeeded(NNEDI3Luma4xTex);
-    DeleteTextureIfNeeded(ArtCNNYUVA2xTex);
-    DeleteTextureIfNeeded(ArtCNNRGBA2xTex);
-    DeleteTextureIfNeeded(ArtCNNAlphaXBRZOutputTex);
-    DeleteTextureIfNeeded(ArtCNNOutputWorkTex);
-    DeleteTextureIfNeeded(ArtCNNOutputTex);
-    DeleteTextureIfNeeded(XBRZInfoTex);
-
-    u32 width2x = width * 2;
-    u32 height2x = height * 2;
-    u32 width4x = width * 4;
-    u32 height4x = height * 4;
-    u32 outputWidth = width * scaleFactor;
-    u32 outputHeight = height * scaleFactor;
-
-    ArtCNNSourceTex = CreateArtCNNTexture(GL_RGBA8, width, height);
-    ArtCNNYUVTex = CreateArtCNNTexture(GL_RGBA16F, width, height);
-    ArtCNNConv0Tex = CreateArtCNNTexture(GL_RGBA16F, width2x, height2x);
-    ArtCNNConvWorkTex[0] = CreateArtCNNTexture(GL_RGBA16F, width2x, height2x);
-    ArtCNNConvWorkTex[1] = CreateArtCNNTexture(GL_RGBA16F, width2x, height2x);
-    ArtCNNPackedTex = CreateArtCNNTexture(GL_RGBA16F, width, height);
-    NNEDI3VerticalTex = CreateArtCNNTexture(GL_RGBA16F, width, height2x);
-    NNEDI3Vertical4xTex = CreateArtCNNTexture(GL_RGBA16F, width2x, height4x);
-    ArtCNNLuma2xTex = CreateArtCNNTexture(GL_RGBA16F, width2x, height2x);
-    NNEDI3Luma4xTex = CreateArtCNNTexture(GL_RGBA16F, width4x, height4x);
-    ArtCNNYUVA2xTex = CreateArtCNNTexture(GL_RGBA16F, width2x, height2x);
-    ArtCNNRGBA2xTex = CreateArtCNNTexture(GL_RGBA8, width2x, height2x);
-    ArtCNNAlphaXBRZOutputTex = CreateArtCNNTexture(GL_RGBA8, outputWidth, outputHeight);
-    ArtCNNOutputWorkTex = CreateArtCNNTexture(GL_RGBA8, outputWidth, outputHeight);
-    ArtCNNOutputTex = CreateArtCNNTexture(GL_RGBA8, outputWidth, outputHeight);
-    XBRZInfoTex = CreateArtCNNTexture(GL_RGBA8, width, height);
-
-    ArtCNNWidth = width;
-    ArtCNNHeight = height;
-    ArtCNNScaleFactor = scaleFactor;
-    return true;
-}
-
-bool TexcacheOpenGLLoader::EnsureCuNNyWorkTexture(int index, u32 width, u32 height)
-{
-    if (index < 0 || index >= 2)
+    if (!rgba(Work.Source, 1) || !rgba(Work.Output, scale)) return false;
+    if (!TextureReconstruction::ColorSuppliesAlpha(ScaleAlgorithm, Alpha))
+    {
+        if (!rgba(Work.ColorOutput, scale)) return false;
+        if (Alpha != TA::Bilinear && !rgba(Work.AlphaOutput, scale)) return false;
+    }
+    if ((ScaleAlgorithm == Algorithm::XBRZ || Alpha == TA::XBRZ) && !rgba(Work.XBRZInfo, 1))
         return false;
-
-    if (CuNNyWorkTex[index] == 0)
+    if (RendererSettings::IsGLNNEDI3Algorithm(ScaleAlgorithm) || Alpha == TA::NNEDI3)
     {
-        CuNNyWorkTex[index] = CreateArtCNNTexture(GL_RGBA16F, width, height);
-        CuNNyWorkTexWidth[index] = width;
-        CuNNyWorkTexHeight[index] = height;
-        return CuNNyWorkTex[index] != 0;
+        if (!half(Work.Vertical, 1, 2) || !half(Work.Luma2x, 2, 2)) return false;
+        if (scale >= 4 && (!half(Work.Vertical4x, 2, 4) || !half(Work.Luma4x, 4, 4))) return false;
     }
-
-    if (CuNNyWorkTexWidth[index] != width || CuNNyWorkTexHeight[index] != height)
+    if (RendererSettings::IsGLArtCNNAlgorithm(ScaleAlgorithm) ||
+        RendererSettings::IsGLCuNNyAlgorithm(ScaleAlgorithm))
     {
-        ResizeArtCNNTexture(CuNNyWorkTex[index], GL_RGBA16F, width, height);
-        CuNNyWorkTexWidth[index] = width;
-        CuNNyWorkTexHeight[index] = height;
+        if (!half(Work.YUV, 1, 1) || !half(Work.YUVA2x, 2, 2) ||
+            !half(Work.Luma2x, 2, 2) || (scale > 2 && !rgba(Work.RGBA2x, 2))) return false;
+        if (RendererSettings::IsGLCuNNyAlgorithm(ScaleAlgorithm))
+        {
+            const auto& model = kCuNNyModels[CuNNyModelIndex()];
+            return half(Work.CuNNy[0], model.WorkScaleX, model.WorkScaleY) &&
+                   half(Work.CuNNy[1], model.WorkScaleX, model.WorkScaleY);
+        }
+        return half(Work.Conv0, 2, 2) && half(Work.Conv1, 2, 2) &&
+               half(Work.Conv2, 2, 2) && half(Work.Packed, 1, 1);
     }
-
     return true;
 }
 
 void TexcacheOpenGLLoader::DeleteArtCNNResources()
 {
-    DeleteTextureIfNeeded(ArtCNNSourceTex);
-    DeleteTextureIfNeeded(ArtCNNYUVTex);
-    DeleteTextureIfNeeded(ArtCNNConv0Tex);
-    DeleteTextureIfNeeded(ArtCNNConvWorkTex[0]);
-    DeleteTextureIfNeeded(ArtCNNConvWorkTex[1]);
-    DeleteTextureIfNeeded(ArtCNNPackedTex);
-    DeleteTextureIfNeeded(NNEDI3VerticalTex);
-    DeleteTextureIfNeeded(NNEDI3Vertical4xTex);
-    DeleteTextureIfNeeded(ArtCNNLuma2xTex);
-    DeleteTextureIfNeeded(NNEDI3Luma4xTex);
-    DeleteTextureIfNeeded(ArtCNNYUVA2xTex);
-    DeleteTextureIfNeeded(ArtCNNRGBA2xTex);
-    DeleteTextureIfNeeded(ArtCNNAlphaXBRZOutputTex);
-    DeleteTextureIfNeeded(ArtCNNOutputWorkTex);
-    DeleteTextureIfNeeded(ArtCNNOutputTex);
-    DeleteTextureIfNeeded(XBRZInfoTex);
-    DeleteTextureIfNeeded(CuNNyWorkTex[0]);
-    DeleteTextureIfNeeded(CuNNyWorkTex[1]);
-    CuNNyWorkTexWidth[0] = 0;
-    CuNNyWorkTexWidth[1] = 0;
-    CuNNyWorkTexHeight[0] = 0;
-    CuNNyWorkTexHeight[1] = 0;
-
-    if (ArtCNNOutputFB != 0)
-    {
-        glDeleteFramebuffers(1, &ArtCNNOutputFB);
-        ArtCNNOutputFB = 0;
-    }
+    ReleaseWorkspaces();
     if (FullscreenPassVAO != 0)
     {
         glDeleteVertexArrays(1, &FullscreenPassVAO);
@@ -868,66 +817,18 @@ void TexcacheOpenGLLoader::DeleteArtCNNResources()
         FullscreenPassVBO = 0;
     }
 
-    std::array<GLuint*, 4 + RendererSettings::GLArtCNNModelCount * 8> shaders = {
-        &RGBAToYUVAShader,
-        &ArtCNNConvShaders[0][0],
-        &ArtCNNConvShaders[0][1],
-        &ArtCNNConvShaders[0][2],
-        &ArtCNNConvShaders[0][3],
-        &ArtCNNConvShaders[0][4],
-        &ArtCNNConvShaders[0][5],
-        &ArtCNNConvShaders[0][6],
-        &ArtCNNDepthToSpaceShaders[0],
-        &ArtCNNConvShaders[1][0],
-        &ArtCNNConvShaders[1][1],
-        &ArtCNNConvShaders[1][2],
-        &ArtCNNConvShaders[1][3],
-        &ArtCNNConvShaders[1][4],
-        &ArtCNNConvShaders[1][5],
-        &ArtCNNConvShaders[1][6],
-        &ArtCNNDepthToSpaceShaders[1],
-        &Spline36Shader,
-        &XBRZPreprocessShader,
-        &XBRZFreescaleShader,
-    };
-    for (GLuint* shader : shaders)
+    for (auto* program : {&RGBAToYUVAShader, &ArtCNNRepackShader, &ArtCNNRepackFilterableShader,
+                          &Spline36Shader, &ArtCNNYUVAToRGBA2xShader, &AlphaReplaceShader,
+                          &MidpointAlphaShader, &AlphaAwareMipShader, &XBRZPreprocessShader, &XBRZFreescaleShader})
     {
-        if (*shader != 0)
-        {
-            glDeleteProgram(*shader);
-            *shader = 0;
-        }
+        DeleteProgramIfNeeded(program->Id);
+        program->Failed = false;
     }
-    if (ArtCNNYUVAToRGBA2xShader != 0)
-    {
-        glDeleteProgram(ArtCNNYUVAToRGBA2xShader);
-        ArtCNNYUVAToRGBA2xShader = 0;
-    }
-    if (AlphaReplaceShader != 0)
-    {
-        glDeleteProgram(AlphaReplaceShader);
-        AlphaReplaceShader = 0;
-    }
-    if (MidpointAlphaShader != 0)
-    {
-        glDeleteProgram(MidpointAlphaShader);
-        MidpointAlphaShader = 0;
-    }
-    if (AlphaAwareMipShader != 0)
-    {
-        glDeleteProgram(AlphaAwareMipShader);
-        AlphaAwareMipShader = 0;
-    }
-    if (ArtCNNRepackShader != 0)
-    {
-        glDeleteProgram(ArtCNNRepackShader);
-        ArtCNNRepackShader = 0;
-    }
-    if (ArtCNNRepackFilterableShader != 0)
-    {
-        glDeleteProgram(ArtCNNRepackFilterableShader);
-        ArtCNNRepackFilterableShader = 0;
-    }
+    for (auto& model : ArtCNNConvShaders)
+        for (auto& shader : model)
+            DeleteProgramIfNeeded(shader);
+    for (auto& shader : ArtCNNDepthToSpaceShaders)
+        DeleteProgramIfNeeded(shader);
 
     for (int model = 0; model < RendererSettings::GLCuNNyModelCount; model++)
     {
@@ -939,17 +840,12 @@ void TexcacheOpenGLLoader::DeleteArtCNNResources()
     DeleteProgramIfNeeded(NNEDI3VerticalComputeShader);
     DeleteProgramIfNeeded(NNEDI3HorizontalComputeShader);
 
-    ArtCNNProgramsReady = false;
-    ArtCNNProgramsFailed = false;
-    ArtCNNComputeProgramsReady = false;
-    ArtCNNComputeProgramsFailed = false;
+    ArtCNNComputeProgramsReady.fill(false);
+    ArtCNNComputeProgramsFailed.fill(false);
     NNEDI3ComputeProgramsReady = false;
     NNEDI3ComputeProgramsFailed = false;
     CuNNyProgramsReady = false;
     CuNNyProgramsFailed = false;
-    ArtCNNWidth = 0;
-    ArtCNNHeight = 0;
-    ArtCNNScaleFactor = 0;
 }
 
 void TexcacheOpenGLLoader::RenderFullscreenPass(GLuint shader, GLuint outputTex, int width, int height, GLuint source0, GLuint source1,
@@ -991,33 +887,33 @@ void TexcacheOpenGLLoader::RenderFullscreenPass(GLuint shader, GLuint outputTex,
 void TexcacheOpenGLLoader::RenderSpline36(GLuint sourceTex, GLuint targetTex, int width, int height, float sourceShiftX, float sourceShiftY,
                                          bool boundedAlpha, bool bilinearAlpha)
 {
-    glUseProgram(Spline36Shader);
-    SetUniform1iIfPresent(Spline36Shader, "uBoundedCoverageAlpha", boundedAlpha);
-    SetUniform1iIfPresent(Spline36Shader, "uBilinearAlpha", bilinearAlpha);
-    GLint sourceShiftLoc = glGetUniformLocation(Spline36Shader, "uSourceShift");
+    glUseProgram(Spline36Shader.Id);
+    SetUniform1iIfPresent(Spline36Shader.Id, "uBoundedCoverageAlpha", boundedAlpha);
+    SetUniform1iIfPresent(Spline36Shader.Id, "uBilinearAlpha", bilinearAlpha);
+    GLint sourceShiftLoc = glGetUniformLocation(Spline36Shader.Id, "uSourceShift");
     if (sourceShiftLoc >= 0)
         glUniform2f(sourceShiftLoc, sourceShiftX, sourceShiftY);
 
-    RenderFullscreenPass(Spline36Shader, targetTex, width, height, sourceTex, 0);
+    RenderFullscreenPass(Spline36Shader.Id, targetTex, width, height, sourceTex, 0);
 }
 
 void TexcacheOpenGLLoader::RenderXBRZ(GLuint sourceTex, GLuint targetTex, int width, int height, u32 scaleFactor,
                                      bool bilinearAlpha)
 {
-    RenderFullscreenPass(XBRZPreprocessShader, XBRZInfoTex, width, height, sourceTex, 0);
-    glUseProgram(XBRZFreescaleShader);
-    SetUniform1iIfPresent(XBRZFreescaleShader, "uBilinearAlpha", bilinearAlpha);
-    RenderFullscreenPass(XBRZFreescaleShader, targetTex, width * (int)scaleFactor, height * (int)scaleFactor, sourceTex, XBRZInfoTex);
+    RenderFullscreenPass(XBRZPreprocessShader.Id, Work.XBRZInfo, width, height, sourceTex, 0);
+    glUseProgram(XBRZFreescaleShader.Id);
+    SetUniform1iIfPresent(XBRZFreescaleShader.Id, "uBilinearAlpha", bilinearAlpha);
+    RenderFullscreenPass(XBRZFreescaleShader.Id, targetTex, width * (int)scaleFactor, height * (int)scaleFactor, sourceTex, Work.XBRZInfo);
 }
 
 void TexcacheOpenGLLoader::RenderMidpointAlphaReplace(GLuint colorTex, GLuint alphaTex, GLuint targetTex, int width, int height)
 {
-    RenderFullscreenPass(MidpointAlphaShader, targetTex, width, height, colorTex, alphaTex);
+    RenderFullscreenPass(MidpointAlphaShader.Id, targetTex, width, height, colorTex, alphaTex);
 }
 
 void TexcacheOpenGLLoader::RenderAlphaReplace(GLuint colorTex, GLuint alphaTex, GLuint targetTex, int width, int height)
 {
-    RenderFullscreenPass(AlphaReplaceShader, targetTex, width, height, colorTex, alphaTex);
+    RenderFullscreenPass(AlphaReplaceShader.Id, targetTex, width, height, colorTex, alphaTex);
 }
 
 void TexcacheOpenGLLoader::RenderArtCNNComputePass(GLuint shader, GLuint targetTex, int pass,
@@ -1039,29 +935,29 @@ void TexcacheOpenGLLoader::RenderArtCNNComputePass(GLuint shader, GLuint targetT
     switch (pass)
     {
     case 0:
-        BindTextureUnit(0, ArtCNNYUVTex);
+        BindTextureUnit(0, Work.YUV);
         break;
     case 1:
-        BindTextureUnit(1, ArtCNNConv0Tex);
+        BindTextureUnit(1, Work.Conv0);
         break;
     case 2:
-        BindTextureUnit(2, ArtCNNConvWorkTex[0]);
+        BindTextureUnit(2, Work.Conv1);
         break;
     case 3:
-        BindTextureUnit(3, ArtCNNConvWorkTex[1]);
+        BindTextureUnit(3, Work.Conv2);
         break;
     case 4:
-        BindTextureUnit(4, ArtCNNConvWorkTex[0]);
+        BindTextureUnit(4, Work.Conv1);
         break;
     case 5:
-        BindTextureUnit(5, ArtCNNConvWorkTex[1]);
+        BindTextureUnit(5, Work.Conv2);
         break;
     case 6:
-        BindTextureUnit(1, ArtCNNConv0Tex);
-        BindTextureUnit(6, ArtCNNConvWorkTex[0]);
+        BindTextureUnit(1, Work.Conv0);
+        BindTextureUnit(6, Work.Conv1);
         break;
     default:
-        BindTextureUnit(7, ArtCNNPackedTex);
+        BindTextureUnit(7, Work.Packed);
         break;
     }
 
@@ -1112,20 +1008,20 @@ bool TexcacheOpenGLLoader::RenderNNEDI3AtScale(GLuint source, GLuint target, int
                                              const TextureScaleRegion& region, bool predictAlpha, bool alphaOnly)
 {
     if (!EnsureNNEDI3ComputePrograms()) return false;
-    RenderNNEDI3ComputePass(NNEDI3VerticalComputeShader, source, NNEDI3VerticalTex,
+    RenderNNEDI3ComputePass(NNEDI3VerticalComputeShader, source, Work.Vertical,
                             width, height, region, predictAlpha, alphaOnly);
-    RenderNNEDI3ComputePass(NNEDI3HorizontalComputeShader, NNEDI3VerticalTex, ArtCNNLuma2xTex,
+    RenderNNEDI3ComputePass(NNEDI3HorizontalComputeShader, Work.Vertical, Work.Luma2x,
                             width, height * 2, region, predictAlpha, alphaOnly);
     if (scale >= 4)
     {
-        RenderNNEDI3ComputePass(NNEDI3VerticalComputeShader, ArtCNNLuma2xTex, NNEDI3Vertical4xTex,
+        RenderNNEDI3ComputePass(NNEDI3VerticalComputeShader, Work.Luma2x, Work.Vertical4x,
                                 width * 2, height * 2, region, predictAlpha, alphaOnly);
-        RenderNNEDI3ComputePass(NNEDI3HorizontalComputeShader, NNEDI3Vertical4xTex, NNEDI3Luma4xTex,
+        RenderNNEDI3ComputePass(NNEDI3HorizontalComputeShader, Work.Vertical4x, Work.Luma4x,
                                 width * 2, height * 4, region, predictAlpha, alphaOnly);
-        RenderSpline36(NNEDI3Luma4xTex, target, width * scale, height * scale, -1.5f, -1.5f, predictAlpha);
+        RenderSpline36(Work.Luma4x, target, width * scale, height * scale, -1.5f, -1.5f, predictAlpha);
     }
     else
-        RenderSpline36(ArtCNNLuma2xTex, target, width * scale, height * scale, -0.5f, -0.5f, predictAlpha);
+        RenderSpline36(Work.Luma2x, target, width * scale, height * scale, -0.5f, -0.5f, predictAlpha);
     return true;
 }
 
@@ -1182,13 +1078,11 @@ bool TexcacheOpenGLLoader::RenderCuNNy2x(int modelIndex, GLuint sourceBaseTex, G
     const CuNNyModelInfo& model = kCuNNyModels[modelIndex];
     int currentWidth = width * model.WorkScaleX;
     int currentHeight = height * model.WorkScaleY;
-    if (!EnsureCuNNyWorkTexture(0, currentWidth, currentHeight))
-        return false;
 
     RenderCuNNyComputePass(CuNNyInShaders[modelIndex], sourceBaseTex, sourceBaseTex,
-                           CuNNyWorkTex[0], width, height, width, height, region);
+                           Work.CuNNy[0], width, height, width, height, region);
 
-    GLuint currentTex = CuNNyWorkTex[0];
+    GLuint currentTex = Work.CuNNy[0];
     int currentIndex = 0;
     for (int pass = 0; pass < model.ConvPasses; pass++)
     {
@@ -1196,13 +1090,11 @@ bool TexcacheOpenGLLoader::RenderCuNNy2x(int modelIndex, GLuint sourceBaseTex, G
         const int targetWidth = width * (lastConv ? model.FinalWorkScaleX : model.WorkScaleX);
         const int targetHeight = height * (lastConv ? model.FinalWorkScaleY : model.WorkScaleY);
         const int targetIndex = currentIndex == 0 ? 1 : 0;
-        if (!EnsureCuNNyWorkTexture(targetIndex, targetWidth, targetHeight))
-            return false;
 
         RenderCuNNyComputePass(CuNNyConvShaders[modelIndex][pass], currentTex, sourceBaseTex,
-                               CuNNyWorkTex[targetIndex], currentWidth, currentHeight,
+                               Work.CuNNy[targetIndex], currentWidth, currentHeight,
                                width, height, region);
-        currentTex = CuNNyWorkTex[targetIndex];
+        currentTex = Work.CuNNy[targetIndex];
         currentIndex = targetIndex;
         currentWidth = targetWidth;
         currentHeight = targetHeight;
@@ -1231,8 +1123,8 @@ void TexcacheOpenGLLoader::RenderAlphaAwareMipLevel(GLuint sourceTex, GLuint tar
     glViewport(0, 0, targetWidth, targetHeight);
     glDisable(GL_SCISSOR_TEST);
 
-    glUseProgram(AlphaAwareMipShader);
-    glUniform2i(glGetUniformLocation(AlphaAwareMipShader, "uSourceSize"), sourceWidth, sourceHeight);
+    glUseProgram(AlphaAwareMipShader.Id);
+    glUniform2i(glGetUniformLocation(AlphaAwareMipShader.Id, "uSourceSize"), sourceWidth, sourceHeight);
 
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, sourceTex);
@@ -1360,7 +1252,7 @@ bool TexcacheOpenGLLoader::ProcessTextureGPUScaleToTexture(u32 width, u32 height
         glActiveTexture(prevActiveTexture);
     };
 
-    if (!EnsureArtCNNPrograms())
+    if (!EnsureScalePrograms())
     {
         restoreState();
         return false;
@@ -1376,7 +1268,7 @@ bool TexcacheOpenGLLoader::ProcessTextureGPUScaleToTexture(u32 width, u32 height
         return false;
     }
 
-    glBindTexture(GL_TEXTURE_2D, ArtCNNSourceTex);
+    glBindTexture(GL_TEXTURE_2D, Work.Source);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, sourceRGBA);
 
     using TA = RendererSettings::TextureAlpha;
@@ -1384,21 +1276,19 @@ bool TexcacheOpenGLLoader::ProcessTextureGPUScaleToTexture(u32 width, u32 height
     const bool combinedNNEDI = nnediRGB && Alpha == TA::NNEDI3;
     // Spline36/xBRZ can also finish Bilinear alpha while writing RGB, avoiding
     // an intermediate scaled RGBA8 texture and a separate replacement pass.
-    const bool rgbSuppliesAlpha = combinedNNEDI ||
-        (ScaleAlgorithm == RendererSettings::GLScaleAlgorithm::XBRZ && (Alpha == TA::XBRZ || Alpha == TA::Bilinear)) ||
-        (ScaleAlgorithm == RendererSettings::GLScaleAlgorithm::Spline36 && (Alpha == TA::Spline36 || Alpha == TA::Bilinear));
-    const GLuint colorTarget = rgbSuppliesAlpha ? ArtCNNOutputTex : ArtCNNOutputWorkTex;
+    const bool rgbSuppliesAlpha = TextureReconstruction::ColorSuppliesAlpha(ScaleAlgorithm,Alpha);
+    const GLuint colorTarget = rgbSuppliesAlpha ? Work.Output : Work.ColorOutput;
 
     if (ScaleAlgorithm == RendererSettings::GLScaleAlgorithm::Spline36)
-        RenderSpline36(ArtCNNSourceTex, colorTarget, width * scaleFactor, height * scaleFactor,
+        RenderSpline36(Work.Source, colorTarget, width * scaleFactor, height * scaleFactor,
                        0.0f, 0.0f, false, Alpha == TA::Bilinear);
     else if (ScaleAlgorithm == RendererSettings::GLScaleAlgorithm::XBRZ)
-        RenderXBRZ(ArtCNNSourceTex, colorTarget, width, height, scaleFactor, Alpha == TA::Bilinear);
+        RenderXBRZ(Work.Source, colorTarget, width, height, scaleFactor, Alpha == TA::Bilinear);
     else if (nnediRGB)
     {
         // Predict RGB and bounded alpha together when both use NNEDI3.
         // Other alpha choices do not pay for unused neural alpha prediction.
-        if (!RenderNNEDI3AtScale(ArtCNNSourceTex, colorTarget, width, height, scaleFactor,
+        if (!RenderNNEDI3AtScale(Work.Source, colorTarget, width, height, scaleFactor,
                                  region, combinedNNEDI, false))
         {
             restoreState();
@@ -1407,44 +1297,44 @@ bool TexcacheOpenGLLoader::ProcessTextureGPUScaleToTexture(u32 width, u32 height
     }
     else
     {
-        RenderFullscreenPass(RGBAToYUVAShader, ArtCNNYUVTex, width, height, ArtCNNSourceTex, 0);
-        RenderSpline36(ArtCNNYUVTex, ArtCNNYUVA2xTex, width * 2, height * 2);
-        const GLuint rgba2xTarget = scaleFactor == 2 ? colorTarget : ArtCNNRGBA2xTex;
-        GLuint sourceLuma = ArtCNNLuma2xTex;
+        RenderFullscreenPass(RGBAToYUVAShader.Id, Work.YUV, width, height, Work.Source, 0);
+        RenderSpline36(Work.YUV, Work.YUVA2x, width * 2, height * 2);
+        const GLuint rgba2xTarget = scaleFactor == 2 ? colorTarget : Work.RGBA2x;
+        GLuint sourceLuma = Work.Luma2x;
         bool directRGB = false;
         if (RendererSettings::IsGLCuNNyAlgorithm(ScaleAlgorithm))
         {
             if (!EnsureCuNNyPrograms()) { restoreState(); return false; }
             const int model = CuNNyModelIndex();
             directRGB = kCuNNyModels[model].RGB;
-            if (!RenderCuNNy2x(model, directRGB ? ArtCNNSourceTex : ArtCNNYUVTex,
-                               ArtCNNLuma2xTex, width, height, region))
+            if (!RenderCuNNy2x(model, directRGB ? Work.Source : Work.YUV,
+                               Work.Luma2x, width, height, region))
             { restoreState(); return false; }
         }
         else
         {
             const int model = ArtCNNModelIndex();
             if (!EnsureArtCNNComputePrograms()) { restoreState(); return false; }
-            RenderArtCNNComputePass(ArtCNNConvShaders[model][0], ArtCNNConv0Tex, 0, width, height);
-            RenderArtCNNComputePass(ArtCNNConvShaders[model][1], ArtCNNConvWorkTex[0], 1, width, height);
-            RenderArtCNNComputePass(ArtCNNConvShaders[model][2], ArtCNNConvWorkTex[1], 2, width, height);
-            RenderArtCNNComputePass(ArtCNNConvShaders[model][3], ArtCNNConvWorkTex[0], 3, width, height);
-            RenderArtCNNComputePass(ArtCNNConvShaders[model][4], ArtCNNConvWorkTex[1], 4, width, height);
-            RenderArtCNNComputePass(ArtCNNConvShaders[model][5], ArtCNNConvWorkTex[0], 5, width, height);
-            RenderArtCNNComputePass(ArtCNNConvShaders[model][6], ArtCNNPackedTex, 6, width, height);
-            RenderArtCNNComputePass(ArtCNNDepthToSpaceShaders[model], ArtCNNLuma2xTex, 7, width, height);
+            RenderArtCNNComputePass(ArtCNNConvShaders[model][0], Work.Conv0, 0, width, height);
+            RenderArtCNNComputePass(ArtCNNConvShaders[model][1], Work.Conv1, 1, width, height);
+            RenderArtCNNComputePass(ArtCNNConvShaders[model][2], Work.Conv2, 2, width, height);
+            RenderArtCNNComputePass(ArtCNNConvShaders[model][3], Work.Conv1, 3, width, height);
+            RenderArtCNNComputePass(ArtCNNConvShaders[model][4], Work.Conv2, 4, width, height);
+            RenderArtCNNComputePass(ArtCNNConvShaders[model][5], Work.Conv1, 5, width, height);
+            RenderArtCNNComputePass(ArtCNNConvShaders[model][6], Work.Packed, 6, width, height);
+            RenderArtCNNComputePass(ArtCNNDepthToSpaceShaders[model], Work.Luma2x, 7, width, height);
         }
         if (directRGB)
-            RenderAlphaReplace(sourceLuma, ArtCNNYUVA2xTex, rgba2xTarget, width * 2, height * 2);
+            RenderAlphaReplace(sourceLuma, Work.YUVA2x, rgba2xTarget, width * 2, height * 2);
         else
         {
-            glUseProgram(ArtCNNYUVAToRGBA2xShader);
-            SetUniform1iIfPresent(ArtCNNYUVAToRGBA2xShader, "uUseAlphaSource", 0);
-            RenderFullscreenPass(ArtCNNYUVAToRGBA2xShader, rgba2xTarget, width * 2, height * 2,
-                                 ArtCNNYUVA2xTex, sourceLuma, 0);
+            glUseProgram(ArtCNNYUVAToRGBA2xShader.Id);
+            SetUniform1iIfPresent(ArtCNNYUVAToRGBA2xShader.Id, "uUseAlphaSource", 0);
+            RenderFullscreenPass(ArtCNNYUVAToRGBA2xShader.Id, rgba2xTarget, width * 2, height * 2,
+                                 Work.YUVA2x, sourceLuma, 0);
         }
         if (scaleFactor > 2)
-            RenderSpline36(ArtCNNRGBA2xTex, colorTarget, width * scaleFactor, height * scaleFactor);
+            RenderSpline36(Work.RGBA2x, colorTarget, width * scaleFactor, height * scaleFactor);
     }
 
     // One alpha selection for every RGB algorithm. RGB padding and the final
@@ -1452,24 +1342,24 @@ bool TexcacheOpenGLLoader::ProcessTextureGPUScaleToTexture(u32 width, u32 height
     if (!rgbSuppliesAlpha)
     {
         if (Alpha == TA::Bilinear)
-            RenderMidpointAlphaReplace(colorTarget, ArtCNNSourceTex, ArtCNNOutputTex,
+            RenderMidpointAlphaReplace(colorTarget, Work.Source, Work.Output,
                                        width * scaleFactor, height * scaleFactor);
         else
         {
-            const GLuint alphaTarget = ArtCNNAlphaXBRZOutputTex;
+            const GLuint alphaTarget = Work.AlphaOutput;
             if (Alpha == TA::XBRZ)
-                RenderXBRZ(ArtCNNSourceTex, alphaTarget, width, height, scaleFactor);
+                RenderXBRZ(Work.Source, alphaTarget, width, height, scaleFactor);
             else if (Alpha == TA::Spline36)
-                RenderSpline36(ArtCNNSourceTex, alphaTarget, width * scaleFactor, height * scaleFactor);
-            else if (!RenderNNEDI3AtScale(ArtCNNSourceTex, alphaTarget, width, height, scaleFactor,
+                RenderSpline36(Work.Source, alphaTarget, width * scaleFactor, height * scaleFactor);
+            else if (!RenderNNEDI3AtScale(Work.Source, alphaTarget, width, height, scaleFactor,
                                           region, true, true))
             { restoreState(); return false; }
-            RenderAlphaReplace(colorTarget, alphaTarget, ArtCNNOutputTex,
+            RenderAlphaReplace(colorTarget, alphaTarget, Work.Output,
                                width * scaleFactor, height * scaleFactor);
         }
     }
 
-    outputTexture = ArtCNNOutputTex;
+    outputTexture = Work.Output;
     if (restrictedScale)
         *restrictedScale = region.Restricted();
     restoreState();
@@ -1519,7 +1409,7 @@ void TexcacheOpenGLLoader::RenderArtCNNRepackToArrayLayer(GLuint sourceTex, GLui
     glViewport(0, 0, width, height);
     glDisable(GL_SCISSOR_TEST);
 
-    GLuint repackShader = FilterableSampling ? ArtCNNRepackFilterableShader : ArtCNNRepackShader;
+    GLuint repackShader = FilterableSampling ? ArtCNNRepackFilterableShader.Id : ArtCNNRepackShader.Id;
     glUseProgram(repackShader);
     glUniform1i(glGetUniformLocation(repackShader, "uOutputFormat"), outputFmt);
     glUniform1i(glGetUniformLocation(repackShader, "uBinaryAlpha"), binaryAlpha ? 1 : 0);
@@ -1544,7 +1434,7 @@ bool TexcacheOpenGLLoader::RenderGPUAlphaAwareMipChain(GLuint level0Texture, GLu
                                                        bool preserveTransparentRGB)
 {
     if (!FilterableSampling || !FilterableMipAlphaHandling || level0Texture == 0 ||
-        targetArrayTexture == 0 || AlphaAwareMipShader == 0)
+        targetArrayTexture == 0)
         return false;
 
     const u32 minMipDimension = FilterableMipMinDimension();
@@ -1554,29 +1444,19 @@ bool TexcacheOpenGLLoader::RenderGPUAlphaAwareMipChain(GLuint level0Texture, GLu
             : MipmapLevelCount(width, height, minMipDimension);
     if (mipLevels <= 1)
         return true;
-
-    GLuint mipScratch[2] = {};
-    glGenTextures(2, mipScratch);
-    if (mipScratch[0] == 0 || mipScratch[1] == 0)
-    {
-        if (mipScratch[0] != 0)
-            glDeleteTextures(1, &mipScratch[0]);
-        if (mipScratch[1] != 0)
-            glDeleteTextures(1, &mipScratch[1]);
+    if (!AlphaAwareMipShader.Ensure("3DAlphaAwareMipShader", k3DAlphaAwareMipFS))
         return false;
-    }
 
+    if (mipLevels - 1 > static_cast<int>(Work.Mips.size())) return false;
     GLuint sourceTex = level0Texture;
     u32 sourceWidth = width;
     u32 sourceHeight = height;
-    int scratchIndex = 0;
     for (int level = 1; level < mipLevels; level++)
     {
         const u32 targetWidth = std::max<u32>(1, sourceWidth >> 1);
         const u32 targetHeight = std::max<u32>(1, sourceHeight >> 1);
-        GLuint targetScratch = mipScratch[scratchIndex];
-
-        ResizeArtCNNTexture(targetScratch, GL_RGBA8, static_cast<int>(targetWidth), static_cast<int>(targetHeight));
+        GLuint& targetScratch = Work.Mips[level - 1];
+        if (!EnsureScratch(targetScratch, GL_RGBA8, targetWidth, targetHeight)) return false;
         RenderAlphaAwareMipLevel(sourceTex, targetScratch,
                                  static_cast<int>(sourceWidth), static_cast<int>(sourceHeight),
                                  static_cast<int>(targetWidth), static_cast<int>(targetHeight));
@@ -1587,10 +1467,8 @@ bool TexcacheOpenGLLoader::RenderGPUAlphaAwareMipChain(GLuint level0Texture, GLu
         sourceTex = targetScratch;
         sourceWidth = targetWidth;
         sourceHeight = targetHeight;
-        scratchIndex ^= 1;
     }
 
-    glDeleteTextures(2, mipScratch);
     return true;
 }
 
@@ -1755,6 +1633,12 @@ bool TexcacheOpenGLLoader::ProcessTextureGPUScaleToCacheLayer(u32 width, u32 hei
         glBindTexture(GL_TEXTURE_2D, (prevTex0 != 0 && glIsTexture((GLuint)prevTex0)) ? prevTex0 : 0);
         glActiveTexture(prevActiveTexture);
     };
+
+    if (!EnsureRepackProgram())
+    {
+        restoreState();
+        return false;
+    }
 
     if (alphaAwareMipChain &&
         !RenderGPUAlphaAwareMipChain(outputTexture, targetArrayTexture, targetLayer,

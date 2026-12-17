@@ -3,14 +3,20 @@
 
 #version 140
 
+#ifndef RESOLVED_OBJ_LIBRARY
 uniform sampler2DArray SemanticOBJLayerTex;
 uniform sampler2D OrdinaryPresentationTex;
 uniform sampler2DArray NativeOrdinaryOBJLayerTex;
 uniform int uScaleFactor;
+uniform bool uPointRGB;
+uniform bool uPointAlpha;
+#define PRESENTATION_SCALE (textureSize(OrdinaryPresentationTex, 0).x / 256)
 
 out vec4 oColor;
 out vec4 oFlags;
 out vec4 oCoverage;
+
+#endif
 
 bool FetchNativeBoundaryCandidate(ivec2 coord,
                                   out vec4 candidateFlags,
@@ -29,6 +35,8 @@ bool FetchNativeBoundaryCandidate(ivec2 coord,
     int boundaryPriority = -1;
     int boundaryMaterial = -1;
     int boundarySpriteIndex = 128;
+    int lastSpriteIndex = -1;
+    int spriteIDs = 0;
     candidateFlags = vec4(0.0);
     candidateCoverage = vec4(0.0);
 
@@ -74,40 +82,63 @@ bool FetchNativeBoundaryCandidate(ivec2 coord,
             candidateFlags = flags;
             candidateCoverage = coverage;
         }
-        else if (priority != boundaryPriority || material != boundaryMaterial ||
-                 (material == 1 && spriteIndex != boundarySpriteIndex))
-        {
-            // Do not invent one effect/ordering identity from conflicting
-            // contributors. Mode-1 exterior is admitted only for one sprite;
-            // its DS blend is resolved before applying presentation coverage.
+        else if (priority != boundaryPriority || material != boundaryMaterial)
             return false;
-        }
         else if (spriteIndex < boundarySpriteIndex)
         {
-            // Normal ordinary pieces with the same BG priority have the same
-            // scene ordering and effect behavior. Their already-resolved
-            // surface may have one continuous exterior across an OAM seam.
-            // Retain the frontmost contributing identity for a deterministic
-            // candidate; never replace an existing semantic OBJ winner here.
+            // Keep the frontmost contributor. Existing semantic winners
+            // never go through this exterior-only path.
             boundarySpriteIndex = spriteIndex;
             candidateFlags = flags;
             candidateCoverage = coverage;
         }
+        lastSpriteIndex = max(lastSpriteIndex, spriteIndex);
+        spriteIDs |= 1 << (spriteIndex & 3);
     }
 
-    return foundPresent && foundTransparent;
+    if (!foundPresent || !foundTransparent) return false;
+    if (boundaryMaterial == 0) return true;
+
+    // Equal-priority mode-1 pieces share the same forced blend. Join
+    // only consecutive IDs so no intervening OBJ can split their order.
+    // One transparent tap leaves at most three contributors. Within a
+    // span of two the low bits uniquely identify the middle sprite.
+    int span = lastSpriteIndex - boundarySpriteIndex;
+    return span <= 1 || (span == 2 &&
+        (spriteIDs & (1 << ((boundarySpriteIndex + 1) & 3))) != 0);
 }
 
-void main()
+vec4 SampleOrdinaryPresentation(ivec2 coord)
 {
-    ivec2 coord = ivec2(gl_FragCoord.xy);
-    vec4 semanticColor = texelFetch(SemanticOBJLayerTex,
-                                    ivec3(coord, 0), 0);
-    vec4 semanticFlags = texelFetch(SemanticOBJLayerTex,
-                                    ivec3(coord, 1), 0);
-    vec4 semanticCoverage = texelFetch(SemanticOBJLayerTex,
-                                       ivec3(coord, 2), 0);
+    int scale = PRESENTATION_SCALE;
+    if (scale == uScaleFactor)
+        return texelFetch(OrdinaryPresentationTex, coord, 0);
 
+    vec2 pos = (vec2(coord) + 0.5) * (float(scale) / float(uScaleFactor));
+    vec4 point = texelFetch(OrdinaryPresentationTex, ivec2(floor(pos)), 0);
+    if (uPointRGB && uPointAlpha) return point;
+
+    // Interpolate covered color so transparent texels cannot darken the edge.
+    // Sprite ownership and DS blend modes are resolved at the output pixel.
+    ivec2 edge = ivec2(256, 192) * scale - 1;
+    ivec2 base = ivec2(floor(pos - 0.5));
+    vec2 f = fract(pos - 0.5);
+    vec4 sum = vec4(0.0);
+    for (int y = 0; y < 2; ++y)
+    for (int x = 0; x < 2; ++x)
+    {
+        ivec2 p = clamp(base + ivec2(x, y), ivec2(0), edge);
+        vec4 tap = texelFetch(OrdinaryPresentationTex, p, 0);
+        float weight = (x == 0 ? 1.0 - f.x : f.x) * (y == 0 ? 1.0 - f.y : f.y);
+        sum += vec4(tap.rgb * tap.a, tap.a) * weight;
+    }
+    vec3 rgb = uPointRGB || sum.a == 0.0 ? point.rgb : sum.rgb / sum.a;
+    return vec4(rgb, uPointAlpha ? point.a : sum.a);
+}
+
+void MergeResolvedOrdinaryOBJ(ivec2 coord, inout vec4 semanticColor,
+    inout vec4 semanticFlags, inout vec4 semanticCoverage)
+{
     // Layer 2.g is written by the sprite resolver and identifies a hardware
     // affine winner.  Keep affine source reconstruction intact.  Ordinary
     // winners receive RGB and presentation coverage from the one native
@@ -118,7 +149,7 @@ void main()
         semanticColor.a > 0.0 && semanticCoverage.g <= 0.5;
     if (ordinarySemanticWinner)
     {
-        vec4 presentation = texelFetch(OrdinaryPresentationTex, coord, 0);
+        vec4 presentation = SampleOrdinaryPresentation(coord);
         if (presentation.a > (0.5 / 65535.0))
             semanticColor.rgb = presentation.rgb;
         semanticCoverage.r = clamp(presentation.a, 0.0, 1.0);
@@ -130,7 +161,7 @@ void main()
     }
     else if (semanticColor.a <= 0.0)
     {
-        vec4 presentation = texelFetch(OrdinaryPresentationTex, coord, 0);
+        vec4 presentation = SampleOrdinaryPresentation(coord);
         vec4 candidateFlags;
         vec4 candidateCoverage;
         if (presentation.a > (0.5 / 65535.0) &&
@@ -152,7 +183,24 @@ void main()
         }
     }
 
+}
+
+#ifndef RESOLVED_OBJ_LIBRARY
+void main()
+{
+    ivec2 coord = ivec2(gl_FragCoord.xy);
+    vec4 semanticColor = texelFetch(SemanticOBJLayerTex,
+                                    ivec3(coord, 0), 0);
+    vec4 semanticFlags = texelFetch(SemanticOBJLayerTex,
+                                    ivec3(coord, 1), 0);
+    vec4 semanticCoverage = texelFetch(SemanticOBJLayerTex,
+                                       ivec3(coord, 2), 0);
+
+    MergeResolvedOrdinaryOBJ(coord, semanticColor, semanticFlags, semanticCoverage);
+
     oColor = semanticColor;
     oFlags = semanticFlags;
     oCoverage = semanticCoverage;
 }
+
+#endif

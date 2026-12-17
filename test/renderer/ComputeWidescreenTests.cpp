@@ -121,7 +121,7 @@ int main(int argc, char** argv)
     }
 
     // 16:10 at 5x leaves half of the last 64-thread clear workgroup unused.
-    const int tiles=(1664/16)*(960/16), header=256*4+256+256+4, guard=128;
+    const int tiles=(1664/16)*(960/16), header=melonDS::RasterMaterialVariantLimit*6+4, guard=128;
     std::vector<uint32_t> bins(header+tiles*2+guard,0xDEADBEEF);
     gl->glBindBuffer(GL_SHADER_STORAGE_BUFFER,resultBuffer);
     gl->glBufferData(GL_SHADER_STORAGE_BUFFER,bins.size()*4,bins.data(),GL_STATIC_DRAW);

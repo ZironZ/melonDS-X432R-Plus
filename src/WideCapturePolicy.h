@@ -12,6 +12,7 @@ inline bool CanRetainNativeCompositionWideSource(bool fullFrameNativeInput,
     // A native center does not invalidate separately rendered side strips.
     // Only accept the same direct-3D/text-layer shape used by ordinary wide
     // captures. This grants no high-resolution replacement for the center.
+    // The canvas precedes the LCD's normal/VRAM/FIFO display selection.
     if (!fullFrameNativeInput) return false;
     if (capture3D) return true;
     if (!direct3DVisible || !(visibleBGLayers & 1u) || bitmapMask) return false;
@@ -31,6 +32,13 @@ inline bool CanUseWideFeedbackSource(bool fifo, bool tracked, unsigned offset,
     // still name the exact completed capture; unrelated VRAM is never history.
     return !fifo && tracked && offset == 0 && hasTexture && serial &&
         (sameBank || serial == completedSerial);
+}
+
+inline bool CanRestartWideFeedback(unsigned mode,bool sameBank,bool source3D,unsigned eva)
+{
+    // An auxiliary vertical/rectangular chain may restart only at a separately
+    // proved fully dark composed-A perimeter. This is not a native VRAM rule.
+    return mode>=2&&mode<=3&&sameBank&&!source3D&&eva!=0;
 }
 
 inline bool CanPresentWideVRAMCapture(bool mapped, bool nativeCaptureValid,

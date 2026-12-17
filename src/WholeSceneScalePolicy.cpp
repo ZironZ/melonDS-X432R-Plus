@@ -180,7 +180,7 @@ bool IsStrictAffineOBJOnlyTopology(
     const u32 direct3DLayer = visible & inputs.Direct3DLayerMask;
     const bool objVisible = (visible & StrictAffineOBJLayer) != 0;
     const u32 affineBG = visible &
-        (inputs.TiledAffineBGMask | inputs.ExtendedTiledAffineBGMask);
+        (inputs.TiledAffineBGMask | inputs.ExtendedTiledAffineBGMask | inputs.BitmapAffineBGMask);
     const u32 modeledVisible = text | direct3DLayer |
         (objVisible ? StrictAffineOBJLayer : 0u);
 
@@ -230,19 +230,31 @@ bool HasStrictAffineOBJOnlyChannels(
         (inputs.RequiredChannels & (alphaBlend | semiTransparentOBJ)) != 0;
     if (materialChannelsActive)
     {
-        // This first generic material extension is deliberately exact and
-        // narrow: bitmap OBJ carries its own 0..16 alpha, the strict semantic
-        // compositor evaluates it against the real target-2 winner, and
-        // reconstructed affine coverage is applied only after that completed
-        // color exists. Mode-1 EVA/EVB remains a separate capability here.
         if (inputs.HasUnsupportedSemiTransparentOBJ ||
-            inputs.HasSemiTransparentOrdinaryOBJ ||
-            inputs.HasSemiTransparentAffineOBJ ||
-            !inputs.HasBitmapAffineOBJ ||
-            inputs.AlphaBlendTarget2Mask == 0)
-        {
+            inputs.HasSemiTransparentOrdinaryOBJ)
             return false;
+
+        // Without a second target even a fractional bitmap material is
+        // opaque. The affine sprite still owns its transformed footprint.
+        if (!inputs.AlphaBlendTarget2Mask &&
+            (!inputs.HasBitmapAffineOBJ || inputs.HasOrdinaryOBJ ||
+             inputs.HasBitmapOrdinaryOBJ || inputs.HasSemiTransparentAffineOBJ ||
+             inputs.ColorEffectMode != 0 || (inputs.RequiredChannels & alphaBlend)))
+            return false;
+
+        if (inputs.HasSemiTransparentAffineOBJ)
+        {
+            // A sole live BG0 can supply its own target-2 sample, just like
+            // a text background. Mixing it with other BGs requires a proof
+            // of the actual winner at every transformed sample.
+            if (!inputs.OrderedAffineOBJMaterialAvailable || inputs.HasOrdinaryOBJ ||
+                inputs.HasBitmapAffineOBJ || inputs.HasBitmapOrdinaryOBJ ||
+                (inputs.RequiredChannels & alphaBlend) != 0 ||
+                (direct3DLayer && (text || !(inputs.AlphaBlendTarget2Mask & direct3DLayer))))
+                return false;
         }
+        else if (!inputs.HasBitmapAffineOBJ)
+            return false;
     }
     else if (inputs.HasBitmapOrdinaryOBJ || inputs.HasBitmapAffineOBJ ||
              inputs.HasUnsupportedSemiTransparentOBJ)
@@ -325,6 +337,18 @@ StrictAffineHighResBlockReason ChooseStrictAffineHighResBlockReason(
     if (visible == 0)
         return StrictAffineHighResBlockReason::NotExactlyOneVisibleLayer;
 
+    if (inputs.OrderedAffineStack)
+    {
+        constexpr u64 allowed = StrictAffineAllowedChannels |
+            static_cast<u64>(WholeSceneOutputChannel::Windows) |
+            static_cast<u64>(WholeSceneOutputChannel::OBJWindow) |
+            static_cast<u64>(WholeSceneOutputChannel::Direct3D);
+        if (!(inputs.RequiredChannels & ~allowed) &&
+            (inputs.RequiredChannels & (static_cast<u64>(WholeSceneOutputChannel::AffineBGGeometry) |
+                                        static_cast<u64>(WholeSceneOutputChannel::AffineOBJGeometry))))
+            return StrictAffineHighResBlockReason::None;
+    }
+
     if (IsStrictAffineOBJOnlyTopology(inputs))
     {
         return HasStrictAffineOBJOnlyChannels(inputs)
@@ -332,12 +356,12 @@ StrictAffineHighResBlockReason ChooseStrictAffineHighResBlockReason(
             : StrictAffineHighResBlockReason::UnsupportedActiveChannel;
     }
 
-    // Both DS tiled-affine encodings use the same output-resolution geometry
+    // Tiled and decoded bitmap sources use the same output-resolution geometry
     // path. Keep admission capability-shaped: one or two affine BGs, any
     // remaining tiled text BGs, and optional OBJ are safe when the active
     // semantic channels stay inside the strict compositor's modeled set.
     const u32 affine = visible &
-        (inputs.TiledAffineBGMask | inputs.ExtendedTiledAffineBGMask);
+        (inputs.TiledAffineBGMask | inputs.ExtendedTiledAffineBGMask | inputs.BitmapAffineBGMask);
     if (affine == 0 && LayerCount(visible) == 1)
         return StrictAffineHighResBlockReason::VisibleLayerNotTiledAffineBG;
     if (affine == 0 || LayerCount(affine) > 2)
@@ -474,9 +498,7 @@ AssessDeferredScanlineStrictAffine(
                 {
                     continue;
                 }
-                const u64 rowGeneration = useLegacyHistoricalSource
-                    ? inputs.HistoricalRowSourceGeneration[y]
-                    : inputs.HistoricalSourceEpochRowGeneration[epoch][y];
+                const u64 rowGeneration = inputs.HistoricalRowSourceGeneration[y];
                 expectedGeneration = rowGeneration != 0
                     ? rowGeneration : historicalEpochGeneration[epoch];
                 break;
@@ -577,6 +599,20 @@ StrictAffineSourceEnhancementDecision ChooseStrictAffineSourceEnhancement(
     return StrictAffineSourceEnhancementDecision::AlgorithmUnsupported;
 }
 
+StrictAffineSourceEnhancementDecision ChooseStrictAffineSourceEnhancement(
+    bool enabled, bool strictPathSelected, RendererSettings::GLScaleAlgorithm algorithm)
+{
+    if(strictPathSelected){
+        if(!enabled)return StrictAffineSourceEnhancementDecision::NativeCachedAffineSources;
+        if(algorithm==RendererSettings::GLScaleAlgorithm::Spline36)
+            return StrictAffineSourceEnhancementDecision::Spline36CachedAffineSources;
+    }
+    return ChooseStrictAffineSourceEnhancement({enabled,strictPathSelected,
+        algorithm==RendererSettings::GLScaleAlgorithm::Spline36,
+        RendererSettings::IsGLArtCNNAlgorithm(algorithm),RendererSettings::IsGLCuNNyAlgorithm(algorithm),
+        RendererSettings::IsGLNNEDI3Algorithm(algorithm),algorithm==RendererSettings::GLScaleAlgorithm::XBRZ});
+}
+
 bool CanDeferWholeSceneNativeProductEpoch(bool epochValid, u32 invalidReason)
 {
     return (epochValid && invalidReason == WholeSceneNativeProductEpochInvalidNone) ||
@@ -592,6 +628,64 @@ bool CanFinalizeWholeSceneRowOwnedNativeProduct(
            inputs.IdentityRows == 192 &&
            inputs.FrameIdentity != 0 &&
            inputs.FrameComplete;
+}
+
+WholeSceneOverlayEndpointFinalMode ChooseWholeSceneOverlayEndpointFinalMode(
+    u32 nativeProductChunks, u32 partialComposites, u16 blendCnt)
+{
+    using Mode = WholeSceneOverlayEndpointFinalMode;
+    const u32 blendEffect = (blendCnt >> 6) & 0x3u;
+    if (nativeProductChunks != 1 || partialComposites != 0 || blendEffect != 1)
+        return Mode::MetadataResolve;
+
+    const u32 direct3DMask = 1u << 0;
+    const u32 twoDLayerMask = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4);
+    const u32 blendTarget1 = blendCnt & 0x3Fu;
+    const u32 blendTarget2 = (blendCnt >> 8) & 0x3Fu;
+    return (blendTarget2 & direct3DMask) && (blendTarget1 & twoDLayerMask)
+        ? Mode::ExactCompositor
+        : Mode::MetadataResolve;
+}
+
+WholeSceneFrameFinalization ChooseWholeSceneFrameFinalization(
+    const WholeSceneFrameFinalizationInputs& inputs)
+{
+    using Action = WholeSceneFrameFinalizationAction;
+    if (!inputs.FinalizerPathSeen)
+        return {};
+
+    // Capture handoff can leave complete rows in a different cadence epoch.
+    // Its exception still requires complete identities and a safe frame.
+    const bool allowCaptureCadence = inputs.ConservativeHybridMode &&
+        inputs.CaptureHandoffGuardActive &&
+        inputs.PreparedPath == WholeSceneRenderPath::ConservativeHybridUpscale &&
+        inputs.NativeProductPixelsComplete && inputs.NativeProductIdentityComplete &&
+        !inputs.UnsafeFrame;
+    if (!inputs.NativeProductReady && !allowCaptureCadence)
+        return {Action::IncompleteNativeProduct};
+
+    switch (inputs.PreparedPath)
+    {
+    case WholeSceneRenderPath::FinalNativeUpscale:
+        return {Action::FinalNativeUpscale};
+    case WholeSceneRenderPath::OverlayOperatorUpscale:
+        return {Action::OverlayOperatorUpscale};
+    case WholeSceneRenderPath::ConservativeHybridUpscale:
+        // Active 3D can suppress hybrid preparation without changing the path.
+        return {Action::OverlayOperatorUpscale, inputs.EffectiveConservativeHybrid};
+    default:
+        return {Action::DeferredStrictAffineOnly};
+    }
+}
+
+WholeSceneIncompleteFinalization ChooseWholeSceneIncompleteFinalization(
+    const IncompleteFinalizerFallbackInputs& inputs,
+    const WholeSceneCaptureBackedPlan& capturePlan)
+{
+    if (capturePlan.Stage == WholeSceneCaptureBackedPlanStage::AfterGeneralFallbacks)
+        return {WholeSceneRenderPathForCaptureBackedPlanKind(capturePlan.Kind), inputs.LastLine};
+
+    return {WholeSceneRenderPath::Current, ChooseIncompleteFinalizerCurrentStart(inputs)};
 }
 
 WholeScenePathDecision ChooseWholeScenePathDecision(
@@ -669,7 +763,7 @@ WholeScenePathDecision ChooseWholeScenePathDecision(
 }
 
 HybridSourceDecision ChooseHybridSourceDecision(
-    const HybridSourceDecisionInputs& inputs)
+    const HybridSourceDecisionInputs& inputs, bool cleanLegacy, bool forceOverlayAssist)
 {
     HybridSourceDecision decision = {};
     decision.ConservativeHybridRequested = inputs.ConservativeHybridRequested;
@@ -680,12 +774,10 @@ HybridSourceDecision ChooseHybridSourceDecision(
     decision.ActiveDirect3D = inputs.ActiveDirect3D;
     decision.RenderNativeFallback =
         decision.EffectiveConservativeHybrid && !decision.ActiveDirect3D;
-    decision.RenderForeground2DBase =
-        decision.EffectiveConservativeHybrid &&
-        decision.ActiveDirect3D &&
-        inputs.Foreground2DBaseEnabled;
     decision.RenderForegroundCandidate =
-        decision.EffectiveConservativeHybrid && decision.ActiveDirect3D;
+        decision.EffectiveConservativeHybrid && decision.ActiveDirect3D &&
+        HybridSelectorUsesLayerCandidates(cleanLegacy, forceOverlayAssist);
+    decision.RenderForeground2DBase = decision.RenderForegroundCandidate && inputs.Foreground2DBaseEnabled;
     decision.Path = decision.EffectiveConservativeHybrid
         ? WholeSceneRenderPath::ConservativeHybridUpscale
         : WholeSceneRenderPath::OverlayOperatorUpscale;
@@ -815,7 +907,7 @@ HybridCleanLegacyBlockReason ChooseHybridCleanLegacyBlockReason(
     if (inputs.FinalUpscaleRender3DNative)
         return HybridCleanLegacyBlockReason::FinalUpscaleNative3D;
 
-    if (inputs.CaptureTransportActive)
+    if (inputs.CaptureTransportBlocksCandidate)
         return HybridCleanLegacyBlockReason::CaptureTransportActive;
 
     // Normal WIN0/WIN1 state should not disqualify the whole frame: the hybrid

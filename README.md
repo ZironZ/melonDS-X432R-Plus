@@ -6,20 +6,20 @@
 
 melonDS X432R+ is an experimental fork of
 [melonDS](https://github.com/melonDS-emu/melonDS).
-It is like the old DeSmuME X432R fork, but for users that want to 
-upscale 2D graphics and 3D textures.
+It is like the old DeSmuME X432R fork, but for users that want upscaled
+2D graphics, 3D texture scaling, and widescreen.
 
-This is not the official melonDS release. If you want a stable emulator, 
+This is not the official melonDS release. If you want a stable emulator,
 use the official melonDS builds.
 
-Nintendo DS games use many different graphics tricks, so some enhancements 
-can cause visual problems. In most games, though, you can turn on at least 
+Nintendo DS games use many different graphics tricks, so some enhancements
+can cause visual problems. In most games, though, you can turn on at least
 some of the features and things will look noticeably better.
 
 ## Main Additions
 
 - Anisotropic filtering.
-- 3D texture scaling using the GPU (Spline36, xBRZ, ArtCNN, ArtCNN DN, 
+- 3D texture scaling using the GPU (Spline36, xBRZ, ArtCNN, ArtCNN DN,
   NNEDI3, and CuNNy).
 - Whole-scene 2D scaling modes for UI, sprites, title screens, text, menus, and
   mixed 2D/3D scenes.
@@ -30,14 +30,15 @@ some of the features and things will look noticeably better.
   together as one image. This is less likely to have weird scaling issues than
   the Hybrid mode, but the 3D usually looks softer.
 - Widescreen and FOV options.
-- `3D anti-aliasing` for Classic OpenGL and Compute.
-- A screen sharpening filter for blurry output.
-- Debug tools for whole-scene 2D, texture-scaling inspection, timings, 
+- `3D anti-aliasing`.
+- Screen sharpening and LCD ghosting filters.
+- Debug tools for whole-scene 2D, texture-scaling inspection, timings,
   replays, and renderer comparison.
-- Renderer and FMV fixes.
+- A Vulkan renderer and OpenGL renderer fixes.
+- FMV tearing fixes and full-colour playback to reduce banding.
 
-Most of the enhancements in this fork are GPU-based and require the Classic
-OpenGL or Compute renderer.
+Most of the enhancements in this fork are GPU-based and require Classic OpenGL,
+OpenGL Compute, or Vulkan.
 
 ## How It Looks
 
@@ -52,7 +53,8 @@ OpenGL or Compute renderer.
 ## Getting Started
 
 1. Open Config -> Video settings.
-2. Use `OpenGL (Compute shader)`, or `OpenGL (Classic)` on macOS.
+2. Select `Vulkan (Experimental)` or `OpenGL (Compute shader)`. If neither
+   is available, use `OpenGL (Classic)`.
 3. Click `Recommended settings`.
 4. Try other upscaling algorithms and adjust `Internal resolution` to suit
    your game and GPU.
@@ -62,19 +64,23 @@ They are a starting point. Performance depends on the game and your hardware.
 They set up the advanced options too, so you don't need to go through all of
 those yourself.
 
+In Hybrid, the cutscene video scaler defaults to `Auto`. It uses your screen
+scaler for detected cutscenes and can reduce tearing and colour banding.
+`Enhance video on 3D surfaces` is off by default, so in-game monitors use
+your regular texture settings.
+
 Texture upscaling is left off because it can cause slowdowns, but it is worth
 trying. The example above has it on and uses NNEDI3. Try a few algorithms and
 see what you like. It really depends on the game. If things run too slowly,
 see the suggestions under **If things run slowly** below.
 
 Your widescreen layout, sharpening, and LCD ghosting are left as you set them.
-Your renderer is also kept, except that Recommended settings selects Classic
+Recommended settings keeps Vulkan selected. For OpenGL, it selects Classic
 when Compute isn't supported. If you don't like the changes, click `Cancel`
 before closing the dialog.
 
-The Compute renderer requires a GPU that supports OpenGL 4.3. The native macOS
-build uses Classic OpenGL and cannot use the ArtCNN, ArtCNN DN, NNEDI3, or CuNNy
-algorithms, which require compute shaders. Spline36 and xBRZ are available.
+OpenGL Compute requires OpenGL 4.3. On macOS, Classic OpenGL offers Spline36
+and xBRZ. Select Vulkan to use ArtCNN, ArtCNN DN, NNEDI3 or CuNNy.
 
 The video settings dialog also has helpful tooltips. Click the `?` button
 in the dialog, then click a setting to see what it does.
@@ -141,9 +147,10 @@ the artwork.<br>
 
 ### If things run slowly
 
-Try lowering `Internal resolution` first. Spline36 is often a good choice for
-performance, but try xBRZ too. It can be faster on some hardware and in some
-scenes, including with Hybrid.
+Try lowering `Internal resolution` first. If you are using OpenGL, try using
+`Vulkan (Experimental)` instead, since it is often faster. Spline36 is often
+a good choice for performance, but try xBRZ too. It can be faster on some
+hardware and in some scenes, including with Hybrid.
 
 If Hybrid is still too slow, enable `Advanced settings` and try
 `Native Stack Upscale` or `Presentation Overlay Upscale` on the `2D & screen`
@@ -165,13 +172,13 @@ For slowdowns caused by screen upscaling, you can also enable
 ### Anti-aliasing and final image settings
 
 `3D anti-aliasing` smooths jagged 3D edges. Classic OpenGL uses MSAA. Compute
-forces the DS anti-aliasing effect on. When unchecked, it follows the game's
-setting. If the game already enables it, checking this makes no additional
-difference in Compute.
+and Vulkan force the DS anti-aliasing effect on. When unchecked, it follows
+the game's setting. If the game already enables it, checking this makes no
+additional difference in Compute or Vulkan.
 
 It is worth trying, including with Postprocessing, but it can cause stray
-dark or bright lines in some games. Classic and Compute can also look
-different, so try the other renderer if something looks wrong.
+dark or bright lines in some games. Classic, Compute, and Vulkan can also
+look different, so try another renderer if something looks wrong.
 
 If the image looks too blurry, choose a `Screen sharpening` level under
 `Final image` on the `General` tab.
@@ -190,7 +197,8 @@ sides. Some games hide objects outside their original view, so you may see
 missing scenery.
 
 For supported games, try `Game patch (experimental)` as an alternative, or
-`Fix missing objects (experimental)` in `Advanced settings` for missing scenery.
+`Game-specific widescreen fixes (experimental)` in `Advanced settings` for
+missing scenery.
 
 Touch controls stay in the original center area with Expanded view. Use a
 fresh boot to apply widescreen changes.
@@ -200,6 +208,12 @@ in `Advanced settings`. If thin borders keep the scene boxed in, try
 `Expand scenes behind narrow borders` too. It requires the transitions option.
 Both can help, but can also cause visual problems in some games, so turn them
 off if they make things worse.
+
+For Pokémon Black, White, Black 2 and White 2, enable
+`Game-specific widescreen fixes (experimental)` and
+`Show more of the map in Pokémon` in `Advanced settings` to load extra scenery
+for Expanded view. Save in-game before turning it on or off, then restart the
+game. Save states made with it on won't load with it off, and vice versa.
 
 ## Known Limits
 
@@ -221,6 +235,10 @@ off if they make things worse.
   borders may stay at their original size instead of filling the wider screen.
 - Game patches can stretch menus and effects. Most haven't been tested with
   this emulator, and are ported from TWiLight Menu++'s widescreen collection.
+- `Vulkan (Experimental)` requires a GPU that supports Vulkan 1.1 with compute
+  shaders, or MoltenVK on macOS. It can still have driver issues or look
+  slightly different from OpenGL, so try switching renderers if something looks
+  wrong.
 - `3D anti-aliasing` will sometimes cause sporadic black or bright lines to
   appear.
 
@@ -253,6 +271,9 @@ unless you can reproduce the same problem in an official upstream build with the
 enhancement features disabled.
 
 ## Credits
+
+The Vulkan renderer builds on
+[melonDS PR #2770](https://github.com/melonDS-emu/melonDS/pull/2770).
 
 Scaler algorithms used by this fork:
 

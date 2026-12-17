@@ -21,11 +21,52 @@
 #include "NDS.h"
 #include "GPU.h"
 #include "GPU3D.h"
+#include "OBJSourceLayout.h"
+#include "WideCoverOBJ.h"
 
 namespace melonDS
 {
 using Platform::Log;
 using Platform::LogLevel;
+
+// Only queried when a sprite's bounds touch a candidate native edge pixel.
+// Resolve indexed, untransformed sprites; retain the native pixel whenever
+// the artwork is capture-backed or requires more complex sampling.
+static int WideOBJAtPixel(const GPU& gpu, const GPU2D& engine, const u16* oam, int x, int y, bool window)
+{
+    bool uncertain = false;
+    int capture[16];
+    engine.GetCaptureInfo_OBJ(capture);
+    for (int i = 0; i < 128; ++i)
+    {
+        const u16 a0 = oam[4*i], a1 = oam[4*i+1], a2 = oam[4*i+2];
+        const int transform = (a0 >> 8) & 3, mode = (a0 >> 10) & 3;
+        if (transform == 2 || (mode == 2) != window) continue;
+        const auto size = OBJGeometry::Decode(a0,a1);
+        const int sx = (a1 & 511) >= 256 ? (a1 & 511)-512 : a1 & 511;
+        int u = x-sx, v = (y-a0) & 255;
+        if (u < 0 || u >= size.BoundWidth || v >= size.BoundHeight) continue;
+        if (mode == 3 || transform || (a0 & (1<<12))) { uncertain = true; continue; }
+        if (a1 & (1<<12)) u = size.Width-1-u;
+        if (a1 & (1<<13)) v = size.Height-1-v;
+        const auto src = OBJSourceLayout::Decode(a0,a1,a2,engine.DispCnt);
+        const u32 address = OBJSourceAddress(src.Format,src.Base,src.Stride,u,v);
+        if (capture[(address>>14) & (engine.Num ? 7 : 15)] >= 0) { uncertain = true; continue; }
+        const u8 value = engine.Num ? gpu.ReadVRAM_BOBJ<u8>(address) : gpu.ReadVRAM_AOBJ<u8>(address);
+        if (OBJSourceIndex(src.Format,value,u)) return true;
+    }
+    return uncertain ? -1 : 0;
+}
+
+bool WideCoverOBJAtPixel(const GPU& gpu, const GPU2D& engine, const u16* oam, int x, int y)
+{
+    return WideOBJAtPixel(gpu,engine,oam,x,y,false) != 0;
+}
+
+int WideOBJWindowAtPixel(const GPU& gpu, const GPU2D& engine, const u16* oam, int x, int y)
+{
+    return WideOBJAtPixel(gpu,engine,oam,x,y,true);
+}
 
 // notes on color conversion
 //

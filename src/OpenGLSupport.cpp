@@ -17,11 +17,11 @@
 */
 
 #include "OpenGLSupport.h"
+#include "GraphicsPreparation.h"
 
-#include <unordered_map>
+#include <algorithm>
+#include <cstring>
 #include <vector>
-
-#include <assert.h>
 
 #define XXH_STATIC_LINKING_ONLY
 #include "xxhash/xxhash.h"
@@ -34,43 +34,6 @@ using Platform::LogLevel;
 
 namespace OpenGL
 {
-
-struct ShaderCacheEntry
-{
-    u32 Length;
-    u8* Data;
-    u32 BinaryFormat;
-
-    ShaderCacheEntry(u8* data, u32 length, u32 binaryFmt)
-        : Length(length), Data(data), BinaryFormat(binaryFmt)
-    {
-        assert(data != nullptr);
-    }
-
-    ShaderCacheEntry(const ShaderCacheEntry&) = delete;
-    ShaderCacheEntry(ShaderCacheEntry&& other)
-    {
-        Data = other.Data;
-        Length = other.Length;
-        BinaryFormat = other.BinaryFormat;
-
-        other.Data = nullptr;
-        other.Length = 0;
-        other.BinaryFormat = 0;
-    }
-
-    ~ShaderCacheEntry()
-    {
-        if (Data) // check whether it was moved
-            delete[] Data;
-    }
-};
-
-std::unordered_map<u64, ShaderCacheEntry> ShaderCache;
-std::vector<u64> NewShaders;
-
-constexpr u32 ShaderCacheMagic = 0x11CAC4E1;
-constexpr u32 ShaderCacheVersion = 1;
 
 bool ClearErrors()
 {
@@ -85,117 +48,89 @@ bool ClearErrors()
     return false;
 }
 
-void LoadShaderCache()
+// Include every input to the linker, including bindings made outside GLSL.
+// Separate stages and strings by length. A shader's debug name is immaterial.
+bool ProgramBinary::Restore(GLuint program, const std::string& first, const std::string* second,
+                            std::initializer_list<AttributeTarget> inputs,
+                            std::initializer_list<AttributeTarget> outputs, const std::string& name)
 {
-    // for now the shader cache only contains only compute shaders
-    // because they take the longest to compile
-    Platform::FileHandle* file = Platform::OpenLocalFile("shadercache", Platform::FileMode::Read);
-    if (file == nullptr)
+    if (!glProgramBinary || !glGetProgramBinary || !glProgramParameteri ||
+        !glGetIntegerv || !glGetString || !ShaderCache::Available())
+        return false;
+
+    GLint count = 0;
+    glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &count);
+    if (count <= 0 || count > 256) return false;
+
+    XXH3_state_t state{};
+    XXH3_128bits_reset(&state);
+    auto add = [&](const void* data, size_t size) {
+        XXH3_128bits_update(&state, &size, sizeof(size));
+        XXH3_128bits_update(&state, data, size);
+    };
+    for (GLenum query : {GL_VENDOR, GL_RENDERER, GL_VERSION, GL_SHADING_LANGUAGE_VERSION})
     {
-        Log(LogLevel::Error, "Could not find shader cache\n");
-        return;
+        const auto* text = reinterpret_cast<const char*>(glGetString(query));
+        if (!text) return false;
+        add(text, std::strlen(text));
     }
-
-    u32 magic, version, numPrograms;
-    if (Platform::FileRead(&magic, 4, 1, file) != 1 || magic != ShaderCacheMagic)
+    GLint profile = 0, flags = 0;
+    glGetIntegerv(GL_CONTEXT_PROFILE_MASK, &profile);
+    glGetIntegerv(GL_CONTEXT_FLAGS, &flags);
+    const GLint recipe[] = {1, profile, flags, second ? GL_VERTEX_SHADER : GL_COMPUTE_SHADER};
+    add(recipe, sizeof(recipe));
+    add(first.data(), first.size());
+    if (second) add(second->data(), second->size());
+    for (const auto& bindings : {inputs, outputs})
     {
-        Log(LogLevel::Error, "Shader cache file has invalid magic\n");
-        goto fileInvalid;
-    }
-
-    if (Platform::FileRead(&version, 4, 1, file) != 1 || version != ShaderCacheVersion)
-    {
-        Log(LogLevel::Error, "Shader cache file has bad version\n");
-        goto fileInvalid;
-    }
-
-    if (Platform::FileRead(&numPrograms, 4, 1, file) != 1)
-    {
-        Log(LogLevel::Error, "Shader cache file invalid program count\n");
-        goto fileInvalid;
-    }
-
-    // not the best approach, because once changes pile up
-    // we read and overwrite the old files
-    for (u32 i = 0; i < numPrograms; i++)
-    {
-        int error = 3;
-
-        u32 length, binaryFormat;
-        u64 sourceHash;
-        error -= Platform::FileRead(&sourceHash, 8, 1, file);
-        error -= Platform::FileRead(&length, 4, 1, file);
-        error -= Platform::FileRead(&binaryFormat, 4, 1, file);
-
-        if (error != 0)
+        const size_t n = bindings.size();
+        add(&n, sizeof(n));
+        for (const auto& binding : bindings)
         {
-            Log(LogLevel::Error, "Invalid shader cache entry\n");
-            goto fileInvalid;
+            add(&binding.Location, sizeof(binding.Location));
+            add(binding.Name, std::strlen(binding.Name));
         }
-
-        u8* data = new u8[length];
-        if (Platform::FileRead(data, length, 1, file) != 1)
-        {
-            Log(LogLevel::Error, "Could not read shader cache entry data\n");
-            delete[] data;
-            goto fileInvalid;
-        }
-
-        ShaderCache.erase(sourceHash);
-        ShaderCache.emplace(sourceHash, ShaderCacheEntry(data, length, binaryFormat));
     }
-
-fileInvalid:
-    Platform::CloseFile(file);
+    const auto hash = XXH3_128bits_digest(&state);
+    Id = {hash.low64, hash.high64};
+    const auto bytes = ShaderCache::Read(ShaderCache::Backend::OpenGL, Id);
+    if (bytes.size() > sizeof(GLenum))
+    {
+        GLenum format;
+        std::memcpy(&format, bytes.data(), sizeof(format));
+        std::vector<GLint> formats(count);
+        glGetIntegerv(GL_PROGRAM_BINARY_FORMATS, formats.data());
+        if (std::find(formats.begin(), formats.end(), GLint(format)) != formats.end())
+        {
+            NotifyGraphicsPreparation();
+            glProgramBinary(program, format, bytes.data()+sizeof(format), GLsizei(bytes.size()-sizeof(format)));
+            GLint linked = GL_FALSE;
+            glGetProgramiv(program, GL_LINK_STATUS, &linked);
+            if (linked == GL_TRUE) return true;
+            Log(LogLevel::Warn, "OpenGL: driver rejected cached %s, recompiling from source\n", name.c_str());
+            ClearErrors();
+        }
+    }
+    // The program has no attached shaders yet. A failed binary link can
+    // be relinked from source, including its original attribute bindings.
+    glProgramParameteri(program, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
+    Missing = true;
+    return false;
 }
 
-void SaveShaderCache()
+void ProgramBinary::Save(GLuint program) const
 {
-    Platform::FileHandle* file = Platform::OpenLocalFile("shadercache", Platform::FileMode::ReadWrite);
-
-    if (file == nullptr)
-    {
-        Log(LogLevel::Error, "Could not open or create shader cache file\n");
-        return;
-    }
-
-    int written = 3;
-    u32 magic = ShaderCacheMagic, version = ShaderCacheVersion, numPrograms = ShaderCache.size();
-    written -= Platform::FileWrite(&magic, 4, 1, file);
-    written -= Platform::FileWrite(&version, 4, 1, file);
-    written -= Platform::FileWrite(&numPrograms, 4, 1, file);
-
-    if (written != 0)
-    {
-        Log(LogLevel::Error, "Could not write shader cache header\n");
-        goto writeError;
-    }
-
-    Platform::FileSeek(file, 0, Platform::FileSeekOrigin::End);
-
-    printf("new shaders %zu\n", NewShaders.size());
-
-    for (u64 newShader : NewShaders)
-    {
-        int error = 4;
-        auto it = ShaderCache.find(newShader);
-
-        error -= Platform::FileWrite(&it->first, 8, 1, file);
-        error -= Platform::FileWrite(&it->second.Length, 4, 1, file);
-        error -= Platform::FileWrite(&it->second.BinaryFormat, 4, 1, file);
-        error -= Platform::FileWrite(it->second.Data, it->second.Length, 1, file);
-
-        if (error != 0)
-        {
-            Log(LogLevel::Error, "Could not insert new shader cache entry\n");
-            goto writeError;
-        }
-    }
-
-writeError:
-    Platform::CloseFile(file);
-
-    NewShaders.clear();
+    if (!Missing) return;
+    GLint size = 0;
+    glGetProgramiv(program, GL_PROGRAM_BINARY_LENGTH, &size);
+    if (size <= 0 || size_t(size) > ShaderCache::MaxEntryBytes - sizeof(GLenum)) return;
+    std::vector<u8> bytes(sizeof(GLenum) + size);
+    GLenum format = 0;
+    GLsizei written = 0;
+    glGetProgramBinary(program, size, &written, &format, bytes.data()+sizeof(format));
+    if (written <= 0 || written > size) return;
+    std::memcpy(bytes.data(), &format, sizeof(format));
+    ShaderCache::Write(ShaderCache::Backend::OpenGL, Id, bytes.data(), sizeof(format)+written);
 }
 
 bool CompilerShader(GLuint& id, const std::string& source, const std::string& name, const std::string& type)
@@ -212,6 +147,7 @@ bool CompilerShader(GLuint& id, const std::string& source, const std::string& na
     int len = source.length();
     glShaderSource(id, 1, &sourceC, &len);
 
+    NotifyGraphicsPreparation();
     glCompileShader(id);
 
     glGetShaderiv(id, GL_COMPILE_STATUS, &res);
@@ -275,24 +211,8 @@ bool CompileComputeProgram(GLuint& result, const std::string& source, const std:
     result = glCreateProgram();
     if (!result) return false;
 
-    /*u64 sourceHash = XXH64(source.data(), source.size(), 0);
-    auto it = ShaderCache.find(sourceHash);
-    if (it != ShaderCache.end())
-    {
-        glProgramBinary(result, it->second.BinaryFormat, it->second.Data, it->second.Length);
-
-        GLint linkStatus;
-        glGetProgramiv(result, GL_LINK_STATUS, &linkStatus);
-        if (linkStatus == GL_TRUE)
-        {
-            Log(LogLevel::Info, "Restored shader %s from cache\n", name.c_str());
-            return true;
-        }
-        else
-        {
-        }
-    }*/
-    Log(LogLevel::Error, "Shader %s from cache was rejected\n", name.c_str());
+    ProgramBinary binary;
+    if (binary.Restore(result, source, nullptr, {}, {}, name)) return true;
 
     GLuint shader = 0;
     bool linkingSucess = false;
@@ -313,18 +233,7 @@ error:
         glDeleteProgram(result);
         result = 0;
     }
-    /*else
-    {
-        GLint length;
-        GLenum format;
-        glGetProgramiv(result, GL_PROGRAM_BINARY_LENGTH, &length);
-
-        u8* buffer = new u8[length];
-        glGetProgramBinary(result, length, nullptr, &format, buffer);
-
-        ShaderCache.emplace(sourceHash, ShaderCacheEntry(buffer, length, format));
-        NewShaders.push_back(sourceHash);
-    }*/
+    else binary.Save(result);
 
     return linkingSucess;
 }
@@ -338,16 +247,18 @@ bool CompileVertexFragmentProgram(GLuint& result,
     result = 0;
     if (!glCreateProgram || !glDeleteProgram || !glCreateShader || !glDeleteShader)
         return false;
+    ProgramBinary binary;
+    result = glCreateProgram();
+    if (!result) return false;
+    if (binary.Restore(result, vs, &fs, vertexInAttrs, fragmentOutAttrs, name)) return true;
     GLuint shaders[2] =
     {
         glCreateShader(GL_VERTEX_SHADER),
         glCreateShader(GL_FRAGMENT_SHADER)
     };
-    result = glCreateProgram();
-
     bool linkingSucess = false;
 
-    if (!result || !shaders[0] || !shaders[1])
+    if (!shaders[0] || !shaders[1])
         goto error;
 
     if (!CompilerShader(shaders[0], vs, name, "vertex"))
@@ -367,6 +278,7 @@ bool CompileVertexFragmentProgram(GLuint& result,
     }
 
     linkingSucess = LinkProgram(result, shaders, 2);
+    if (linkingSucess) binary.Save(result);
 
 error:
     if (shaders[1]) glDeleteShader(shaders[1]);

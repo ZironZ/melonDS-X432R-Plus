@@ -29,6 +29,41 @@ These synthetic CPU tests need no game files or graphics context. See
 
 ### Renderer and export tests
 
+The video-settings test opens the tabbed dialog with temporary configuration
+and dummy SDL devices. It checks renderer selection, Vulkan control visibility,
+filter and resolution values, and Cancel restoration. It also runs in builds
+with Vulkan disabled.
+
+Vulkan builds with renderer tests enabled also provide
+`vulkan-capture-texture-tests`. It checks retained RGB6 samples through 3D
+texturing, positive and negative repeat and mirror coordinates, texture VRAM
+wrap, partial native texture pages, native framebuffer parity, and guest VRAM
+at 2x, 3x, and 4x. Expected texture samples respect the shared compute raster's
+DS 12.4 coordinate precision. Capture and raster debug exports are normalized
+to the same RGB8 encoding while retaining every RGB6 value.
+
+`vulkan-upscale-tests` checks NNEDI3 and both shared ArtCNN models at 2x, 3x, and 4x,
+including half-float intermediate rounding, both screens, and both framebuffer
+slots. When OpenGL compute is available, it compares identical native inputs
+against the OpenGL kernels and their final resolve with a one-level RGB8
+channel tolerance. ArtCNN includes RGB/YUVA conversion, the residual connection,
+depth-to-space, chroma reconstruction, and fragment-equivalent half-float
+truncation. The Vulkan raster suite also checks neural fallback rows
+beside live scaled 3D and capture, including exact native framebuffer and guest
+RGB555 parity.
+
+`vulkan-cunny-tests` checks the shared CuNNy 4x32 model at 2x/3x/4x,
+including packed RGBA16F feature planes, bilinear native residuals, Spline36
+resolution, CPU/GPU input equivalence, and both retained display slots. Combined
+builds compare the original OpenGL kernels within the existing one-level neural
+filter bound. This is not a claim of bit-identical OpenGL arithmetic.
+
+`vulkan-window-tests` checks generic CPU/GPU buffer composition, offsets,
+rotation, scaling, overlays, resize, retained native rows, and Win32 WSI lifetime.
+`vulkan-window-lifecycle-tests` and `vulkan-window-dpi-tests` exercise real Qt
+windows without game data: resize, physical DPI extent, fullscreen,
+minimize/restore, secondary windows, and presenter switching during paused redraws.
+
 With the frontend build dependencies installed, enable the additional tests:
 
 ```sh
@@ -57,6 +92,39 @@ Some tests deliberately introduce bugs to check that the tests detect them.
 These are called negative controls. Their expected failure counts as a pass
 in CTest. A shader compilation error or failure to create an OpenGL context
 is not the intended result and should be investigated.
+
+### Checking display capture
+
+When a game edits a captured pixel in VRAM and blends the image back into the
+same bank, the blend must see the edit immediately. Untouched pixels in the
+retained high-resolution image keep their subpixel detail. The Classic and
+Compute routing tests exercise this with opaque and transparent edits beside a
+4× triangle edge. Run the routing and partial-capture checks with:
+
+```sh
+ctest --test-dir build -R '^lcd-(routes|partial)-(classic|compute|vulkan)$' --output-on-failure
+```
+
+### Comparing GPU timings
+
+On a system with Vulkan and OpenGL 4.3, add `-DENABLE_VULKANRENDERER=ON` to
+the renderer-test build above. Run the same synthetic compute workload on each
+backend from the repository root:
+
+```sh
+./build/melonDS --test-renderer-clocks gl block 2
+./build/melonDS --test-renderer-clocks vulkan block 2
+```
+
+Each command warms up, measures for two seconds and checks its output. Divide
+`computeSpanNS` by `dispatches` in the printed `CLOCK_PROBE` result to get
+average GPU nanoseconds per dispatch. This measures the compute workload.
+Gameplay FPS also includes emulation, composition and presentation.
+
+For a gameplay comparison, use the same replay, starting state, settings and
+frame range on each renderer. Give each run its own writable saves, firmware
+and output directory. Keep the original inputs and expected images separate
+from generated results.
 
 ## What the tests cover
 

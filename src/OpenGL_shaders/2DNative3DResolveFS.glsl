@@ -3,6 +3,27 @@
 
 #version 140
 
+#ifdef VULKAN_NATIVE_3D_RESOLVE
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform usampler2D Source3DTex;
+struct Native3DProducts { uint visual, semantics, compositor; };
+layout(std430, binding = 1) writeonly buffer Products { Native3DProducts pixels[]; } resolved;
+layout(push_constant) uniform Parameters { int filterMode, coverageAware, representative, split; ivec2 sourceOrigin, sourceSize; } cmd;
+#define uFilterMode (cmd.filterMode & 255)
+#define uCoverageAware (cmd.coverageAware != 0)
+#define uRepresentativeSemantics (cmd.representative != 0)
+#define uSplitSemantics (cmd.split != 0)
+vec4 oVisualResolve, oSemantics, oCompositorInput;
+vec4 Native3DFetch(ivec2 p)
+{
+    uint color = texelFetch(Source3DTex, p + cmd.sourceOrigin, 0).r;
+    uvec4 values = (uvec4(color) >> uvec4(0, 8, 16, 24)) & uvec4(63, 63, 63, 31);
+    // Match the GL compute renderer's normalized RGBA8 source texture.
+    values = (values * 255u + uvec4(31, 31, 31, 15)) / uvec4(63, 63, 63, 31);
+    return vec4(values) / 255.0;
+}
+ivec2 Native3DSourceSize() { return cmd.sourceSize; }
+#else
 uniform sampler2D Source3DTex;
 uniform int uFilterMode;
 uniform bool uCoverageAware;
@@ -14,6 +35,9 @@ smooth in vec4 fTexcoord;
 out vec4 oVisualResolve;
 out vec4 oSemantics;
 out vec4 oCompositorInput;
+vec4 Native3DFetch(ivec2 p) { return texelFetch(Source3DTex, p, 0); }
+ivec2 Native3DSourceSize() { return textureSize(Source3DTex, 0); }
+#endif
 
 const int Filter_Area = 0;
 const int Filter_Linear = 1;
@@ -29,8 +53,8 @@ struct ResolveResult
 
 vec4 FetchClamped(ivec2 coord)
 {
-    ivec2 size = textureSize(Source3DTex, 0);
-    return texelFetch(Source3DTex, clamp(coord, ivec2(0), size - ivec2(1)), 0);
+    ivec2 size = Native3DSourceSize();
+    return Native3DFetch(clamp(coord, ivec2(0), size - ivec2(1)));
 }
 
 float SamplePresence(vec4 sampleColor)
@@ -77,8 +101,15 @@ ResolveResult SampleArea(ivec2 dstCoord, ivec2 srcSize)
 
 ResolveResult SampleLinear(ivec2 dstCoord, ivec2 srcSize)
 {
+#ifdef VULKAN_NATIVE_3D_RESOLVE
+    // All admitted sources are integer multiples of the native screen. At odd
+    // scales the center is a single texel; spurious weights can turn RGB from
+    // an adjacent covered texel into the entire normalized color.
+    vec2 srcCoord=(vec2(dstCoord)+0.5)*vec2(srcSize/ivec2(256,192))-0.5;
+#else
     vec2 dstSize = vec2(256.0, 192.0);
     vec2 srcCoord = ((vec2(dstCoord) + vec2(0.5)) / dstSize) * vec2(srcSize) - vec2(0.5);
+#endif
     ivec2 base = ivec2(floor(srcCoord));
     vec2 frac = fract(srcCoord);
 
@@ -159,14 +190,21 @@ void OutputNativeProducts(ResolveResult visualResolve, vec4 representative)
     oCompositorInput = vec4(visualResolve.color.rgb, semanticAlpha);
 }
 
-void main()
+void ResolveNative3D(ivec2 dstCoord)
 {
-    ivec2 dstCoord = ivec2(floor(fTexcoord.xy));
-    ivec2 srcSize = textureSize(Source3DTex, 0);
+    ivec2 srcSize = Native3DSourceSize();
+#ifdef VULKAN_NATIVE_3D_RESOLVE
+    if ((cmd.filterMode & 256) != 0)
+    {
+        vec4 color = SampleRepresentative(dstCoord, srcSize);
+        OutputNativeProducts(ResolveResult(color, SamplePresence(color)), color);
+        return;
+    }
+#endif
 
     if (srcSize == ivec2(256, 192))
     {
-        vec4 color = texelFetch(Source3DTex, dstCoord, 0);
+        vec4 color = Native3DFetch(dstCoord);
         OutputNativeProducts(ResolveResult(color, SamplePresence(color)), color);
         return;
     }
@@ -181,3 +219,16 @@ void main()
 
     OutputNativeProducts(visualResolve, SampleRepresentative(dstCoord, srcSize));
 }
+
+#ifdef VULKAN_NATIVE_3D_RESOLVE
+void main()
+{
+    uvec2 p = gl_GlobalInvocationID.xy;
+    if (p.x >= 256u || p.y >= 192u) return;
+    ResolveNative3D(ivec2(p));
+    resolved.pixels[p.y * 256u + p.x] = Native3DProducts(packUnorm4x8(oVisualResolve),
+        packUnorm4x8(oSemantics), packUnorm4x8(oCompositorInput));
+}
+#else
+void main() { ResolveNative3D(ivec2(floor(fTexcoord.xy))); }
+#endif

@@ -3,9 +3,138 @@
 #include "PolicyTestHarness.h"
 #include "WideWindowPolicy.h"
 #include "WideCoverPolicy.h"
+#include "WideCoverOBJ.h"
+#include "WideScenePlan.h"
+#include "WindowScanlineLatch.h"
 #include <array>
+#include <cstring>
+#include "../renderer/reference/GLWindowLatchBeforeVulkan.h"
+#include "../renderer/reference/GLWideCoverLoopBeforeVulkan.h"
 
 using namespace melonDS;
+POLICY_TEST(WideSourceACanvasPrecedesTheLCDDisplayMux)
+{
+    WideSceneRows rows{};
+    for(auto& row:rows[0])
+    {
+        row.Enable3D=1;row.BGPrio[0]=0;row.SourceLayer=2;
+        row.Display={-1,1,16,s32(1u|WideSceneRow::DirectVRAM|(4u<<WideSceneRow::CaptureShift))};
+        row.BlendCnt=1|(2u<<6);row.BlendCoef[2]=5;
+    }
+    const auto display=BuildWideLiveFramePlan(rows,342,192);
+    const auto capture=BuildWideLiveFramePlan(rows,342,192,true);
+    for(u32 y=0;y<192;++y)for(u32 side=0;side<2;++side)
+    {
+        CHECK_EQ(display.Edges[y].Current[side],WideEdgeVisible);
+        CHECK_EQ(capture.Edges[y].Current[side]&3u,WideEdgeVisible);
+        CHECK_EQ((capture.Edges[y].Current[side]>>2)&3u,2u);
+        CHECK_EQ((capture.Edges[y].Current[side]>>4)&31u,5u);
+        CHECK_EQ(u32(capture.Display[y][3]),1u);
+        CHECK_EQ(u32(rows[0][y].Display[3]),1u|WideSceneRow::DirectVRAM|(4u<<WideSceneRow::CaptureShift));
+    }
+}
+
+POLICY_TEST(WideLetterboxRequiresOneStableWindowAndBlackBars)
+{
+    WideSceneRows rows{};
+    for (int y=0;y<192;++y)
+    {
+        auto& row=rows[0][y];
+        row.Display={-1,0,0,3}; row.Enable3D=1; row.BGPrio[0]=0;
+        row.WinRegs=0xFF21FF00; // WIN1 enables BG0 and effects.
+        if (y>=20 && y<172)
+        {
+            row.WinMask=16; row.WinPos[2]=7; row.WinPos[3]=249;
+        }
+    }
+    auto plan=BuildWideLiveFramePlan(rows,342,192);
+    for (int y=0;y<192;++y)
+    {
+        const bool active=y>=20 && y<172;
+        CHECK_EQ(plan.Display[y][3]>>12,active?7:0);
+        for (int side=0;side<2;++side)
+            CHECK_EQ(plan.Edges[y].Current[side]&3u,active?3u:1u);
+    }
+    CHECK_EQ(BuildWideLiveFramePlan(rows,342,192,true).Display[96][3]>>12,0);
+    CHECK_EQ(BuildWideLiveFramePlan(rows,342,192,false,false).Display[96][3]>>12,0);
+    auto& row=rows[0][68]; const auto original=row;
+    row.WinPos[2]=8; CHECK_EQ(FindWideLetterbox(rows[0].data()).Inset,0); // Iris.
+    row=original; row.WinMask=0; CHECK_EQ(FindWideLetterbox(rows[0].data()).Inset,0);
+    row=original; row.OBJWindowEnabled=1; CHECK_EQ(FindWideLetterbox(rows[0].data()).Inset,0);
+    row=original; row.BackColor=0x7FFF; CHECK_EQ(FindWideLetterbox(rows[0].data()).Inset,0);
+    row=original;
+    for (auto& scan:rows[0]) { scan.WinRegs|=16; scan.EnableOBJ=1; }
+    CHECK_EQ(FindWideLetterbox(rows[0].data()).Inset,0); // HUD could occupy the inset.
+}
+
+POLICY_TEST(WideLetterboxWithSpritesRequiresClearNativeInsets)
+{
+    WideSceneRows rows{};
+    std::array<u8,192> edges{};
+    for (int y=0; y<192; ++y)
+    {
+        auto& row=rows[0][y];
+        row.Display={-1,0,0,3}; row.Enable3D=1; row.BGPrio[0]=0; row.EnableOBJ=1;
+        row.WinRegs=0x3FFFFF30; // WIN0 enables all layers. OBJ is also visible outside.
+        if (y>=21 && y<171)
+        {
+            row.WinMask=2; row.WinPos[0]=1; row.WinPos[1]=255;
+        }
+        else edges[y]=3; // Sprites in the black bars keep their native pixels.
+    }
+    CHECK_EQ(FindWideLetterbox(rows[0].data()).Inset,0);
+    const auto plan=BuildWideLiveFramePlan(rows,342,192,false,true,edges.data());
+    for (int y=0; y<192; ++y)
+        CHECK_EQ(plan.Display[y][3]>>WideSceneRow::LetterboxShift,y>=21 && y<171 ? 1 : 0);
+    for (u8 side : {1,2})
+    {
+        edges[96]=side;
+        CHECK_EQ(FindWideLetterbox(rows[0].data(),edges.data()).Inset,0);
+    }
+    edges[96]=0;
+    rows[0][96].WinPos[1]=254;
+    CHECK_EQ(FindWideLetterbox(rows[0].data(),edges.data()).Inset,0);
+}
+
+POLICY_TEST(WideCoverSpriteBoundsPreserveWrappedAndDoubleSizeCoverage)
+{
+    std::array<u16,512> oam{};
+    for(u32 i=0;i<128;++i)oam[i*4]=0x200;
+    oam[0]=250;oam[1]=250;
+    auto bounds=WideCoverOBJBounds::Decode(oam.data(),0);
+    CHECK_EQ(bounds.Count,1u);
+    CHECK_EQ(bounds.HorizontalOverlap(0),2u);
+    CHECK_EQ(bounds.HorizontalOverlap(1),2u);
+    CHECK_EQ(bounds.HorizontalOverlap(2),0u);
+    CHECK_EQ(bounds.Columns(0).count(),6u);
+    CHECK_EQ(bounds.Columns(0).test(249),false);
+    CHECK_EQ(bounds.Columns(0).test(250),true);
+    CHECK_EQ(bounds.Columns(0).test(255),true);
+    // An affine double-size sprite wraps through the top and left edges.
+    oam[0]=248|0x300;oam[1]=504;
+    bounds=WideCoverOBJBounds::Decode(oam.data(),0);
+    CHECK_EQ(bounds.HorizontalOverlap(0),1u);
+    CHECK_EQ(bounds.HorizontalOverlap(7),1u);
+    CHECK_EQ(bounds.HorizontalOverlap(8),0u);
+    CHECK_EQ(bounds.Columns(0).count(),8u);
+    // Interior HUD sprites do not forbid borrowing the entire perimeter.
+    oam[0]=40;oam[1]=100|0x4000;
+    bounds=WideCoverOBJBounds::Decode(oam.data(),0);
+    CHECK_EQ(bounds.HorizontalOverlap(40),0u);
+    CHECK_EQ(bounds.Columns(40).count(),16u);
+    CHECK_EQ(bounds.Columns(40).test(100),true);
+    CHECK_EQ(bounds.Columns(40).test(115),true);
+    CHECK_EQ(bounds.Columns(40).test(116),false);
+    // Match GL's rejection of invisible/unsupported bitmap sprites.
+    oam[0]=40|0xC00;oam[2]=0;
+    CHECK_EQ(WideCoverOBJBounds::Decode(oam.data(),0).Count,0u);
+    oam[2]=0x1000;
+    CHECK_EQ(WideCoverOBJBounds::Decode(oam.data(),0).Count,1u);
+    CHECK_EQ(WideCoverOBJBounds::Decode(oam.data(),0x60).Count,0u);
+    CHECK_EQ(WideCoverSpriteOverlaps(-8,-8,16,16,0,0),true);
+    CHECK_EQ(WideCoverSpriteOverlaps(-8,-8,16,16,8,0),false);
+}
+
 namespace
 {
 struct WindowRow
@@ -14,6 +143,8 @@ struct WindowRow
     s32 WinPos[4] = {256, 256, 256, 256};
     u32 BGPrio[4] = {}, EnableOBJ = 1, Enable3D = 1;
     u32 BlendCnt = 0, BlendCoef[4] = {}, BackColor = 0;
+    s32 BGOffset[4][2]{};
+    u32 BGMosaicEnable[4]{};
 };
 struct NarrowBorderSettings
 {
@@ -33,6 +164,133 @@ struct NarrowBorderSettings
         WideMelon::ExtendWindows = Extend;
     }
 };
+}
+
+POLICY_TEST(WideSkyContinuesAnInsetEdgeOnlyAcrossTallBands)
+{
+    std::array<u8,65536> vram{};
+    std::array<u8,512> palette{};
+    palette[2] = 31;
+    // Tile 0 is empty, tile 1 opaque, tile 2 has one transparent column.
+    std::fill_n(vram.data()+8192+32,64,0x11);
+    for (int y=0;y<8;++y) vram[8192+64+y*4]=0x10;
+    WideTextCoverSource source{vram.data(),65535,palette.data(),256,256,0,8192,false};
+    std::array<WindowRow,192> rows{};
+    for (int y=0;y<192;++y)
+    {
+        rows[y].BGOffset[1][1]=y;
+        rows[y].BGPrio[0]=1;
+        rows[y].BGPrio[2]=rows[y].BGPrio[3]=~0u;
+    }
+    for (int tilesHigh : {4,24})
+    {
+        for (int i=0;i<tilesHigh*32;++i) vram[i*2]=i%32==0 ? 2 : 1;
+        u32 policies[192][2]{};
+        BuildWideTextCoverPolicies(source,rows.data(),1,WideTextCoverSource::Transparent,8,16,
+            policies,nullptr,[](int,int,bool){return false;});
+        CHECK_EQ(policies[10][0]!=0,tilesHigh==24);
+        CHECK_EQ(policies[10][1]!=0,tilesHigh==24);
+    }
+}
+
+POLICY_TEST(WideFlyBannerContinuesWithinItsHardwareWindow)
+{
+    std::array<u8,65536> vram{};
+    std::array<u8,512> palette{};
+    std::fill_n(vram.data()+8192+32,32,0x11);
+    palette[2]=31;
+    palette[4]=63;
+    std::fill_n(vram.data()+8192+64,32,0x22);
+    for (int y=7;y<17;++y)
+        for (int x=0;x<32;++x) vram[(y*32+x)*2]=x==31 ? 2 : 1;
+    WideTextCoverSource source{vram.data(),65535,palette.data(),256,256,0,8192,false};
+    std::array<WindowRow,192> rows{};
+    for (int y=0;y<192;++y)
+    {
+        auto& row=rows[y];
+        row.WinMask=y>=56 && y<136 ? 2 : 0;
+        row.WinRegs=0x18FFFF37; row.WinPos[0]=0; row.WinPos[1]=255;
+        row.BGPrio[0]=1; row.BGPrio[3]=0;
+        row.BGPrio[1]=row.BGPrio[2]=~0u;
+        row.BGOffset[3][1]=y;
+    }
+    u32 policies[192][2]{};
+    BuildWideTextCoverPolicies(source,rows.data(),3,WideTextCoverSource::Transparent,0,192,
+        policies,nullptr,[](int,int,bool){return true;});
+    for (int side : {0,1})
+    {
+        CHECK_EQ(policies[55][side],0u);
+        CHECK_EQ((policies[96][side]>>9)&65535,31u);
+        CHECK_EQ(policies[136][side],0u);
+        CHECK_EQ(policies[96][side]&WideCoverEdgePixel,0u); // A possible OBJ occupies the outside column.
+    }
+    rows[95].WinPos[0]=1; // Both edge columns expose BG0.
+    rows[97].Enable3D=0;
+    rows[98].BGPrio[1]=0; // Another enabled background is above BG0 outside.
+    BuildWideTextCoverPolicies(source,rows.data(),3,WideTextCoverSource::Transparent,0,192,
+        policies,nullptr,[](int,int,bool nativePixel){return !nativePixel;});
+    CHECK_EQ(policies[95][0]&WideCoverEdgePixel,WideCoverEdgePixel);
+    CHECK_EQ(policies[95][1]&WideCoverEdgePixel,WideCoverEdgePixel);
+    CHECK_EQ(policies[96][0]&WideCoverEdgePixel,0u);
+    CHECK_EQ(policies[96][1]&WideCoverEdgePixel,WideCoverEdgePixel);
+    CHECK_EQ(policies[97][1]&WideCoverEdgePixel,0u);
+    CHECK_EQ(policies[98][1]&WideCoverEdgePixel,0u);
+}
+
+POLICY_TEST(WideTextPerimeterLoopMatchesFrozenGL)
+{
+    NarrowBorderSettings settings;
+    std::array<u8,65536> vram{};std::array<u8,512> palette{};
+    std::fill_n(vram.data()+8192,32,0x11);palette[2]=0;palette[3]=0x7C;
+    for(u32 scenario=0;scenario<12;++scenario)
+    {
+        auto memory=vram;
+        if(scenario==1)memory[0]=1; // One native edge is transparent.
+        if(scenario==2)memory[32]=1; // An interior hole still permits both edges.
+        WideTextCoverSource source{memory.data(),65535,palette.data(),scenario==11?512u:256u,256,0,8192,false};
+        std::array<WindowRow,192> rows{};
+        for(u32 y=0;y<192;++y)
+        {
+            auto& row=rows[y];row.BGPrio[0]=1;row.BGPrio[1]=0;row.BGPrio[2]=row.BGPrio[3]=~0u;
+            row.BGOffset[1][0]=scenario==11?320:0;row.BGOffset[1][1]=y;
+            row.BGMosaicEnable[1]=scenario==3&&y==50;
+            if(scenario==4)row.BGPrio[0]=0;
+            if(scenario==5)row.BGPrio[1]=~0u;
+            if(scenario==6){row.BlendCnt=(3u<<6)|2;row.BlendCoef[2]=16;}
+            if(scenario==7){row.WinMask=2;row.WinPos[0]=0;row.WinPos[1]=128;row.WinRegs=0x3F3F3F01;}
+            if(scenario==8){row.OBJWindowEnabled=1;row.WinRegs=0xFFFFFFFF;}
+            if(scenario==9)row.EnableOBJ=0;
+        }
+        const auto overlap=[&](int x,int y,bool = false){return scenario==10&&((x<8&&y<32)||(x>240&&y>159));};
+        for(auto range:{std::array<int,2>{0,192},{4,100},{190,192}})
+        {
+            u32 actual[192][2]{},expected[192][2]{},vertical[256][2]{},oldVertical[256][2]{};
+            BuildWideTextCoverPolicies(source,rows.data(),1,0x7C00,range[0],range[1],actual,vertical,overlap);
+            OriginalWideCover::BuildWideTextCoverPolicies(source,rows.data(),1,0x7C00,range[0],range[1],expected,oldVertical,overlap);
+            CHECK(std::memcmp(actual,expected,sizeof(actual))==0);
+            CHECK(std::memcmp(vertical,oldVertical,sizeof(vertical))==0);
+            if(scenario==0&&range[0]==0){CHECK(actual[0][0]);CHECK(vertical[128][0]);}
+        }
+    }
+}
+
+POLICY_TEST(WindowScanlineLatchMatchesFrozenGL)
+{
+    struct Engine{u32 DispCnt;u8 WinCnt[4],Win0Coords[4],Win1Coords[4],Win0Active,Win1Active;};
+    constexpr std::array<int,2> bounds[]{{0,255},{255,0},{255,255},{16,128},{0,0},{56,255}};
+    for(u32 enabled=0;enabled<8;++enabled)for(u8 a=0;a<4;++a)for(u8 b=0;b<4;++b)
+    for(const auto x:bounds)for(const auto y:bounds)for(u32 proof:{0u,2u,62u})
+    {
+        const Engine engine{enabled<<13,{0x3F,0x17,0x20,0xFF},
+            {u8(x[0]),u8(x[1]),0,191},{u8(y[0]),u8(y[1]),0,191},a,b};
+        WindowRow actual{},reference{};
+        const auto after=LatchWindowScanline(actual,engine,proof);
+        const auto original=OriginalGLWindowLatch(reference,engine,proof);
+        CHECK(after==original);CHECK_EQ(actual.WinRegs,reference.WinRegs);
+        CHECK_EQ(actual.WinMask,reference.WinMask);CHECK_EQ(actual.OBJWindowEnabled,reference.OBJWindowEnabled);
+        for(u32 i=0;i<4;++i)CHECK_EQ(actual.WinPos[i],reference.WinPos[i]);
+        CHECK_EQ(engine.Win0Active,a);CHECK_EQ(engine.Win1Active,b);
+    }
 }
 
 POLICY_TEST(WideNarrowBorderOptInUsesInteriorVisibilityAndEffects)
@@ -108,6 +366,24 @@ POLICY_TEST(WideNarrowBorderFillingRequiresVisibleSourceAndDestination)
     CHECK(!ShouldFillWideNarrowBorder(expanded, 0, true));
     CHECK(!ShouldFillWideNarrowBorder(WideEdgeVisible, expanded, false));
     CHECK(!ShouldFillWideNarrowBorder(WideEdgeVisible, WideEdgeVisible, true));
+}
+
+POLICY_TEST(WideFeedbackBorderProvenanceFollowsContributingSources)
+{
+    const u32 narrow=WideNarrowBorder;
+    for(u32 mode:{1u,2u,3u})for(u32 eva:{0u,1u,16u})for(u32 evb:{0u,1u,16u})
+    {
+        CHECK_EQ(WideCaptureRepairBits(mode,eva,evb,narrow,0),mode!=1&&eva?narrow:0u);
+        CHECK_EQ(WideCaptureRepairBits(mode,eva,evb,0,narrow),mode==1||evb?narrow:0u);
+        CHECK_EQ(WideCaptureRepairBits(mode,eva,evb,WideEdgeVisible,WideEdgeVisible),0u);
+    }
+    CHECK_EQ(WideCaptureRepairBits(0,0,0,narrow,0),narrow);
+    // EVB remains programmable in A-only mode, but source B does not contribute.
+    for(u32 evb:{0u,1u,16u,31u})
+    {
+        CHECK_EQ(WideCaptureRepairBits(0,0,evb,0,narrow),0u);
+        CHECK_EQ(WideCaptureRepairBits(0,0,evb,narrow,narrow),narrow);
+    }
 }
 
 POLICY_TEST(WideFeedbackRestartRequiresCompleteDarkening)
@@ -676,4 +952,71 @@ POLICY_TEST(WideCoverEightBitAndScreenBlockAddressing)
     CHECK_EQ(source.OpaqueAt(768, 768), true);
     source.Height = 128;
     CHECK_EQ(source.UniformColor(color), false);
+}
+
+POLICY_TEST(WideBannerRepeatsOnlyTheVerifiedTileAndHonorsTheWindow)
+{
+    std::array<u8,65536> vram{};
+    std::array<u8,512> palette{};
+    WideTextCoverSource sources[4]{};
+    sources[3]={vram.data(),65535,palette.data(),256,256,0,8192,true};
+    sources[1]={vram.data(),65535,palette.data(),256,256,4096,8192,true};
+    // The left edge repeats after sixteen pixels, the right after eight.
+    // A different tile immediately inward on the right stands in for text.
+    for (int x=0;x<32;++x)
+        vram[(4*32+x)*2]=x<4 ? 1+(x&1) : x>=30 ? 1 : 3;
+    for (int k=0;k<64;++k)
+    {
+        vram[8192+64+k]=1+(k&7);
+        vram[8192+128+k]=9+(k&7);
+        vram[8192+192+k]=17;
+    }
+    for (int k=1;k<18;++k) palette[k*2]=k;
+    std::array<WindowRow,192> rows{};
+    WidePatternPermissions regions{};
+    for (int y=0;y<192;++y)
+    {
+        auto& row=rows[y];
+        row.BGPrio[0]=3;row.BGPrio[1]=0;row.BGPrio[2]=~0u;row.BGPrio[3]=1;
+        row.BGOffset[1][1]=row.BGOffset[3][1]=y;
+        row.WinRegs=0xFFFF3F37; row.OBJWindowEnabled=1;
+        regions[y]=WideBannerPermissions(row,y,[](int x,int line){
+            return line==39 && x==255 ? -1 : int(line>=32 && line<(x?38:36));
+        });
+    }
+    auto build=[&](){
+        WidePatternRows output{};
+        BuildWidePatternBands(sources,rows.data(),3,regions,0,192,output);
+        return output;
+    };
+    auto output=build();
+    CHECK_EQ(output[34].Policy[0]&3u,1u);
+    CHECK_EQ(output[34].Colors[0][4],9u|(10u<<16));
+    CHECK_EQ(output[34].Colors[1][4],1u|(2u<<16));
+    CHECK_EQ(output[36].Policy[0]&3u,3u);
+    CHECK_EQ(output[36].Policy[1]&3u,1u);
+    CHECK_EQ(output[39].Policy[1],0u);
+    CHECK_EQ(output[100].Policy[0]&3u,3u);
+
+    // The slanted mask has cleared both edges in this batch. BG0 is
+    // exposed even without a patterned row elsewhere to admit the side.
+    WidePatternRows exposed{};
+    BuildWidePatternBands(sources,rows.data(),3,regions,39,40,exposed);
+    CHECK_EQ(exposed[39].Policy[0]&3u,3u);
+    CHECK_EQ(exposed[39].Policy[1],0u); // Unknown window texel.
+    rows[39].WinRegs ^= 1u<<8; // The mask also controls BG0 itself.
+    CHECK_EQ(build()[39].Policy[0],0u);
+
+    // One non-repeating border pixel vetoes its whole band, even if it lies
+    // outside this draw batch. The independently proven other edge survives.
+    vram[(4*32+2)*2]=3;
+    WidePatternRows partial{};
+    BuildWidePatternBands(sources,rows.data(),3,regions,34,35,partial);
+    CHECK_EQ(partial[34].Policy[0],0u);
+    CHECK_EQ(partial[34].Policy[1]&3u,1u);
+    vram[4096+(4*32+31)*2]=3;
+    CHECK_EQ(build()[34].Policy[1],0u); // A higher BG covers the edge.
+    vram[4096+(4*32+31)*2]=0;
+    rows[34].BlendCnt=(1u<<3)|(1u<<6);
+    CHECK_EQ(build()[34].Policy[1],0u); // Unknown second blend operand.
 }

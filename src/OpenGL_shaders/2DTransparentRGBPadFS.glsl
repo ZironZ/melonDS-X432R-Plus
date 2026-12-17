@@ -20,6 +20,12 @@ ivec3 ConvertColor(int col)
     return ret;
 }
 
+vec4 FetchPaddingSource(ivec2 p)
+{
+    return texelFetch(Source, clamp(p, ivec2(0), textureSize(Source, 0) - 1), 0);
+}
+// SHARED_TRANSPARENT_RGB_PADDING
+
 void main()
 {
     ivec2 coord = ivec2(gl_FragCoord.xy);
@@ -36,67 +42,5 @@ void main()
         return;
     }
 
-    if (center.a > 0.0)
-    {
-        oColor = center;
-        return;
-    }
-
-    // Supply deterministic hidden RGB across the selected reconstruction
-    // footprint. Neural and directional scalers inspect more than the
-    // immediate alpha frontier; leaving palette-entry-zero RGB inside that
-    // footprint lets an arbitrary transparent palette color contaminate the
-    // reconstructed contour. Search the original decoded source (never this
-    // pass's output) and copy the nearest alpha-present color, averaging only
-    // exact-distance ties so the extension has no directional bias. Alpha
-    // remains the decoded source fact.
-    const int MaxPadRadius = 8;
-    int padRadius = clamp(uPadRadius, 1, MaxPadRadius);
-    int nearestDistance = 0x7FFFFFFF;
-    vec3 colorSum = vec3(0.0);
-    float sampleCount = 0.0;
-    for (int y = -MaxPadRadius; y <= MaxPadRadius; y++)
-    {
-        if (abs(y) > padRadius)
-            continue;
-
-        for (int x = -MaxPadRadius; x <= MaxPadRadius; x++)
-        {
-            if (abs(x) > padRadius || (x == 0 && y == 0))
-                continue;
-
-            ivec2 sampleCoord = coord + ivec2(x, y);
-            if (any(lessThan(sampleCoord, ivec2(0))) ||
-                any(greaterThanEqual(sampleCoord, uSourceSize)))
-                continue;
-
-            vec4 sampleColor = texelFetch(Source, sampleCoord, 0);
-            if (sampleColor.a <= 0.0)
-                continue;
-
-            int distanceSquared = x * x + y * y;
-            if (distanceSquared < nearestDistance)
-            {
-                nearestDistance = distanceSquared;
-                colorSum = sampleColor.rgb;
-                sampleCount = 1.0;
-            }
-            else if (distanceSquared == nearestDistance)
-            {
-                colorSum += sampleColor.rgb;
-                sampleCount += 1.0;
-            }
-        }
-    }
-
-    if (sampleCount > 0.0)
-    {
-        oColor = vec4(colorSum / sampleCount, center.a);
-        return;
-    }
-
-    // Transparent palette RGB has no semantic meaning. When no visible source
-    // exists inside the reconstruction footprint, use a stable neutral value
-    // rather than leaking palette entry zero into a nonlinear scaler.
-    oColor = vec4(0.0, 0.0, 0.0, center.a);
+    oColor = PadTransparentRGB(coord, uSourceSize, uPadRadius);
 }

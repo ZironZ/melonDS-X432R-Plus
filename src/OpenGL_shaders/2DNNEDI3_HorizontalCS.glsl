@@ -23,6 +23,7 @@
 #version 430 core
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+#ifndef VULKAN_NNEDI3
 layout(rgba16f, binding = 0) writeonly uniform image2D outImage;
 
 uniform sampler2D Source;
@@ -33,10 +34,20 @@ uniform bool uPredictAlpha;
 uniform bool uAlphaOnly;
 uniform bool uBoundedCoverageAlpha;
 
+#define NNEDI3Fetch(p) texelFetch(Source, p, 0)
+#define NNEDI3Store(p, color) imageStore(outImage, p, color)
+#endif
+
 const int TILE_WIDTH = 11;
 const int TILE_HEIGHT = 15;
 const ivec2 TILE_HALO = ivec2(1, 3);
 
+#ifdef VULKAN_NNEDI3
+float nnedi3_tile_component(ivec2 pixel, int dx, int dy, int component);
+vec4 nnedi3_tile_color(ivec2 pixel);
+void nnedi3_load_tile(ivec2 origin);
+shared uint tileFlags;
+#else
 shared vec4 sTile[TILE_HEIGHT][TILE_WIDTH];
 
 ivec2 nnedi3_clamp_coord(ivec2 coord)
@@ -60,10 +71,15 @@ void nnedi3_load_tile(ivec2 groupOrigin)
         int tileX = int(tileIndex % uint(TILE_WIDTH));
         int tileY = int(tileIndex / uint(TILE_WIDTH));
         ivec2 sourcePixel = nnedi3_clamp_coord(tileOrigin + ivec2(tileX, tileY));
-        sTile[tileY][tileX] = texelFetch(Source, sourcePixel, 0);
+        sTile[tileY][tileX] = NNEDI3Fetch(sourcePixel);
     }
     barrier();
 }
+vec4 nnedi3_tile_color(ivec2 pixel)
+{
+    return sTile[pixel.y + TILE_HALO.y][pixel.x + TILE_HALO.x];
+}
+#endif
 float nnedi3_core(vec4 samples[8])
 {
 float sum = 0.0, sumsq = 0.0;
@@ -74,6 +90,9 @@ float sum = 0.0, sumsq = 0.0;
     float mstd0 = sum / 32.0;
     float mstd1 = sumsq / 32.0 - mstd0 * mstd0;
     float mstd2 = (mstd1 >= 1.192092896e-7) ? inversesqrt(mstd1) : 0.0;
+    // The predictor's correction is multiplied by zero below its variance
+    // threshold. The existing mean is the exact result for this channel.
+    if (mstd2 == 0.0) return clamp(mstd0, 0.0, 1.0);
     mstd1 *= mstd2;
     float vsum = 0.0, wsum = 0.0, sum1, sum2;
 #define T(x) intBitsToFloat(x)
@@ -103,7 +122,12 @@ vec4 nnedi3_predict(ivec2 localPixel)
     vec4 result = vec4(0.0);
     int firstComponent = uAlphaOnly ? 3 : 0;
     int componentCount = uPredictAlpha ? 4 : 3;
-    for (int component = firstComponent; component < componentCount; component++)
+#ifdef VULKAN_NNEDI3
+    int step = (tileFlags & 2u) == 0u ? 3 : 1;
+#else
+    const int step = 1;
+#endif
+    for (int component = firstComponent; component < componentCount; component += step)
     {
         vec4 samples[8];
         samples[0] = vec4(nnedi3_tile_component(localPixel, -1, -3, component), nnedi3_tile_component(localPixel, -1, -2, component), nnedi3_tile_component(localPixel, -1, -1, component), nnedi3_tile_component(localPixel, -1, 0, component));
@@ -116,7 +140,7 @@ vec4 nnedi3_predict(ivec2 localPixel)
         samples[7] = vec4(nnedi3_tile_component(localPixel, 2, 1, component), nnedi3_tile_component(localPixel, 2, 2, component), nnedi3_tile_component(localPixel, 2, 3, component), nnedi3_tile_component(localPixel, 2, 4, component));
         result[component] = nnedi3_core(samples);
     }
-    return result;
+    return step == 3 ? result.rrra : result;
 }
 
 void main()
@@ -130,23 +154,27 @@ void main()
     if (sourcePixel.x >= uSrcSize.x || sourcePixel.y >= uSrcSize.y)
         return;
 
-    vec4 copied = sTile[localPixel.y + TILE_HALO.y][localPixel.x + TILE_HALO.x];
+    vec4 copied = nnedi3_tile_color(localPixel);
+#ifdef VULKAN_NNEDI3
+    vec4 predicted = (tileFlags & 1u) == 0u ? copied : nnedi3_predict(localPixel);
+#else
     vec4 predicted = nnedi3_predict(localPixel);
+#endif
     float predictedAlpha = uPredictAlpha
         ? predicted.a
         : 0.5 * (
             copied.a +
-            sTile[localPixel.y + TILE_HALO.y][localPixel.x + TILE_HALO.x + 1].a);
+            nnedi3_tile_component(localPixel, 1, 0, 3));
     ivec2 outputPixel = ivec2(sourcePixel.x * 2, sourcePixel.y);
     if (uBoundedCoverageAlpha)
     {
         // Bound coverage interpolation by its source interval, not by a
         // fixed opacity threshold. Keep the predictor's fractional edge.
-        float nextAlpha = sTile[localPixel.y + TILE_HALO.y][localPixel.x + TILE_HALO.x + 1].a;
+        float nextAlpha = nnedi3_tile_component(localPixel, 1, 0, 3);
         predictedAlpha = clamp(predictedAlpha, min(copied.a, nextAlpha), max(copied.a, nextAlpha));
     }
 
-    imageStore(outImage, outputPixel, copied);
-    imageStore(outImage, outputPixel + ivec2(1, 0),
+    NNEDI3Store(outputPixel, copied);
+    NNEDI3Store(outputPixel + ivec2(1, 0),
                vec4(uAlphaOnly ? copied.rgb : predicted.rgb, predictedAlpha));
 }

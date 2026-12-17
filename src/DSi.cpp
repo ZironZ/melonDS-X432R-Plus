@@ -1734,7 +1734,7 @@ void DSi::ARM9Write8(u32 addr, u8 val)
         case 0x00200000: GPU.SyncVRAM_BBG(addr, true); GPU.WriteVRAM_BBG<u8>(addr, val); return;
         case 0x00400000: GPU.SyncVRAM_AOBJ(addr, true); GPU.WriteVRAM_AOBJ<u8>(addr, val); return;
         case 0x00600000: GPU.SyncVRAM_BOBJ(addr, true); GPU.WriteVRAM_BOBJ<u8>(addr, val); return;
-        default: GPU.SyncVRAM_LCDC(addr, true); GPU.WriteVRAM_LCDC<u8>(addr, val); return;
+        default: GPU.SyncVRAM_LCDC(addr, true, sizeof(u8)); GPU.WriteVRAM_LCDC<u8>(addr, val); return;
         }
 
     case 0x08000000:

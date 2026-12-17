@@ -23,7 +23,12 @@
 #include <utility>
 #include <vector>
 #include "NDS.h"
+#include "VRAMDisplayRow.h"
 #include "GPU_OpenGL.h"
+#include "CapturePresentation.h"
+#include "GLMoviePresentation.h"
+#include "MovieCoverage.h"
+#include "LCDRouteShadow.h"
 #include "WideMelon.h"
 #include "WideCaptureLayout.h"
 #include "WideCapturePolicy.h"
@@ -40,7 +45,6 @@ using Platform::LogLevel;
 
 namespace
 {
-constexpr u32 VRAMCaptureInvalidationPreWriteSync = 1;
 constexpr u32 MainVRAMDisplayCaptureBlockBytes = 64 * 512;
 constexpr u32 MainVRAMDisplayCaptureVisibleBytes = 192 * 512;
 constexpr u32 MainVRAMDisplayCaptureRowBytes = 512;
@@ -68,10 +72,11 @@ bool IsFullWholeSceneSourcePath(WholeSceneRenderPath path)
 #include "OpenGL_shaders/CaptureFS.h"
 #include "OpenGL_shaders/CaptureDownscaleVS.h"
 #include "OpenGL_shaders/CaptureDownscaleFS.h"
+#include "OpenGL_shaders/CaptureGuestEditsFS.h"
 
 
-GLRenderer::GLRenderer(melonDS::NDS& nds, bool compute)
-    : Renderer(nds.GPU)
+GLRenderer::GLRenderer(melonDS::NDS& nds, bool compute, bool enhancedCompositor)
+    : Renderer(nds.GPU), InitialEnhancedCompositor(enhancedCompositor)
 {
     AuxInputBuffer[0] = new u16[256 * 256];
     AuxInputBuffer[1] = new u16[256 * 192];
@@ -95,30 +100,17 @@ GLRenderer::GLRenderer(melonDS::NDS& nds, bool compute)
     memset(PhysicalFinalNativeInputValid, 0, sizeof(PhysicalFinalNativeInputValid));
     memset(PhysicalFinalNativeInputPath, 0, sizeof(PhysicalFinalNativeInputPath));
     FinalCaptureSourceDebug = {};
-    LastFinalPresentationState = {};
-    FinalPresentationScreenSwapExcursionBaseline = {};
-    FinalPresentationStateStableScanlines = 0;
-    FinalPresentationScreenSwapExcursionScanlines = 0;
-    FinalPresentationScreenSwapExcursionActive = false;
-    FinalPresentationTransitionGuardFrames = 0;
+    RouteGuard = {};
     Output3DSerial = 0;
     Output3DSceneHash = 0;
     memset(MainVRAMDisplayExactProductEvent, 0, sizeof(MainVRAMDisplayExactProductEvent));
     VRAMDisplayWriteDebug = {};
     WholeSceneDebugViewsActive.store(false, std::memory_order_relaxed);
-    RollingFinalDebugCaptureEnabled = false;
-    RollingFinalDebugCapacity = 0;
-    RollingFinalDebugWriteIndex = 0;
-    RollingFinalDebugSerial = 0;
     WholeSceneTimingFrameValid = false;
     WholeSceneTimingFrame = 0;
     PhysicalPresentationLedger = {};
     PhysicalPresentationSequence = 0;
     PhysicalPresentationFrame = 0;
-    RollingFinalDebugTex = 0;
-    RollingFinalDebugFB = 0;
-    RollingFinalDebugWidth = 0;
-    RollingFinalDebugHeight = 0;
 }
 
 #define glTexParams(target, wrap) \
@@ -157,6 +149,12 @@ bool GLRenderer::Init()
         return false;
 
     CaptureQuantizeRGB555ULoc = glGetUniformLocation(CaptureShader, "uQuantizeRGB555");
+    if (!OpenGL::CompileVertexFragmentProgram(CaptureEditShader, kCaptureDownscaleVS, kCaptureGuestEditsFS,
+            "CaptureGuestEdits", {{"vPosition", 0}}, {{"oColor", 0}}))
+        return false;
+    glUseProgram(CaptureEditShader);
+    glUniform1i(glGetUniformLocation(CaptureEditShader, "Guest"), 0);
+    glUniform1i(glGetUniformLocation(CaptureEditShader, "EditMask"), 1);
 
     // vertex buffers
     if (WideMelon::Enabled())
@@ -166,12 +164,14 @@ bool GLRenderer::Init()
             return false;
         glUniformBlockBinding(WideShader, glGetUniformBlockIndex(WideShader, "ubFinalPassConfig"), 30);
         glUniformBlockBinding(WideShader, glGetUniformBlockIndex(WideShader, "ubWideWindows"), 29);
+        glUniformBlockBinding(WideShader, glGetUniformBlockIndex(WideShader, "ubWidePatterns"), 28);
         if (WideMelon::Rectangular())
         {
             if (!OpenGL::CompileVertexFragmentProgram(WideRectangularShader, kFinalPassVS, kWideRectangularFS,
                 "WideRectangular", {{"vPosition", 0}}, {{"oTopColor", 0}, {"oBottomColor", 1}})) return false;
             glUniformBlockBinding(WideRectangularShader, glGetUniformBlockIndex(WideRectangularShader, "ubFinalPassConfig"), 30);
             glUniformBlockBinding(WideRectangularShader, glGetUniformBlockIndex(WideRectangularShader, "ubWideWindows"), 29);
+            glUniformBlockBinding(WideRectangularShader, glGetUniformBlockIndex(WideRectangularShader, "ubWidePatterns"), 28);
         }
         else if (WideMelon::Vertical())
         {
@@ -186,6 +186,10 @@ bool GLRenderer::Init()
                 "WideCapture", {{"vPosition", 0}}, {{"oColor", 0}})) return false;
             glUniformBlockBinding(WideCaptureShader, glGetUniformBlockIndex(WideCaptureShader, "ubWideWindows"), 29);
         }
+        glGenBuffers(1, &WidePatternUBO);
+        glBindBuffer(GL_UNIFORM_BUFFER, WidePatternUBO);
+        glBufferData(GL_UNIFORM_BUFFER, sizeof(WidePatternRows), nullptr, GL_STREAM_DRAW);
+        glBindBufferBase(GL_UNIFORM_BUFFER, 28, WidePatternUBO);
         glGenBuffers(1, &WideWindowUBO);
         glBindBuffer(GL_UNIFORM_BUFFER, WideWindowUBO);
         static_assert(sizeof(WideWindowRow) == 32);
@@ -238,8 +242,7 @@ bool GLRenderer::Init()
     glGenFramebuffers(2, &PhysicalFinalNativeFB[0]);
     glGenFramebuffers(2, &PhysicalFinalScaledFB[0]);
     glGenFramebuffers(2, &PhysicalFinalOutputLayerFB[0]);
-    glGenTextures(1, &RollingFinalDebugTex);
-    glGenFramebuffers(1, &RollingFinalDebugFB);
+    RollingFinalCapture.Init();
 
     // capture vertex data: 2x position, 2x texcoord
     glGenBuffers(1, &CaptureVtxBuffer);
@@ -301,6 +304,10 @@ bool GLRenderer::Init()
     glGenFramebuffers(16, CaptureOutput128FB);
 
     glGenTextures(1, &CaptureSyncTex);
+    glGenTextures(1, &CaptureEditMaskTex);
+    glBindTexture(GL_TEXTURE_2D, CaptureEditMaskTex);
+    glTexParams(GL_TEXTURE_2D, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_R32UI, 8, 256, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, nullptr);
     glBindTexture(GL_TEXTURE_2D, CaptureSyncTex);
     glTexParams(GL_TEXTURE_2D, GL_CLAMP_TO_EDGE);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB5_A1, 256, 256, 0, GL_RGBA, GL_UNSIGNED_SHORT_1_5_5_5_REV, nullptr);
@@ -393,6 +400,16 @@ bool GLRenderer::Init()
     glUniform1i(uniloc, 1);
     uniloc = glGetUniformLocation(FPShader, "AuxInputTex");
     glUniform1i(uniloc, 2);
+    for (int i = 0; i < 2; ++i)
+    {
+        glUniform1i(glGetUniformLocation(FPShader, i ? "MovieB" : "MovieA"), 3 + i);
+        glUniform1i(glGetUniformLocation(FPShader, i ? "MovieMetaB" : "MovieMetaA"), 5 + i);
+        glUniform1i(glGetUniformLocation(FPShader, i ? "MovieObjB" : "MovieObjA"), 7 + i);
+        FPMoviePlaneLoc[i] = glGetUniformLocation(FPShader, i ? "MoviePlaneB" : "MoviePlaneA");
+    }
+    FPMoviePlaneColorLoc = glGetUniformLocation(FPShader, "uMoviePlaneColor");
+    FPFullColorInputULoc = glGetUniformLocation(FPShader, "uFullColorInput");
+    FPDecodeNativeAuxRGB555ULoc = glGetUniformLocation(FPShader, "uDecodeNativeAuxRGB555");
 
     uniloc = glGetUniformBlockIndex(FPShader, "ubFinalPassConfig");
     glUniformBlockBinding(FPShader, uniloc, 30);
@@ -418,7 +435,7 @@ bool GLRenderer::Init()
 
 
     auto rend2DA = dynamic_cast<GLRenderer2D*>(Rend2D_A.get());
-    if (!rend2DA->InitShaders()) return false;
+    if (!rend2DA->InitShaders(InitialEnhancedCompositor)) return false;
     auto rend2DB = dynamic_cast<GLRenderer2D*>(Rend2D_B.get());
     if (!rend2DB->InitShaders(*rend2DA)) return false;
 
@@ -432,6 +449,8 @@ bool GLRenderer::Init()
 
 GLRenderer::~GLRenderer()
 {
+    ClearCheckpointCapture();
+    if (Movies && GPU.MovieObserver == &Movies->Detector) GPU.MovieObserver = nullptr;
     glDeleteProgram(FPShader);
     glDeleteProgram(WideShader);
     glDeleteProgram(WideVerticalShader);
@@ -439,6 +458,7 @@ GLRenderer::~GLRenderer()
     glDeleteProgram(WideCaptureShader);
     glDeleteTextures(1, &WideScratchTex);
     glDeleteFramebuffers(1, &WideScratchFB);
+    glDeleteBuffers(1, &WidePatternUBO);
     glDeleteBuffers(1, &WideWindowUBO);
     glDeleteTextures(2, WideOutputTex);
     glDeleteFramebuffers(2, WideOutputFB);
@@ -447,6 +467,8 @@ GLRenderer::~GLRenderer()
     glDeleteFramebuffers(1, &WideCaptureReadFB);
     glDeleteProgram(CaptureShader);
     glDeleteProgram(CapDownShader);
+    glDeleteProgram(CaptureEditShader);
+    glDeleteTextures(1, &CaptureEditMaskTex);
 
     glDeleteBuffers(1, &RectVtxBuffer);
     glDeleteVertexArrays(1, &RectVtxArray);
@@ -463,8 +485,8 @@ GLRenderer::~GLRenderer()
     glDeleteFramebuffers(2, PhysicalFinalNativeFB);
     glDeleteFramebuffers(2, PhysicalFinalScaledFB);
     glDeleteFramebuffers(2, PhysicalFinalOutputLayerFB);
-    glDeleteTextures(1, &RollingFinalDebugTex);
-    glDeleteFramebuffers(1, &RollingFinalDebugFB);
+    glDeleteTextures(2, CrossfadeTex);
+    glDeleteProgram(CrossfadeShader);
     glDeleteTextures(1, &AuxInputTex);
     glDeleteTextures(1, &CaptureVRAMTex);
     glDeleteFramebuffers(1, &CaptureVRAMFB);
@@ -503,8 +525,45 @@ GLRenderer::~GLRenderer()
     rend2D->DeleteShaders();
 }
 
+// Reset drops the abandoned timeline before a restored scene is rasterized.
+void GLRenderer::Clear3DOutput()
+{
+    if (!ScreenW || !OutputTex3D)
+        return;
+
+    GLint drawFB;
+    GLboolean mask[4];
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFB);
+    glGetBooleani_v(GL_COLOR_WRITEMASK, 0, mask);
+    const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
+
+    GLuint fb;
+    glGenFramebuffers(1, &fb);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb);
+    glDisable(GL_SCISSOR_TEST);
+    glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    if (IsCompute)
+        glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT);
+    const GLfloat transparent[4] = {};
+    for (GLuint tex : {OutputTex3D, WideOutputTex3D})
+    {
+        if (!tex) continue;
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+        glClearBufferfv(GL_COLOR, 0, transparent);
+    }
+
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, drawFB);
+    glDeleteFramebuffers(1, &fb);
+    glColorMaski(0, mask[0], mask[1], mask[2], mask[3]);
+    if (scissor) glEnable(GL_SCISSOR_TEST);
+}
+
 void GLRenderer::Reset()
 {
+    Crossfade.Reset();
+    if (Movies) Movies->Reset();
+    RestoreRasterAfterCompile = false;
+    Clear3DOutput();
     ClearCopiedCaptures();
     for (auto& capture : WideCapture) capture = {};
     std::fill(std::begin(WideFeedbackSerial), std::end(WideFeedbackSerial), 0);
@@ -519,12 +578,15 @@ void GLRenderer::Reset()
     memset(ActiveCaptureBackgroundEpoch, 0, sizeof(ActiveCaptureBackgroundEpoch));
     memset(MainVRAMDisplayEpoch, 0, sizeof(MainVRAMDisplayEpoch));
     MainVRAMDisplayEpochInvalidationDebug = {};
-    PendingVRAMCaptureSyncReason = 0;
+    CompletedCaptureReadback.fill(0);
+    CaptureBankSeedPending.fill(false);
+    CaptureEdits.fill({});
+    if (auto* shadow = LCDRouteShadow::Current()) shadow->ResetGLProducts();
     memset(CaptureOutput256Valid, 0, sizeof(CaptureOutput256Valid));
     HighResDisplayCaptureEventSerial = 0;
     Output3DSerial = 0;
     Output3DSceneHash = 0;
-    ClearRollingFinalDebugCapture();
+    RollingFinalCapture.Reset();
 
     AuxUsageMask = 0;
 
@@ -540,13 +602,9 @@ void GLRenderer::Reset()
     LastLine = 0;
     LastCapLine = 0;
     Aux0VRAMCap = -1;
+    DisplayCaptureRows.fill({});
     FinalPassInvalidCaptureReseed = false;
-    LastFinalPresentationState = {};
-    FinalPresentationScreenSwapExcursionBaseline = {};
-    FinalPresentationStateStableScanlines = 0;
-    FinalPresentationScreenSwapExcursionScanlines = 0;
-    FinalPresentationScreenSwapExcursionActive = false;
-    FinalPresentationTransitionGuardFrames = 0;
+    RouteGuard = {};
     PhysicalPresentationLedger = {};
     PhysicalPresentationSequence = 0;
     PhysicalPresentationFrame = 0;
@@ -568,8 +626,7 @@ void GLRenderer::ResetWholeSceneFrameTiming()
     VRAMDisplayWriteDebug.DisplayDirtyYStart = 192;
     VRAMDisplayWriteDebug.DisplayDirtyYEnd = 0;
     FinalPassInvalidCaptureReseed = false;
-    if (FinalPresentationTransitionGuardFrames > 0)
-        FinalPresentationTransitionGuardFrames--;
+    RouteGuard.BeginFrame();
     memset(PhysicalFinalNativeRowValid, 0, sizeof(PhysicalFinalNativeRowValid));
     PhysicalFinalNativeValidRows = 0;
     PhysicalFinalPostprocessApplied = false;
@@ -600,41 +657,139 @@ void GLRenderer::Stop()
     // TODO: do we even need this anymore?
 }
 
-void GLRenderer::PostSavestate()
+void GLRenderer::ClearCheckpointCapture()
 {
-    Reset();
+    glDeleteTextures(4, CheckpointCapture);
+    std::fill(std::begin(CheckpointCapture), std::end(CheckpointCapture), 0);
+    CheckpointDisplay.fill({});
+}
 
-    auto rend2D = dynamic_cast<GLRenderer2D*>(Rend2D_A.get());
-    rend2D->PostSavestate();
-    rend2D = dynamic_cast<GLRenderer2D*>(Rend2D_B.get());
-    rend2D->PostSavestate();
+bool GLRenderer::RetainCheckpointCapture()
+{
+    // Keep only the last verified in-session save. Partial and packed
+    // products continue to use the native bytes in the savestate.
+    ClearCheckpointCapture();
+    // CaptureOutput256Tex holds the scaled DS banks at every aspect ratio.
+    // WideCapture is separate and its history is invalidated on load.
+    if (ScaleFactor <= 1) return false;
+    bool retained = false;
+    GLint readFB, binding;
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &readFB);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &binding);
+    for (u32 bank = 0; bank < 4; ++bank)
+    {
+        const auto layout = GPU.GetCompletedCaptureLayout(bank, 0);
+        if (!layout || layout->Start || layout->Size != 3 ||
+            !CaptureOutput256Valid[bank] || CaptureEdits[bank].EndRow) continue;
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, CaptureOutput256FB[bank]);
+        glGenTextures(1, &CheckpointCapture[bank]);
+        glBindTexture(GL_TEXTURE_2D, CheckpointCapture[bank]);
+        glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 0, 0, ScreenW, ScreenH, 0);
+        GLint width = 0;
+        glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
+        if (width != ScreenW)
+        {
+            glDeleteTextures(1, &CheckpointCapture[bank]);
+            CheckpointCapture[bank] = 0;
+            continue;
+        }
+        // Only the current capture may authorize an exact LCD replacement.
+        // A retained event from an older capture can refer to other pixels.
+        const auto& exact = MainVRAMDisplayExactProductEvent[bank];
+        if (exact.Valid && exact.Serial == HighResDisplayCapture256Event[bank].Serial)
+            CheckpointDisplay[bank] = exact;
+        retained = true;
+    }
+    glBindTexture(GL_TEXTURE_2D, binding);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, readFB);
+    return retained;
+}
+
+void GLRenderer::RestoreCheckpointCapture()
+{
+    // Called only after the frontend has matched the saved file digest.
+    // Seed the untouched tail from guest memory, then restore the enhanced
+    // feedback operand without writing to VRAM or restoring capture flags.
+    GLint readFB, drawFB, binding, arrayBinding;
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &readFB);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFB);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &binding);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D_ARRAY, &arrayBinding);
+    GLuint source = 0;
+    for (u32 bank = 0; bank < 4; ++bank)
+    {
+        if (!CheckpointCapture[bank] || !CaptureBankSeedPending[bank]) continue;
+        if (!source) glGenFramebuffers(1, &source);
+        SeedCaptureBankFromVRAM(bank, 0, 3);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, source);
+        glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, CheckpointCapture[bank], 0);
+        if (glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) continue;
+        glBindTexture(GL_TEXTURE_2D_ARRAY, CaptureOutput256Tex);
+        glCopyTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, bank, 0, 0, ScreenW, ScreenH);
+        if (CheckpointDisplay[bank].Valid)
+        {
+            glBindTexture(GL_TEXTURE_2D, HighResDisplayCaptureFullTex[bank]);
+            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, ScreenW, ScreenH);
+            MainVRAMDisplayExactProductEvent[bank] = CheckpointDisplay[bank];
+        }
+    }
+    glDeleteFramebuffers(1, &source);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, arrayBinding);
+    glBindTexture(GL_TEXTURE_2D, binding);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, readFB);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, drawFB);
+}
+
+void GLRenderer::PostSavestate(SavestateBoundary boundary)
+{
+    if (boundary == SavestateBoundary::Save) return;
+    if (Movies) Movies->Reset();
+    Reset();
+    if (boundary == SavestateBoundary::Load)
+    {
+        CaptureBankSeedPending.fill(true);
+        // The frontend can load a state while Compute's programs are still compiling.
+        RestoreRasterAfterCompile = NeedsShaderCompile();
+        if (!RestoreRasterAfterCompile) Start3DRendering();
+    }
 }
 
 
 void GLRenderer::SetRenderSettings(RendererSettings& settings)
 {
+    auto& a = static_cast<GLRenderer2D&>(*Rend2D_A);
+    auto& b = static_cast<GLRenderer2D&>(*Rend2D_B);
+    // Switch only at settings boundaries. A failed link leaves the old pair intact.
+    if (!a.SelectCompositor(settings.WholeScene2D.Enabled, b))
+        return;
+
+    Crossfade.Reset();
     ClearCopiedCaptures();
     settings.ApplyComputeShaderSupport(GLAD_GL_VERSION_4_3);
     SetScaleFactor(settings.ScaleFactor);
+    const bool cutscenes = settings.CutsceneScaler > 0 && settings.ScaleFactor > 1 &&
+        settings.WholeScene2D.Enabled && settings.WholeScene2D.Mode ==
+            RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale;
+    MovieTexturesEnabled = cutscenes && settings.CutsceneTextures;
+    if (cutscenes) {
+        if (!Movies) Movies = std::make_unique<GLMoviePresentation>(IsCompute);
+        Movies->Configure(settings, IsCompute);
+        GPU.MovieObserver = &Movies->Detector;
+    } else if (Movies) {
+        if (GPU.MovieObserver == &Movies->Detector) GPU.MovieObserver = nullptr;
+        Movies.reset();
+    }
     PhysicalFinalUpscale =
         settings.WholeScene2D.Enabled &&
         settings.WholeScene2D.Mode == RendererSettings::WholeScene2DScaleMode::FinalNativeUpscale &&
         settings.ScaleFactor > 1;
 
-    auto rend2d = dynamic_cast<GLRenderer2D*>(Rend2D_A.get());
-    rend2d->SetRenderSettings(settings.ScaleFactor, settings.WholeScene2D);
-
-    rend2d = dynamic_cast<GLRenderer2D*>(Rend2D_B.get());
-    rend2d->SetRenderSettings(settings.ScaleFactor, settings.WholeScene2D);
-
-    const bool finalLikeWholeSceneMode =
-        settings.WholeScene2D.Mode == RendererSettings::WholeScene2DScaleMode::FinalNativeUpscale ||
-        settings.WholeScene2D.Mode == RendererSettings::WholeScene2DScaleMode::OverlayOperatorUpscale ||
-        settings.WholeScene2D.Mode == RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale;
+    a.SetRenderSettings(settings.ScaleFactor, settings.WholeScene2D);
+    b.SetRenderSettings(settings.ScaleFactor, settings.WholeScene2D);
 
     int scale3D = settings.ScaleFactor;
     if (settings.WholeScene2D.Enabled &&
-        finalLikeWholeSceneMode &&
+        RendererSettings::SupportsNative3DProducer(settings.WholeScene2D.Mode) &&
         settings.WholeScene2D.FinalUpscaleRender3DNative)
     {
         scale3D = 1;
@@ -672,8 +827,13 @@ void GLRenderer::SetScaleFactor(int scale)
     if (scale == ScaleFactor)
         return;
 
+    ClearCheckpointCapture();
     ClearCopiedCaptures();
+    Crossfade.Reset();
+    glDeleteTextures(2, CrossfadeTex);
+    CrossfadeTex[0] = CrossfadeTex[1] = 0;
     ScaleFactor = scale;
+    CompletedCaptureReadback.fill(0);
     ScreenW = 256 * scale;
     ScreenH = 192 * scale;
 
@@ -709,6 +869,8 @@ void GLRenderer::SetScaleFactor(int scale)
 
     glBindTexture(GL_TEXTURE_2D_ARRAY, CaptureOutput256Tex);
     glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA, 256*ScaleFactor, 256*ScaleFactor, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    CaptureEdits.fill({});
+    if (auto* shadow = LCDRouteShadow::Current()) shadow->ResetGLProducts();
     memset(CaptureOutput256Valid, 0, sizeof(CaptureOutput256Valid));
 
     for (int i = 0; i < 4; i++)
@@ -733,7 +895,6 @@ void GLRenderer::SetScaleFactor(int scale)
     memset(ActiveCaptureBackgroundEpoch, 0, sizeof(ActiveCaptureBackgroundEpoch));
     memset(MainVRAMDisplayEpoch, 0, sizeof(MainVRAMDisplayEpoch));
     MainVRAMDisplayEpochInvalidationDebug = {};
-    PendingVRAMCaptureSyncReason = 0;
 
     for (int i = 0; i < 4; i++)
     {
@@ -824,10 +985,10 @@ void GLRenderer::SetScaleFactor(int scale)
         glReadBuffer(GL_COLOR_ATTACHMENT0);
     }
 
-    if (RollingFinalDebugCaptureEnabled)
-        EnsureRollingFinalDebugStorage();
+    if (RollingFinalCapture.IsEnabled())
+        RollingFinalCapture.Resize(FinalDebugCaptureWidth(), FinalDebugCaptureHeight());
     else
-        ClearRollingFinalDebugCapture();
+        RollingFinalCapture.Reset();
 
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
@@ -837,6 +998,7 @@ void GLRenderer::DrawScanline(u32 line)
 {
     if (line == 0)
     {
+        if (Movies) Movies->Detector.BeginFrame(GPU);
         PhysicalPresentationFrame++;
         ResetWholeSceneFrameTiming();
         // GPU registers already contain scanline 0's state here. The cached
@@ -883,7 +1045,8 @@ void GLRenderer::DrawScanline(u32 line)
         need_capture = true;
     }
 
-    UpdateFinalPresentationTransitionGuard();
+    RouteGuard.Observe(GPU.ScreenSwap, (GPU.GPU2D_A.DispCnt >> 16) & 3u, (GPU.GPU2D_B.DispCnt >> 16) & 1u,
+                       GPU.MasterBrightnessA, GPU.MasterBrightnessB);
 
     NeedPartialRender = need_render;
     Rend2D_A->DrawScanline(line);
@@ -912,14 +1075,12 @@ void GLRenderer::DrawScanline(u32 line)
     u32 dispcnt = GPU.GPU2D_A.DispCnt;
     u32 dispmode = (dispcnt >> 16) & 0x3;
     u32 capcnt = GPU.CaptureCnt;
-    u32 capsel = (capcnt >> 29) & 0x3;
-    u32 capA = (capcnt >> 24) & 0x1;
-    u32 capB = (capcnt >> 25) & 0x1;
-    bool checkcap = GPU.CaptureEnable && (capsel != 0);
+    const auto inputs = DisplayCaptureLayout::DecodeSources(capcnt);
+    const bool readB = GPU.CaptureEnable && inputs.ReadsB();
 
-    if (GPU.CaptureEnable && (capsel != 1))
+    if (GPU.CaptureEnable && inputs.ReadsA())
     {
-        if (capA == 0)
+        if (!inputs.Direct3D)
             CaptureConfig.uSrcAOffset[line] = 0;
         else
         {
@@ -929,28 +1090,39 @@ void GLRenderer::DrawScanline(u32 line)
         }
     }
 
-    if ((dispmode == 2) || (checkcap && (capB == 0)))
+    DisplayCaptureRows[line] = {};
+    if ((dispmode == 2) || (readB && !inputs.FIFO))
     {
         AuxUsageMask |= (1<<0);
 
-        u32 vrambank = (dispcnt >> 18) & 0x3;
-        u32 vramoffset = line * 256;
-        u32 outoffset = line * 256;
-        if (dispmode != 2)
-        {
-            u32 yoff = ((capcnt >> 26) & 0x3) << 14;
-            vramoffset += yoff;
-            outoffset += yoff;
-        }
-
-        vramoffset &= 0xFFFF;
-        outoffset &= 0xFFFF;
+        const auto row = VRAMDisplayRow::Request(dispcnt, GPU.VRAMMap_LCDC, GPU.VCount);
+        const u32 vrambank = row.Bank;
+        // The LCD follows VCOUNT, while the upload slot follows the host scanline.
+        const u32 outoffset = DisplayCaptureLayout::SourceBRowAddress(capcnt, dispcnt, line) / sizeof(u16);
+        u32 vramoffset = dispmode == 2 ? row.Address / sizeof(u16) : outoffset;
 
         u16* adst = &AuxInputBuffer[0][outoffset];
+        if (auto* shadow = LCDRouteShadow::Current()) shadow->glAuxPending[outoffset / 256] = false;
 
-        if (GPU.VRAMMap_LCDC & (1<<vrambank))
+        if (row.Mapped)
         {
             u16* vram = (u16*)GPU.VRAM[vrambank];
+            if (dispmode == 2)
+            {
+                auto& binding = DisplayCaptureRows[line];
+                binding.acceptsScreenImage = GPU.VCount == line;
+                if (const auto layout = GPU.GetVRAMDisplayCapture(row))
+                {
+                    binding.allocation = layout->Bank * 4 + layout->Start;
+                    binding.packed = layout->Width() == 128;
+                    binding.pending = true;
+                    binding.rowOffset = int(GPU.VCount) - int(line);
+                    binding.acceptsScreenImage = binding.acceptsScreenImage && layout->Start == 0 && layout->Size == 3;
+                }
+                if (auto* shadow = LCDRouteShadow::Current(); shadow && binding.pending)
+                    shadow->glAuxPending[outoffset / 256] = GPU.CaptureEnable ||
+                        GPU.HasUnsyncedVRAMCaptureBlock(vrambank * 4 + vramoffset / 0x4000);
+            }
 
             for (int i = 0; i < 256; i++)
             {
@@ -967,7 +1139,7 @@ void GLRenderer::DrawScanline(u32 line)
         }
     }
 
-    if ((dispmode == 3) || (checkcap && (capB == 1)))
+    if ((dispmode == 3) || (readB && inputs.FIFO))
     {
         AuxUsageMask |= (1<<1);
 
@@ -1025,6 +1197,128 @@ void GLRenderer::Restart3DRendering()
 }
 
 
+void GLRenderer::DrawFinalPassRange(int ystart, int yend, u32 modeA, GLuint mainInputTex,
+                                    WholeSceneFinalPassPurpose purpose, bool mainInputReplacesVRAMDisplay,
+                                    bool mainInputBrightnessAlreadyApplied, bool subInputBrightnessAlreadyApplied,
+                                    DisplayCaptureBinding binding, bool fullColorMovie)
+{
+    const int vramcap = binding.allocation;
+    Aux0VRAMCap = vramcap;
+    FinalPassConfig.uCaptureRowOffset = mainInputReplacesVRAMDisplay ? 0 : binding.rowOffset;
+    FinalPassConfig.uDispModeA = (mainInputReplacesVRAMDisplay && modeA == 2) ? 1 : modeA;
+    bool decodeNativeAuxRGB555 = false;
+    bool invalidTrackedFeedbackReseed = false;
+    if (!mainInputReplacesVRAMDisplay && (modeA == 2) && (vramcap != -1))
+    {
+        const u32 trackedBank = static_cast<u32>(vramcap) >> 2;
+        const u32 trackedOffset = static_cast<u32>(vramcap) & 0x3u;
+        const u32 capcnt = CaptureCnt;
+        const auto layout = DisplayCaptureLayout::Decode(capcnt);
+        const auto sources = DisplayCaptureLayout::DecodeSources(capcnt);
+        invalidTrackedFeedbackReseed =
+            !binding.packed && trackedBank < 4 &&
+            !CaptureOutput256Valid[trackedBank] &&
+            !sources.FIFO && sources.Mixed() &&
+            layout.Bank == trackedBank && layout.Start == trackedOffset && layout.Size != 0;
+
+        if (invalidTrackedFeedbackReseed)
+        {
+            FinalPassConfig.uDispModeA = 1;
+        }
+        else
+        {
+            glBindTexture(GL_TEXTURE_2D_ARRAY, binding.packed ? CaptureOutput128Tex : CaptureOutput256Tex);
+            FinalPassConfig.uAuxLayer = binding.packed ? -1 - vramcap : vramcap >> 2;
+            FinalPassConfig.uAuxColorFactor = 63.75f;
+        }
+    }
+    else if (!mainInputReplacesVRAMDisplay && modeA >= 2)
+    {
+        glBindTexture(GL_TEXTURE_2D_ARRAY, AuxInputTex);
+        FinalPassConfig.uAuxLayer = (modeA - 2);
+        FinalPassConfig.uAuxColorFactor = 62.f;
+        // VRAM contains RGB555 words. Recover the five bits before expanding
+        // them, since truncating a normalized sample times 62 can lose a step.
+        decodeNativeAuxRGB555 = modeA == 2 || purpose == WholeSceneFinalPassPurpose::PhysicalNativeInput;
+    }
+    if (auto* shadow = LCDRouteShadow::Current())
+    {
+        using S = LCDRouteShadow;
+        const auto phase = purpose == WholeSceneFinalPassPurpose::ScaledPresentation ?
+            S::Phase::Presentation : S::Phase::Native;
+        S::Selected inputs[2];
+        for (unsigned engine = 0; engine < 2; ++engine)
+        {
+            auto& result = inputs[engine];
+            result.engine = engine;
+            const auto mode = engine ? FinalPassConfig.uDispModeB : FinalPassConfig.uDispModeA;
+            result.source = S::DisplayMode(mode);
+            const bool baked = engine ? subInputBrightnessAlreadyApplied : mainInputBrightnessAlreadyApplied;
+            const auto state = engine ? MasterBrightnessB : MasterBrightnessA;
+            result.brightness = !mode ? 0 : baked ? S::BrightnessValue(state >> 14, state & 31) :
+                S::BrightnessValue(engine ? FinalPassConfig.uBrightModeB : FinalPassConfig.uBrightModeA,
+                                   engine ? FinalPassConfig.uBrightFactorB : FinalPassConfig.uBrightFactorA);
+            if (result.brightness) result.owner = baked ? S::Brightness::InSource : S::Brightness::Physical;
+        }
+        if (modeA == 2)
+        {
+            auto& main = inputs[0];
+            main.bank = (DispCntA >> 18) & 3;
+            if (invalidTrackedFeedbackReseed)
+            {
+                main.source = S::Source::Reseed;
+                main.replacement = S::Replacement::FeedbackReseed;
+            }
+            else if (mainInputReplacesVRAMDisplay || (vramcap != -1 && !binding.packed))
+            {
+                main.source = S::Source::Capture;
+                main.replacement = S::Replacement::TrackedBank;
+                if (!mainInputReplacesVRAMDisplay) main.bank = u8(vramcap >> 2);
+                const auto& epoch = MainVRAMDisplayEpoch[main.bank];
+                if (mainInputReplacesVRAMDisplay && epoch.Valid && mainInputTex == MainVRAMDisplayEpochTex[main.bank])
+                {
+                    main.generation = epoch.Serial;
+                    main.replacement = S::Replacement::DisplayEpoch;
+                }
+            }
+        }
+        for (int y = ystart; y < yend; ++y)
+        {
+            const unsigned main = FinalPassConfig.uScreenSwap[y] ? 0 : 1;
+            if (inputs[0].source == S::Source::Capture && !mainInputReplacesVRAMDisplay)
+                inputs[0].capture = shadow->glBank[inputs[0].bank][y + binding.rowOffset].RelativeTo(y);
+            else if (mainInputReplacesVRAMDisplay && inputs[0].source == S::Source::Capture)
+            {
+                const auto bank = inputs[0].bank;
+                const auto event = mainInputTex == MainVRAMDisplayEpochTex[bank] ? shadow->glEpoch[bank] :
+                                   mainInputTex == HighResDisplayCaptureFullTex[bank] ? shadow->glFull[bank] : 0;
+                inputs[0].capture = VRAMDisplayAuthority::ProductRow(event, bank, y).RelativeTo(y);
+            }
+            if (inputs[0].source == S::Source::VRAM)
+                inputs[0].replacement = !binding.packed && shadow->glAuxPending[y] ? S::Replacement::PendingGuest : S::Replacement::None;
+            shadow->Select(phase, main, y, y + 1, inputs[0]);
+            shadow->Select(phase, main ^ 1, y, y + 1, inputs[1]);
+        }
+    }
+    FinalPassInvalidCaptureReseed = FinalPassInvalidCaptureReseed || invalidTrackedFeedbackReseed;
+    glUniform1i(FPDecodeNativeAuxRGB555ULoc, decodeNativeAuxRGB555);
+    const bool presentation = purpose == WholeSceneFinalPassPurpose::ScaledPresentation;
+    // Only a full-colour movie input can bypass RGB6 expansion on its LCD.
+    glUniform2i(FPFullColorInputULoc,
+                FinalPassConfig.uDispModeA == 1 &&
+                    ((fullColorMovie && mainInputReplacesVRAMDisplay && modeA == 2) ||
+                     (presentation && MoviePlanes[0].bitmapColor)),
+                FinalPassConfig.uDispModeB == 1 &&
+                    presentation && MoviePlanes[1].bitmapColor);
+
+    glBindBuffer(GL_UNIFORM_BUFFER, FPConfigUBO);
+    glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(FinalPassConfig), &FinalPassConfig);
+
+    glBindBuffer(GL_ARRAY_BUFFER, FPVertexBufferID);
+    glBindVertexArray(FPVertexArrayID);
+    glDrawArrays(GL_TRIANGLES, 0, 2*3);
+}
+
 void GLRenderer::RenderFinalPassToFramebuffer(int ystart,
                                               int yend,
                                               GLuint targetFB,
@@ -1034,7 +1328,7 @@ void GLRenderer::RenderFinalPassToFramebuffer(int ystart,
                                               GLuint mainInputTex,
                                               GLuint subInputTex,
                                               WholeSceneFinalPassPurpose purpose,
-                                              bool mainInputReplacesVRAMDisplay)
+                                              bool mainInputReplacesVRAMDisplay, bool fullColorMovie)
 {
     glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, targetFB);
@@ -1052,24 +1346,39 @@ void GLRenderer::RenderFinalPassToFramebuffer(int ystart,
     glEnable(GL_SCISSOR_TEST);
     glScissor(0, ystart * framebufferScale, viewportW, (yend-ystart) * framebufferScale);
 
-    int vramcap = -1;
-    if (AuxUsageMask & (1<<0))
-    {
-        u32 vrambank = (DispCntA >> 18) & 0x3;
-        if (GPU.VRAMMap_LCDC & (1<<vrambank))
-            vramcap = GPU.GetCaptureBlock_LCDC(vrambank << 17);
-    }
-    Aux0VRAMCap = vramcap;
+    Aux0VRAMCap = -1;
 
     if (!GPU.ScreensEnabled)
     {
         glClearColor(0, 0, 0, 1);
         glClear(GL_COLOR_BUFFER_BIT);
+        if (auto* shadow = LCDRouteShadow::Current())
+        {
+            const auto phase = purpose == WholeSceneFinalPassPurpose::ScaledPresentation ?
+                LCDRouteShadow::Phase::Presentation : LCDRouteShadow::Phase::Native;
+            for (unsigned lcd = 0; lcd < 2; ++lcd)
+                shadow->Select(phase, lcd, ystart, yend, {LCDRouteShadow::Source::Off});
+        }
     }
     else
     {
         glUseProgram(FPShader);
+        glUniform2i(FPMoviePlaneColorLoc, MoviePlanes[0].fullColor, MoviePlanes[1].fullColor);
 
+        for (int i = 0; i < 2; ++i)
+        {
+            const auto &plane = MoviePlanes[i];
+            const int mask = purpose == WholeSceneFinalPassPurpose::ScaledPresentation ? plane.mask : 0;
+            glUniform4i(FPMoviePlaneLoc[i], mask, plane.top, plane.height, plane.firstSprite);
+            if (!mask) continue;
+            glActiveTexture(GL_TEXTURE3 + i);
+            glBindTexture(GL_TEXTURE_2D, plane.texture);
+            glActiveTexture(GL_TEXTURE5 + i);
+            glBindTexture(GL_TEXTURE_2D, plane.meta);
+            glActiveTexture(GL_TEXTURE7 + i);
+            glBindTexture(GL_TEXTURE_2D_ARRAY, plane.obj);
+        }
+        glActiveTexture(GL_TEXTURE0);
         const u32 modeA = (DispCntA >> 16) & 0x3;
         auto* rendA = dynamic_cast<GLRenderer2D*>(Rend2D_A.get());
         auto* rendB = dynamic_cast<GLRenderer2D*>(Rend2D_B.get());
@@ -1154,7 +1463,6 @@ void GLRenderer::RenderFinalPassToFramebuffer(int ystart,
         };
 
         FinalPassConfig.uScaleFactor = ScaleFactor;
-        FinalPassConfig.uDispModeA = (mainInputReplacesVRAMDisplay && modeA == 2) ? 1 : modeA;
         FinalPassConfig.uDispModeB = (DispCntB >> 16) & 0x1;
         const bool mainBrightnessOwnedByPlan =
             configureMasterBrightness(rendA,
@@ -1167,12 +1475,6 @@ void GLRenderer::RenderFinalPassToFramebuffer(int ystart,
                                       FinalPassConfig.uBrightModeB,
                                       FinalPassConfig.uBrightFactorB);
 
-        const auto packedMasterBrightness = [](u16 masterBrightness)
-        {
-            const u32 mode = (masterBrightness >> 14) & 0x3;
-            const u32 factor = std::min<u32>(masterBrightness & 0x1F, 16);
-            return (mode << 8) | factor;
-        };
         const auto outputPlanCompletedBrightness =
             [&](const GLRenderer2D* renderer, u16 masterBrightness)
         {
@@ -1189,7 +1491,7 @@ void GLRenderer::RenderFinalPassToFramebuffer(int ystart,
                        ystart,
                        yend,
                        masterBrightness,
-                       packedMasterBrightness(masterBrightness));
+                       CapturePresentation::PackedMaster(masterBrightness));
         };
 
         const bool mainInputBrightnessCompletedByPlan =
@@ -1290,10 +1592,15 @@ void GLRenderer::RenderFinalPassToFramebuffer(int ystart,
                             subInputBrightnessCompletedByPlan,
                             false);
 
+        const auto useMainImage = [mainInputReplacesVRAMDisplay](const DisplayCaptureBinding& row)
+        {
+            return mainInputReplacesVRAMDisplay && row.acceptsScreenImage;
+        };
         if (AuxUsageMask)
         {
             glBindTexture(GL_TEXTURE_2D_ARRAY, AuxInputTex);
-            if ((AuxUsageMask & (1<<0)) && (vramcap == -1))
+            if (modeA == 2 && std::any_of(DisplayCaptureRows.begin() + ystart, DisplayCaptureRows.begin() + yend,
+                [&](const auto& binding) { return binding.allocation < 0 && !useMainImage(binding); }))
             {
                 glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, 256, 256, 1, GL_RGBA,
                                 GL_UNSIGNED_SHORT_1_5_5_5_REV, AuxInputBuffer[0]);
@@ -1312,53 +1619,24 @@ void GLRenderer::RenderFinalPassToFramebuffer(int ystart,
         glBindTexture(GL_TEXTURE_2D, subInputTex);
 
         glActiveTexture(GL_TEXTURE2);
-        bool invalidTrackedFeedbackReseed = false;
-        if (!mainInputReplacesVRAMDisplay && (modeA == 2) && (vramcap != -1))
+        // Brightness ownership belongs to the original composition range.
+        // Split only texture binding and rasterization at capture boundaries.
+        for (int first = ystart; first < yend;)
         {
-            const u32 trackedBank = static_cast<u32>(vramcap) >> 2;
-            const u32 trackedOffset = static_cast<u32>(vramcap) & 0x3u;
-            const u32 capcnt = CaptureCnt;
-            const u32 captureSrcB = (capcnt >> 25) & 0x1u;
-            const u32 captureDstBlock = (capcnt >> 16) & 0x3u;
-            const u32 captureDstOffset = (capcnt >> 18) & 0x3u;
-            const u32 captureCapSize = (capcnt >> 20) & 0x3u;
-            const u32 captureDstMode = (capcnt >> 29) & 0x3u;
-            const u32 captureEVA = std::min(capcnt & 0x1Fu, 16u);
-            invalidTrackedFeedbackReseed =
-                trackedBank < 4 &&
-                !CaptureOutput256Valid[trackedBank] &&
-                captureSrcB == 0 &&
-                captureDstBlock == trackedBank &&
-                captureDstOffset == trackedOffset &&
-                captureCapSize != 0 &&
-                captureDstMode == 2 &&
-                captureEVA > 0;
-
-            if (invalidTrackedFeedbackReseed)
+            const auto binding = modeA == 2 ? DisplayCaptureRows[first] : DisplayCaptureBinding{};
+            const bool useMain = useMainImage(binding);
+            int end = yend;
+            if (modeA == 2)
             {
-                FinalPassConfig.uDispModeA = 1;
+                end = first + 1;
+                while (end < yend && useMainImage(DisplayCaptureRows[end]) == useMain &&
+                       (useMain || DisplayCaptureRows[end].SameTextureRows(binding))) ++end;
             }
-            else
-            {
-                glBindTexture(GL_TEXTURE_2D_ARRAY, CaptureOutput256Tex);
-                FinalPassConfig.uAuxLayer = vramcap >> 2;
-                FinalPassConfig.uAuxColorFactor = 63.75f;
-            }
+            glScissor(0, first * framebufferScale, viewportW, (end - first) * framebufferScale);
+            DrawFinalPassRange(first, end, modeA, mainInputTex, purpose, useMain,
+                               mainInputBrightnessAlreadyApplied, subInputBrightnessAlreadyApplied, binding, fullColorMovie);
+            first = end;
         }
-        else if (!mainInputReplacesVRAMDisplay && modeA >= 2)
-        {
-            glBindTexture(GL_TEXTURE_2D_ARRAY, AuxInputTex);
-            FinalPassConfig.uAuxLayer = (modeA - 2);
-            FinalPassConfig.uAuxColorFactor = 62.f;
-        }
-        FinalPassInvalidCaptureReseed = FinalPassInvalidCaptureReseed || invalidTrackedFeedbackReseed;
-
-        glBindBuffer(GL_UNIFORM_BUFFER, FPConfigUBO);
-        glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(FinalPassConfig), &FinalPassConfig);
-
-        glBindBuffer(GL_ARRAY_BUFFER, FPVertexBufferID);
-        glBindVertexArray(FPVertexArrayID);
-        glDrawArrays(GL_TRIANGLES, 0, 2*3);
 
         const bool recordsPhysicalOutput =
             purpose == WholeSceneFinalPassPurpose::ScaledPresentation;
@@ -1395,6 +1673,73 @@ void GLRenderer::RenderFinalPassToFramebuffer(int ystart,
     }
 
     glDisable(GL_SCISSOR_TEST);
+}
+
+bool GLRenderer::PresentCrossfade(int layer, const CaptureCrossfade::Blend& blend)
+{
+    if (blend.First)
+    {
+        if (!CrossfadeShader)
+        {
+            const std::string fragment = std::string("#version 140\n") + CaptureCrossfade::Shader + R"(
+uniform sampler2D pictureA, pictureB;
+uniform uvec4 cuts;
+uniform uvec2 weights;
+out vec4 oColor;
+void main()
+{
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    uvec3 a = uvec3(round(texelFetch(pictureA, p, 0).rgb * 255.0));
+    uvec3 b = uvec3(round(texelFetch(pictureB, p, 0).rgb * 255.0));
+    oColor = vec4(vec3(crossfade(a, b, uvec2(p), cuts, weights)) / 255.0, 1.0);
+}
+)";
+            if (!OpenGL::CompileVertexFragmentProgram(CrossfadeShader, kCaptureDownscaleVS, fragment.c_str(),
+                "CaptureCrossfade", {{"vPosition", 0}}, {{"oColor", 0}})) return false;
+            glUseProgram(CrossfadeShader);
+            glUniform1i(glGetUniformLocation(CrossfadeShader, "pictureA"), 0);
+            glUniform1i(glGetUniformLocation(CrossfadeShader, "pictureB"), 1);
+        }
+        if (!CrossfadeTex[0]) glGenTextures(2, CrossfadeTex);
+
+        // Preserve the last intact LCD, and filter the other endpoint once.
+        glActiveTexture(GL_TEXTURE0);
+        for (auto tex : CrossfadeTex)
+        {
+            glBindTexture(GL_TEXTURE_2D, tex);
+            glTexParams(GL_TEXTURE_2D, GL_CLAMP_TO_EDGE);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, ScreenW, ScreenH, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            GLint width = 0;
+            glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
+            if (width != ScreenW) return false;
+        }
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, FPOutputFB[BackBuffer ^ 1]);
+        glReadBuffer(GL_COLOR_ATTACHMENT0 + layer);
+        glBindTexture(GL_TEXTURE_2D, CrossfadeTex[0]);
+        glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, ScreenW, ScreenH);
+        std::vector<u32> pixels(CaptureCrossfade::Pixels);
+        Crossfade.WriteBitmap(pixels.data(), false);
+        glBindTexture(GL_TEXTURE_2D, PhysicalFinalNativeTex[layer]);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 192, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+        static_cast<GLRenderer2D*>(Rend2D_A.get())->RenderNativeFinalUpscaleToTexture(
+            PhysicalFinalNativeTex[layer], CrossfadeTex[1]);
+    }
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, PhysicalFinalOutputLayerFB[layer]);
+    glFramebufferTextureLayer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, FPOutputTex[BackBuffer], 0, layer);
+    glDrawBuffer(GL_COLOR_ATTACHMENT0);
+    glViewport(0, 0, ScreenW, ScreenH);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_BLEND);
+    glUseProgram(CrossfadeShader);
+    glUniform4ui(glGetUniformLocation(CrossfadeShader, "cuts"), blend.Cuts[0], blend.Cuts[1], blend.Cuts[2], ScaleFactor);
+    glUniform2ui(glGetUniformLocation(CrossfadeShader, "weights"), blend.Initial, blend.Alternate);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, CrossfadeTex[0]);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, CrossfadeTex[1]);
+    glBindVertexArray(RectVtxArray);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    return true;
 }
 
 void GLRenderer::RenderMainVRAMDisplayNativeFallbackUpscale(int backbuf, int ystart, int yend)
@@ -1459,6 +1804,8 @@ void GLRenderer::RenderMainVRAMDisplayNativeFallbackUpscale(int backbuf, int yst
                       0, y0 * ScaleFactor, ScreenW, y1 * ScaleFactor,
                       GL_COLOR_BUFFER_BIT, GL_NEAREST);
 
+    if (auto* shadow = LCDRouteShadow::Current())
+        shadow->ForwardNative(layer, y0, y1);
     WholeScenePresentationTrace presentation = {};
     presentation.Observed = true;
     presentation.Purpose = WholeSceneFinalPassPurpose::NativeFallback;
@@ -1475,188 +1822,6 @@ void GLRenderer::RenderMainVRAMDisplayNativeFallbackUpscale(int backbuf, int yst
         !PhysicalFinalUpscale);
 }
 
-bool GLRenderer::EnsureRollingFinalDebugStorage()
-{
-    if (!RollingFinalDebugCaptureEnabled || RollingFinalDebugCapacity <= 0)
-        return false;
-
-    if (RollingFinalDebugTex == 0)
-        glGenTextures(1, &RollingFinalDebugTex);
-    if (RollingFinalDebugFB == 0)
-        glGenFramebuffers(1, &RollingFinalDebugFB);
-
-    const int frameWidth = WideMelon::Enabled() ? WideMelon::Width() * ScaleFactor : ScreenW;
-    if (RollingFinalDebugWidth == frameWidth &&
-        RollingFinalDebugHeight == (WideMelon::Height() * ScaleFactor) &&
-        static_cast<int>(RollingFinalDebugSlots.size()) == RollingFinalDebugCapacity)
-    {
-        return true;
-    }
-
-    GLint prevActiveTexture = GL_TEXTURE0;
-    GLint prevArrayBinding = 0;
-    glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTexture);
-    glActiveTexture(GL_TEXTURE0);
-    glGetIntegerv(GL_TEXTURE_BINDING_2D_ARRAY, &prevArrayBinding);
-
-    glBindTexture(GL_TEXTURE_2D_ARRAY, RollingFinalDebugTex);
-    glTexParams(GL_TEXTURE_2D_ARRAY, GL_CLAMP_TO_EDGE);
-    glTexImage3D(GL_TEXTURE_2D_ARRAY,
-                 0,
-                 GL_RGBA,
-                 frameWidth,
-                 (WideMelon::Height() * ScaleFactor),
-                 RollingFinalDebugCapacity * 2,
-                 0,
-                 GL_RGBA,
-                 GL_UNSIGNED_BYTE,
-                 nullptr);
-    glBindTexture(GL_TEXTURE_2D_ARRAY, prevArrayBinding);
-    glActiveTexture(prevActiveTexture);
-
-    RollingFinalDebugWidth = frameWidth;
-    RollingFinalDebugHeight = (WideMelon::Height() * ScaleFactor);
-    RollingFinalDebugWriteIndex = 0;
-    RollingFinalDebugSlots.assign(RollingFinalDebugCapacity, {});
-    return true;
-}
-
-void GLRenderer::ClearRollingFinalDebugCapture()
-{
-    RollingFinalDebugWriteIndex = 0;
-    RollingFinalDebugSlots.assign(RollingFinalDebugCapacity > 0 ? RollingFinalDebugCapacity : 0, {});
-}
-
-void GLRenderer::SetWholeScene2DTimingFrame(u64 frame, bool valid)
-{
-    WholeSceneTimingFrame = frame;
-    WholeSceneTimingFrameValid = valid;
-}
-
-WholeScene2DFinalDebugFrame GLRenderer::CaptureRollingFinalDebugMetadata(u64 serial) const
-{
-    auto fillEngine = [](const GLRenderer2D* renderer) -> WholeScene2DEngineDebugIdentity
-    {
-        WholeScene2DEngineDebugIdentity identity;
-        if (!renderer)
-            return identity;
-
-        const auto& trace = renderer->WholeSceneTrace;
-        identity.Path = static_cast<int>(trace.Path);
-        identity.ChosenProductKind = static_cast<int>(trace.SourceAChosenProductKind);
-        identity.ChosenProductRenderAction = static_cast<int>(trace.SourceAChosenProductRenderAction);
-        identity.ChosenProductTex = trace.SourceAChosenProductTex;
-        identity.ChosenProductCaptureBank = trace.SourceAChosenProductCaptureBank;
-        identity.ChosenProductBackgroundEpochSerial = trace.SourceAChosenProductBackgroundEpochSerial;
-        identity.ChosenProductSource3DSerial = trace.SourceAChosenProductSource3DSerial;
-        identity.ChosenProductCaptureEventSerial = trace.SourceAChosenProductCaptureEventSerial;
-        identity.ChosenProductCapturePresentationHash = trace.SourceAChosenProductCapturePresentationHash;
-        identity.ChosenProductCurrentPresentationHash = trace.SourceAChosenProductCurrentPresentationHash;
-        identity.RequestCapturePresentationHash = trace.SourceACapturePresentationHash;
-        identity.RequestCurrentPresentationHash = trace.SourceACurrentPresentationHash;
-        return identity;
-    };
-
-    WholeScene2DFinalDebugFrame frame;
-    frame.Serial = serial;
-    frame.TimingFrameValid = WholeSceneTimingFrameValid;
-    frame.TimingFrame = WholeSceneTimingFrame;
-
-    const int finalDispModeA = (DispCntA >> 16) & 0x3;
-    const int finalDispModeB = (DispCntB >> 16) & 0x1;
-    const int finalScreenSwap = FinalPassConfig.uScreenSwap[0] ? 1 : 0;
-    const int finalMainVRAMBank = finalDispModeA == 2 ? static_cast<int>((DispCntA >> 18) & 0x3) : -1;
-    bool finalVRAMDisplayUsedEpoch = false;
-    const bool finalVRAMDisplayReplacementEligible =
-        finalDispModeA == 2 &&
-        finalMainVRAMBank >= 0 &&
-        CanUseMainVRAMDisplayHighResCaptureReplacement(static_cast<u32>(finalMainVRAMBank),
-                                                       nullptr,
-                                                       nullptr,
-                                                       &finalVRAMDisplayUsedEpoch);
-    (void)finalVRAMDisplayUsedEpoch;
-
-    const int finalMainSource =
-        FinalPassInvalidCaptureReseed ? 6 :
-        (finalDispModeA == 0) ? 0 :
-        (finalDispModeA == 1) ? 1 :
-        (finalDispModeA == 2 && (Aux0VRAMCap != -1 || finalVRAMDisplayReplacementEligible)) ? 3 :
-        (finalDispModeA == 2) ? 4 :
-        (finalDispModeA == 3) ? 5 : -1;
-    const int finalSubSource = finalDispModeB == 0 ? 0 : 2;
-    frame.FinalTopSource = finalScreenSwap ? finalMainSource : finalSubSource;
-    frame.FinalBottomSource = finalScreenSwap ? finalSubSource : finalMainSource;
-
-    const auto* rendererA = dynamic_cast<const GLRenderer2D*>(Rend2D_A.get());
-    const auto* rendererB = dynamic_cast<const GLRenderer2D*>(Rend2D_B.get());
-    frame.EngineA = fillEngine(rendererA);
-    frame.EngineB = fillEngine(rendererB);
-    if (rendererA)
-        rendererA->CaptureAffineOBJDebugEvidence(frame.EngineAAffineOBJ);
-    if (rendererB)
-        rendererB->CaptureAffineOBJDebugEvidence(frame.EngineBAffineOBJ);
-    return frame;
-}
-
-void GLRenderer::CaptureRollingFinalDebugFrame(int backbuf)
-{
-    if (!RollingFinalDebugCaptureEnabled || !EnsureRollingFinalDebugStorage())
-        return;
-
-    GLint prevReadFB = 0;
-    GLint prevDrawFB = 0;
-    GLint prevReadBuffer = GL_COLOR_ATTACHMENT0;
-    GLint prevDrawBuffers[2] = {GL_COLOR_ATTACHMENT0, GL_NONE};
-    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevReadFB);
-    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevDrawFB);
-    glGetIntegerv(GL_READ_BUFFER, &prevReadBuffer);
-    glGetIntegerv(GL_DRAW_BUFFER0, &prevDrawBuffers[0]);
-    glGetIntegerv(GL_DRAW_BUFFER1, &prevDrawBuffers[1]);
-
-    const int slot = RollingFinalDebugWriteIndex;
-    const int topLayer = slot * 2;
-    const int bottomLayer = topLayer + 1;
-
-    const int frameWidth = RollingFinalDebugWidth;
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, WideMelon::Enabled() ? WideOutputFB[backbuf] : FPOutputFB[backbuf]);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, RollingFinalDebugFB);
-    glDrawBuffer(GL_COLOR_ATTACHMENT0);
-
-    glReadBuffer(GL_COLOR_ATTACHMENT0);
-    glFramebufferTextureLayer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, RollingFinalDebugTex, 0, topLayer);
-    glBlitFramebuffer(0, 0, frameWidth, RollingFinalDebugHeight,
-                      0, 0, frameWidth, RollingFinalDebugHeight,
-                      GL_COLOR_BUFFER_BIT, GL_NEAREST);
-
-    glReadBuffer(GL_COLOR_ATTACHMENT1);
-    glFramebufferTextureLayer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, RollingFinalDebugTex, 0, bottomLayer);
-    glBlitFramebuffer(0, 0, frameWidth, RollingFinalDebugHeight,
-                      0, 0, frameWidth, RollingFinalDebugHeight,
-                      GL_COLOR_BUFFER_BIT, GL_NEAREST);
-
-    const u64 serial = RollingFinalDebugSerial++;
-    RollingFinalDebugSlots[slot].Valid = true;
-    RollingFinalDebugSlots[slot].Serial = serial;
-    RollingFinalDebugSlots[slot].Metadata = CaptureRollingFinalDebugMetadata(serial);
-    RollingFinalDebugWriteIndex = (RollingFinalDebugWriteIndex + 1) % RollingFinalDebugCapacity;
-
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, prevReadFB);
-    glReadBuffer(prevReadBuffer);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, prevDrawFB);
-    if (prevDrawFB != 0 && prevDrawBuffers[1] != GL_NONE)
-    {
-        const GLenum drawBuffers[2] = {
-            static_cast<GLenum>(prevDrawBuffers[0]),
-            static_cast<GLenum>(prevDrawBuffers[1]),
-        };
-        glDrawBuffers(2, drawBuffers);
-    }
-    else
-    {
-        glDrawBuffer(prevDrawBuffers[0]);
-    }
-}
-
 bool GLRenderer::CanRenderPhysicalFinalUpscaleForRange(int ystart, int yend) const
 {
     if (!PhysicalFinalUpscale)
@@ -1669,8 +1834,8 @@ bool GLRenderer::CanRenderPhysicalFinalUpscaleForRange(int ystart, int yend) con
 
     auto rendererHasPhysicalFinalInputForRange = [](const GLRenderer2D* renderer)
     {
-        return renderer->WholeSceneTrace.Path == GLRenderer2D::WholeSceneRenderPath::PhysicalFinalPostprocessInput &&
-               renderer->WholeSceneTrace.PhysicalFinalNativeInputValid;
+        return renderer->PreparedPresentation.Path == GLRenderer2D::WholeSceneRenderPath::PhysicalFinalPostprocessInput &&
+               renderer->PreparedPresentation.PhysicalFinalNativeInputValid;
     };
 
     const u32 dispModeA = (DispCntA >> 16) & 0x3u;
@@ -1700,7 +1865,7 @@ bool GLRenderer::CanUpscaleMainVRAMDisplayNativeFallbackForRange(int ystart, int
     return rendA &&
            rendA->WholeSceneScaleRequested &&
            rendA->WholeSceneScaleCaptureBacked &&
-           rendA->WholeSceneScaleMode == RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale;
+           rendA->CompositionMode() == RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale;
 }
 
 void GLRenderer::RecordPhysicalPresentation(
@@ -1801,6 +1966,65 @@ void GLRenderer::RecordPhysicalPostprocessPresentation(bool completionValid)
            WholeScenePhysicalSourceEngine::EngineB);
 }
 
+// Only bypass a whole, still pending engine. With a split frame or any
+// uncertainty about ownership, use the ordinary per-pixel movie mask.
+bool GLRenderer::PrepareOpaqueMovie(GLRenderer2D& renderer)
+{
+    if (LastLine || GPU.CaptureEnable || !GPU.ScreensEnabled || WideMelon::Enabled() ||
+        !renderer.UnitEnabled || renderer.ForcedBlank) return false;
+    const unsigned i = renderer.GPU2D.Num;
+    const u32 display = renderer.GPU2D.DispCnt;
+    if (renderer.DispCnt != display) return false;
+    const u32 mode = (display >> 16) & 3;
+    if (!i && mode == 2)
+    {
+        const auto picture = Movies->Detector.Display(GPU, (display >> 18) & 3);
+        if (!picture.pixels) return false;
+        const GLuint texture = Movies->Display(picture, GPU.NDS.NumFrames, -1, false, "display");
+        OpaqueMovies[i] = {texture, picture.rgba888 != nullptr};
+        return texture != 0;
+    }
+    if (mode != 1 || renderer.NumSprites || (display & 0xe000)) return false;
+    for (unsigned bank = 0; bank < 4; ++bank)
+    {
+        u32 base;
+        const auto candidate = Movies->Detector.Converted(GPU, bank, base);
+        if (!candidate.pixels || candidate.height != 192) continue;
+        int top = 0, sprite = 0;
+        const int mask = renderer.MoviePlane(bank, base, 192, 0, 192, top, sprite);
+        if ((mask != 4 && mask != 8) || top) continue;
+        const int layer = mask == 4 ? 2 : 3;
+        const auto& bitmap = renderer.LayerConfig.uBGConfig[layer];
+        if (bitmap.Type != 5) return false; // Exclude capture-backed bitmaps.
+        const auto& snapshot = renderer.BGVRAMUploadCache;
+        const auto& bytes = snapshot.UploadedBytes();
+        for (int y = 0; y < 192; ++y)
+        {
+            const auto& row = renderer.ScanlineConfig.uScanline[y];
+            if (row.BGPrio[layer] >= 4 || row.WinMask || (row.OBJWindowEnabled & 1) ||
+                (row.BlendEffect && (row.BlendCnt & mask))) return false;
+            const u32 address = bitmap.MapOffset + (row.BGOffset[layer][1] >> 8) * 512;
+            if (!snapshot.IsUploaded(address) ||
+                !MovieCoverage::OpaqueRow(bytes.data(), bytes.size(), address)) return false;
+            for (int j = 0; j < 4; ++j)
+            {
+                if (j == layer || row.BGPrio[j] >= 4) continue;
+                const auto& bg = renderer.LayerConfig.uBGConfig[j];
+                const TiledBGSourceLayout layout {bg.Size[0], bg.Size[1], bg.Type, bg.PalOffset,
+                                                  bg.TileOffset, bg.MapOffset, bg.Clamp};
+                if ((j == 0 && row.Enable3D) || !MovieCoverage::EmptyTextRow(
+                        bytes.data(), bytes.size(), layout, row.BGOffset[j][1], &snapshot)) return false;
+            }
+        }
+        const auto picture = Movies->Detector.Present(GPU, i, bank);
+        if (!picture.pixels) return false;
+        const GLuint texture = Movies->Display(picture, GPU.NDS.NumFrames, 4, i != 0, i ? "bg-b" : "bg-a");
+        OpaqueMovies[i] = {texture, picture.rgba888 != nullptr};
+        return texture != 0;
+    }
+    return false;
+}
+
 void GLRenderer::RenderScreen(int ystart, int yend)
 {
     const auto phaseStart = std::chrono::steady_clock::now();
@@ -1808,10 +2032,10 @@ void GLRenderer::RenderScreen(int ystart, int yend)
     const int backbuf = BackBuffer;
     auto* rendA = dynamic_cast<GLRenderer2D*>(Rend2D_A.get());
     auto* rendB = dynamic_cast<GLRenderer2D*>(Rend2D_B.get());
-    PhysicalFinalNativeInputValid[0] = rendA && rendA->WholeSceneTrace.PhysicalFinalNativeInputValid;
-    PhysicalFinalNativeInputValid[1] = rendB && rendB->WholeSceneTrace.PhysicalFinalNativeInputValid;
-    PhysicalFinalNativeInputPath[0] = rendA ? static_cast<int>(rendA->WholeSceneTrace.Path) : 0;
-    PhysicalFinalNativeInputPath[1] = rendB ? static_cast<int>(rendB->WholeSceneTrace.Path) : 0;
+    PhysicalFinalNativeInputValid[0] = rendA && rendA->PreparedPresentation.PhysicalFinalNativeInputValid;
+    PhysicalFinalNativeInputValid[1] = rendB && rendB->PreparedPresentation.PhysicalFinalNativeInputValid;
+    PhysicalFinalNativeInputPath[0] = rendA ? static_cast<int>(rendA->PreparedPresentation.Path) : 0;
+    PhysicalFinalNativeInputPath[1] = rendB ? static_cast<int>(rendB->PreparedPresentation.Path) : 0;
 
     if (CanRenderPhysicalFinalUpscaleForRange(ystart, yend))
     {
@@ -1845,8 +2069,60 @@ void GLRenderer::RenderScreen(int ystart, int yend)
     // Keep the existing per-engine scaled final pass populated. Display capture
     // and non-postprocess fallbacks still depend on OutputTex2D semantics.
     GLuint scaledMainInput = OutputTex2D[0];
+    GLuint scaledSubInput = OutputTex2D[1];
+    for (auto &p : MoviePlanes) p = {};
+    if (Movies && !GPU.CaptureEnable)
+    {
+        for (int i = 0; i < 2; ++i)
+        {
+            auto *renderer = i ? rendB : rendA;
+            const auto &engine = i ? GPU.GPU2D_B : GPU.GPU2D_A;
+            if (!renderer || ((engine.DispCnt >> 16) & 3) != 1) continue;
+            auto &plane = MoviePlanes[i];
+            if (OpaqueMovies[i].Texture)
+            {
+                (i ? scaledSubInput : scaledMainInput) = OpaqueMovies[i].Texture;
+                plane.bitmapColor = OpaqueMovies[i].FullColor;
+                continue;
+            }
+            for (unsigned b = 0; b < 4; ++b)
+            {
+                u32 base;
+                const auto candidate = Movies->Detector.Converted(GPU, b, base);
+                if (!candidate.pixels) continue;
+                int top = 0, firstSprite = 0;
+                const int mask = renderer->MoviePlane(b, base, candidate.height, ystart, yend, top, firstSprite);
+                if (!mask) continue;
+                auto p = Movies->Detector.Present(GPU, i, b);
+                const char *route = mask == 16 ? (i ? "obj-b" : "obj-a") : (i ? "bg-b" : "bg-a");
+                const GLuint tex = Movies->Display(p, GPU.NDS.NumFrames, 4, i != 0, route);
+                if (!tex) continue;
+                // The native compositor identifies the winning layer and any local effect.
+                // Only presentation samples this mask; guest capture keeps its ordinary input.
+                const int last = renderer->LastSpriteLine;
+                renderer->LastSpriteLine = ystart;
+                renderer->DoRenderSpritesNative(yend);
+                renderer->LastSpriteLine = last;
+                renderer->RenderNativePrepass(ystart, yend, true);
+                plane = {tex, renderer->MovieMetaTex, renderer->NativeOBJLayerTex, mask, top, int(p.height), firstSprite, p.rgba888 != nullptr};
+                break;
+            }
+            if (plane.mask) continue;
+            if (!renderer || (engine.DispCnt & 0x30f07) != 0x10803) continue;
+            u32 bank;
+            const auto picture = Movies->Detector.Bitmap(GPU, i, bank);
+            if (!picture.pixels || renderer->MovieBitmapBank(ystart, yend) != int(bank)) continue;
+            if (const GLuint texture = Movies->Display(picture, GPU.NDS.NumFrames, bank, i != 0))
+            {
+                (i ? scaledSubInput : scaledMainInput) = texture;
+                plane.bitmapColor = picture.rgba888 != nullptr;
+            }
+        }
+    }
     bool scaledMainInputReplacesVRAMDisplay = false;
     int scaledMainVRAMDisplayBank = -1;
+    bool movieDisplayed = false;
+    bool fullColorMovie = false;
     ResetFinalVRAMDisplayTrace(FinalVRAMDisplayRenderTrace, -1);
     if (((DispCntA >> 16) & 0x3) == 2)
     {
@@ -1857,7 +2133,34 @@ void GLRenderer::RenderScreen(int ystart, int yend)
         GLuint replacementTex = 0;
         int replacementRejectReason = 0;
         bool replacementUsedEpoch = false;
-        if (CanUseMainVRAMDisplayHighResCaptureReplacement(displayBank,
+        if (OpaqueMovies[0].Texture)
+        {
+            scaledMainInput = OpaqueMovies[0].Texture;
+            fullColorMovie = OpaqueMovies[0].FullColor;
+            scaledMainInputReplacesVRAMDisplay = movieDisplayed = true;
+        }
+        else if (Movies) {
+            auto picture = Movies->Detector.Display(GPU, displayBank);
+            int source = -1;
+            if (!picture.pixels)
+            {
+                u32 base;
+                auto p = Movies->Detector.Converted(GPU, displayBank, base);
+                if (p.pixels && !base && p.height == 192)
+                {
+                    picture = Movies->Detector.Present(GPU, 0, displayBank);
+                    source = 4;
+                }
+            }
+            if (picture.pixels) {
+                if (GLuint texture = Movies->Display(picture, GPU.NDS.NumFrames, source, false, "display")) {
+                    scaledMainInput = texture;
+                    fullColorMovie = picture.rgba888 != nullptr;
+                    scaledMainInputReplacesVRAMDisplay = movieDisplayed = true;
+                }
+            }
+        }
+        if (!movieDisplayed && CanUseMainVRAMDisplayHighResCaptureReplacement(displayBank,
                                                            &replacementTex,
                                                            &replacementRejectReason,
                                                            &replacementUsedEpoch,
@@ -1870,7 +2173,7 @@ void GLRenderer::RenderScreen(int ystart, int yend)
                                                 replacementTex,
                                                 replacementUsedEpoch);
         }
-        else
+        else if (!movieDisplayed)
         {
             RecordFinalVRAMDisplayTraceRejected(replacementRejectReason);
         }
@@ -1884,9 +2187,43 @@ void GLRenderer::RenderScreen(int ystart, int yend)
                                  FPOutputFB[backbuf],
                                  ScreenW, ScreenH, ScaleFactor,
                                  scaledMainInput,
-                                 OutputTex2D[1],
+                                 scaledSubInput,
                                  WholeSceneFinalPassPurpose::ScaledPresentation,
-                                 scaledMainInputReplacesVRAMDisplay);
+                                 scaledMainInputReplacesVRAMDisplay, fullColorMovie);
+    bool blended = false;
+    // Both endpoints use the original LCD extent. RenderWideWings
+    // composes the margins from the finished picture below.
+    if (Crossfade.Watching())
+    {
+        const u32 bank = (DispCntA >> 18) & 3;
+        bool swap = false;
+        if (!movieDisplayed && GPU.ScreensEnabled && !GPU.CaptureEnable &&
+            !CapturePresentation::MasterActive(MasterBrightnessA) &&
+            CanUpscaleMainVRAMDisplayNativeFallbackForRange(ystart, yend) &&
+            GetFinalPassScreenSwapForRange(ystart, yend, swap) &&
+            std::all_of(DisplayCaptureRows.begin(), DisplayCaptureRows.end(),
+                [](const auto& row) { return row.acceptsScreenImage; }))
+        {
+            const int layer = swap ? 0 : 1;
+            if (std::all_of(DisplayCaptureRows.begin(), DisplayCaptureRows.end(),
+                [bank](const auto& row) { return row.allocation == int(bank * 4); }))
+                Crossfade.Displayed(bank, layer);
+            else if (Crossfade.Armed() && !scaledMainInputReplacesVRAMDisplay &&
+                     std::all_of(DisplayCaptureRows.begin(), DisplayCaptureRows.end(),
+                         [](const auto& row) { return row.allocation < 0; }))
+            {
+                auto plan = Crossfade.Observe(bank, layer, [&](int y) { return AuxInputBuffer[0] + y*256; },
+                                              GPU.NDS.MainRAM, GPU.NDS.MainRAMMask + 1);
+                if (plan)
+                {
+                    blended = PresentCrossfade(layer, *plan);
+                    if (!blended) Crossfade.Reset();
+                }
+            }
+            else if (Crossfade.Displaying()) Crossfade.Reset();
+        }
+        else if (Crossfade.Displaying()) Crossfade.Reset();
+    }
     if (scaledMainInputReplacesVRAMDisplay &&
         scaledMainVRAMDisplayBank >= 0 &&
         scaledMainVRAMDisplayBank < 4)
@@ -1895,1076 +2232,13 @@ void GLRenderer::RenderScreen(int ystart, int yend)
         if (epoch.HasDirtyRows && epoch.DirtyYStart < epoch.DirtyYEnd)
             RenderMainVRAMDisplayNativeFallbackUpscale(backbuf, epoch.DirtyYStart, epoch.DirtyYEnd);
     }
-    else if (CanUpscaleMainVRAMDisplayNativeFallbackForRange(ystart, yend))
+    else if (!blended && !movieDisplayed && CanUpscaleMainVRAMDisplayNativeFallbackForRange(ystart, yend))
     {
         RenderMainVRAMDisplayNativeFallbackUpscale(backbuf, ystart, yend);
     }
 
     RenderWideWings(ystart, yend);
     AddWholeScenePhaseTiming(WholeSceneFrameTiming.RenderScreen, ElapsedUS(phaseStart));
-}
-
-void GLRenderer::BuildRectangularWindows(const GLRenderer2D& renderer, int layer, int engine,
-                                         bool raw, int ystart, int yend, WideWindowRow (&windows)[448])
-{
-    const auto* rows = renderer.ScanlineConfig.uScanline;
-    const bool expandVertical = ystart == 0 && yend == 192 && CanExpandVerticalNarrowBorder(rows);
-    u32 covers[192][2] = {}, verticalCovers[256][2] = {};
-    if (!raw && layer == 0 && WideMelon::ExtendWindows)
-        renderer.BuildWideCoverPolicies(ystart, yend, covers, verticalCovers);
-    auto set = [&](int index, int side, int x, int y, u32 cover)
-    {
-        const auto& row = rows[y];
-        // A translated/mosaic live BG0 has no rectangular identity proof.
-        // Captured BG/OBJ consumers already pass FindWideCapture's proof.
-        if (!raw && layer == 0 && row.Enable3D &&
-            (row.BGOffset[0][0] != 0 || row.BGOffset[0][1] != y || row.BGMosaicEnable[0])) return;
-        const int slot = engine * 2 + side;
-        windows[index].Current[slot] = raw ? WideEdgeVisible : cover ? cover :
-            MakeRectangularWindowPolicy(rows, layer, x, y, expandVertical);
-        windows[index].Captured[slot] = MakeRectangularWindowPolicy(rows, layer, x, y, expandVertical, true);
-    };
-    for (int y = ystart; y < yend; ++y)
-        for (int side = 0; side < 2; ++side)
-            set(y, side, side ? 255 : 0, y, covers[y][side]);
-    for (int side = 0; side < 2; ++side)
-    {
-        const int y = side ? 191 : 0;
-        if (y < ystart || y >= yend) continue;
-        for (int x = 0; x < 256; ++x)
-            set(192 + x, side, x, y, verticalCovers[x][side]);
-    }
-}
-
-void GLRenderer::StoreRectangularCapture(const sLastDisplayCaptureDebug& capture,
-                                         const sHighResDisplayCaptureEvent& event)
-{
-    const u32 bank = capture.DstBlock;
-    const auto previous = WideCapture[bank];
-    const u64 feedbackSerial = WideFeedbackSerial[bank];
-    WideFeedbackSerial[bank] = 0;
-    WideCapture[bank] = {};
-    if (!WideRectangularShader || !WideOutputTex3D || !event.Valid || !event.Serial ||
-        capture.CapSize != 3 || capture.DstOffset || capture.YStart != 0 || capture.YEnd < 192 ||
-        capture.FinalNativeSourceA) return;
-    for (int y = 0; y < 192; ++y)
-        if (CaptureConfig.uSrcAOffset[y] != 0) return;
-    int mode = CaptureConfig.uDstMode;
-    GLuint sourceB = 0;
-    bool restartFeedback = false;
-    if (mode != 0 && capture.UsesSrcB)
-    {
-        if (capture.SrcB || capture.SrcBOffset || capture.SrcBBlock >= 4) return;
-        const bool self = capture.SrcBBlock == bank;
-        const u64 previous = self ? feedbackSerial : WideCapture[capture.SrcBBlock].Serial;
-        if (capture.SrcBUsesTrackedCapture && previous &&
-            (self || previous == HighResDisplayCapture256Event[capture.SrcBBlock].Serial))
-            sourceB = WideCaptureTex[capture.SrcBBlock];
-        if (!sourceB)
-        {
-            restartFeedback = mode == 2 && self && !capture.SrcA && capture.EVA != 0;
-            if (!restartFeedback) return;
-        }
-    }
-    WideWindowRow windows[448] = {};
-    const auto& renderer = *static_cast<GLRenderer2D*>(Rend2D_A.get());
-    BuildRectangularWindows(renderer, 0, 0, capture.SrcA != 0, 0, 192, windows);
-    for (const auto& row : windows)
-        for (int side = 0; side < 2; ++side)
-        {
-            if (mode != 1 && !row.Current[side]) return;
-            if (restartFeedback && (!IsWidePolicyFullyDark(row.Current[side]) ||
-                !IsWidePolicyFullyDark(row.Captured[side]))) return;
-        }
-    if (restartFeedback) mode = 0;
-
-    // The full auxiliary canvas retains real scene pixels beneath relaxed
-    // native borders. Propagate that provenance through A/B feedback too.
-    const auto& sourceBState = sourceB ? (capture.SrcBBlock == bank ? previous : WideCapture[capture.SrcBBlock]) : previous;
-    for (int index = 0; index < 448; ++index)
-        for (int side = 0; side < 2; ++side)
-        {
-            u8 bits = mode != 1 && (mode == 0 || capture.EVA) &&
-                (windows[index].Current[side] & WideNarrowBorder) ? 1u << side : 0;
-            if (sourceB && (mode == 1 || capture.EVB))
-                bits |= (index < 192 ? sourceBState.HorizontalBorders[index] :
-                    sourceBState.VerticalBorders[index - 192]) & (1u << side);
-            if (index < 192) WideCapture[bank].HorizontalBorders[index] |= bits;
-            else WideCapture[bank].VerticalBorders[index - 192] |= bits;
-        }
-
-    GLint oldRead, oldDraw, oldProgram, oldViewport[4];
-    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &oldRead);
-    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &oldDraw);
-    glGetIntegerv(GL_CURRENT_PROGRAM, &oldProgram);
-    glGetIntegerv(GL_VIEWPORT, oldViewport);
-    const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
-    if (!WideScratchTex)
-    {
-        glGenTextures(1, &WideScratchTex);
-        glBindTexture(GL_TEXTURE_2D, WideScratchTex);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, WideMelon::Width() * WideSourceScale,
-            WideMelon::Height() * WideSourceScale, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-    }
-    if (!WideScratchFB) glGenFramebuffers(1, &WideScratchFB);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, WideScratchFB);
-    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, WideScratchTex, 0);
-    glDrawBuffer(GL_COLOR_ATTACHMENT0);
-    glViewport(0, 0, WideMelon::Width() * WideSourceScale, WideMelon::Height() * WideSourceScale);
-    glDisable(GL_SCISSOR_TEST);
-    glDisable(GL_BLEND);
-    glDisable(GL_DEPTH_TEST);
-    glDisable(GL_STENCIL_TEST);
-    glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    glUseProgram(WideRectangularShader);
-    glUniform1i(glGetUniformLocation(WideRectangularShader, "uOperation"), mode + 1);
-    glUniform1i(glGetUniformLocation(WideRectangularShader, "uRaw3D"), capture.SrcA != 0);
-    glUniform2i(glGetUniformLocation(WideRectangularShader, "uBlend"), capture.EVA, capture.EVB);
-    glUniform2i(glGetUniformLocation(WideRectangularShader, "uSize"), WideMelon::Width(), WideMelon::Height());
-    glUniform2i(glGetUniformLocation(WideRectangularShader, "uOverlap"), WideMelon::CaptureOverlap(), WideMelon::VerticalCaptureOverlap());
-    glUniform1i(glGetUniformLocation(WideRectangularShader, "InputA"), 0);
-    glUniform1i(glGetUniformLocation(WideRectangularShader, "InputB"), 1);
-    glBindBuffer(GL_UNIFORM_BUFFER, WideWindowUBO);
-    glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(windows), windows);
-    glBindBufferBase(GL_UNIFORM_BUFFER, 29, WideWindowUBO);
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D, sourceB);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, WideOutputTex3D);
-    glBindVertexArray(FPVertexArrayID);
-    glDrawArrays(GL_TRIANGLES, 0, 6);
-    std::swap(WideScratchTex, WideCaptureTex[bank]);
-    WideCapture[bank].Serial = event.Serial;
-    WideCapture[bank].FullWidth = true;
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, oldRead);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, oldDraw);
-    glUseProgram(oldProgram);
-    glViewport(oldViewport[0], oldViewport[1], oldViewport[2], oldViewport[3]);
-    if (scissor) glEnable(GL_SCISSOR_TEST);
-}
-
-void GLRenderer::RenderRectangularWings(int ystart, int yend)
-{
-    GLuint textures[2] = {};
-    int modes[2] = {};
-    const WideCaptureState* captureStates[2] = {};
-    WideWindowRow windows[448] = {};
-    for (int engine = 0; engine < 2; ++engine)
-    {
-        const auto& renderer = *static_cast<GLRenderer2D*>(engine ? Rend2D_B.get() : Rend2D_A.get());
-        const u32 disp = engine ? DispCntB : DispCntA;
-        if (!GPU.ScreensEnabled || !renderer.GPU2D.Enabled || renderer.GPU2D.ForcedBlank) continue;
-        int layer = 0, bank = -1;
-        if (engine == 0 && ((disp >> 16) & 3) == 2)
-        {
-            bank = FindWideVRAMDisplay(disp);
-            if (bank < 0) continue;
-            modes[engine] = 3;
-        }
-        else if (((disp >> 16) & 3) == 1)
-        {
-            if (engine == 0 && (disp & 0x108) == 0x108)
-            {
-                textures[engine] = WideOutputTex3D;
-                modes[engine] = 1;
-            }
-            else
-            {
-                captureStates[engine] = ResolveWideCapture(renderer, ystart, yend, layer, textures[engine]);
-                if (!captureStates[engine]) continue;
-                modes[engine] = 2;
-            }
-        }
-        if (bank >= 0)
-        {
-            textures[engine] = WideCaptureTex[bank];
-            captureStates[engine] = &WideCapture[bank];
-        }
-        if (modes[engine]) BuildRectangularWindows(renderer, layer, engine, modes[engine] == 3,
-                                                  ystart, yend, windows);
-    }
-    for (int engine = 0; engine < 2; ++engine)
-    {
-        const auto* capturedState = captureStates[engine];
-        auto fill = [&](int index, int side, u8 capturedBorders) {
-            const u32 captured = !capturedState ? 0 : WideEdgeVisible |
-                ((capturedBorders & (1u << side)) ? WideNarrowBorder : 0);
-            return modes[engine] && ShouldFillWideNarrowBorder(windows[index].Current[engine*2+side],
-                captured, capturedState != nullptr);
-        };
-        for (int y = ystart; y < yend; ++y)
-        {
-            const int screen = FinalPassConfig.uScreenSwap[y] ? engine : 1-engine;
-            WideNarrowBorderRows[y][screen] = 0;
-            if (WideMelon::WidenDisplay(screen))
-                for (int side = 0; side < 2; ++side)
-                    if (fill(y, side, !capturedState ? 0 : capturedState->HorizontalBorders[y]))
-                        WideNarrowBorderRows[y][screen] |= 1u << side;
-        }
-        for (int side = 0; side < 2; ++side)
-        {
-            const int y = side ? 191 : 0;
-            if (y < ystart || y >= yend) continue;
-            const int screen = FinalPassConfig.uScreenSwap[y] ? engine : 1-engine;
-            for (int x = 0; x < 256; ++x)
-            {
-                WideNarrowBorderColumns[x][screen] &= ~(1u << side);
-                if (WideMelon::WidenDisplay(screen) &&
-                    fill(192+x, side, !capturedState ? 0 : capturedState->VerticalBorders[x]))
-                    WideNarrowBorderColumns[x][screen] |= 1u << side;
-            }
-        }
-    }
-    const int margin = (WideMelon::Height() - 192) / 2;
-    const int y0 = ystart == 0 ? 0 : ystart + margin;
-    const int y1 = yend == 192 ? WideMelon::Height() : yend + margin;
-    const GLenum outputs[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, WideOutputFB[BackBuffer]);
-    glDrawBuffers(2, outputs);
-    glViewport(0, 0, WideMelon::Width() * ScaleFactor, WideMelon::Height() * ScaleFactor);
-    glEnable(GL_SCISSOR_TEST);
-    glScissor(0, y0 * ScaleFactor, WideMelon::Width() * ScaleFactor, (y1 - y0) * ScaleFactor);
-    glDisable(GL_BLEND);
-    glDisable(GL_DEPTH_TEST);
-    glDisable(GL_STENCIL_TEST);
-    glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    glColorMaski(1, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    glUseProgram(WideRectangularShader);
-    glUniform1i(glGetUniformLocation(WideRectangularShader, "uOperation"), 0);
-    glUniform2i(glGetUniformLocation(WideRectangularShader, "uSize"), WideMelon::Width(), WideMelon::Height());
-    glUniform2i(glGetUniformLocation(WideRectangularShader, "uOverlap"), WideMelon::CaptureOverlap(), WideMelon::VerticalCaptureOverlap());
-    glUniform2iv(glGetUniformLocation(WideRectangularShader, "uModes"), 1, modes);
-    glUniform2i(glGetUniformLocation(WideRectangularShader, "uDisplays"), WideMelon::WidenDisplay(0), WideMelon::WidenDisplay(1));
-    for (int engine = 0; engine < 2; ++engine)
-    {
-        const auto& renderer = *static_cast<GLRenderer2D*>(engine ? Rend2D_B.get() : Rend2D_A.get());
-        const auto presentation = WideDisplayPresentation(GPU.ScreensEnabled,
-            renderer.GPU2D.Enabled, renderer.GPU2D.ForcedBlank, engine,
-            engine ? DispCntB : DispCntA, engine ? MasterBrightnessB : MasterBrightnessA);
-        glUniform3iv(glGetUniformLocation(WideRectangularShader,
-            engine ? "uPresentation[1]" : "uPresentation[0]"), 1, presentation.data());
-    }
-    glUniform1i(glGetUniformLocation(WideRectangularShader, "InputA"), 0);
-    glUniform1i(glGetUniformLocation(WideRectangularShader, "InputB"), 1);
-    glBindBuffer(GL_UNIFORM_BUFFER, WideWindowUBO);
-    glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(windows), windows);
-    glBindBufferBase(GL_UNIFORM_BUFFER, 29, WideWindowUBO);
-    glBindBuffer(GL_UNIFORM_BUFFER, FPConfigUBO);
-    glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(FinalPassConfig), &FinalPassConfig);
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D, textures[1]);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, textures[0]);
-    glBindVertexArray(FPVertexArrayID);
-    glDrawArrays(GL_TRIANGLES, 0, 6);
-}
-
-void GLRenderer::StoreVerticalCapture(const sLastDisplayCaptureDebug& capture,
-                                      const sHighResDisplayCaptureEvent& event)
-{
-    const u32 bank = capture.DstBlock;
-    // Keep the old bank alive until its feedback read has completed. The scratch
-    // target is swapped into place only after the draw, including same-bank B.
-    const u64 feedbackSerial = WideFeedbackSerial[bank];
-    const auto previousBorders = WideCapture[bank].VerticalBorders;
-    WideFeedbackSerial[bank] = 0;
-    WideCapture[bank] = {};
-    if (!WideVerticalShader || !WideOutputTex3D ||
-        !event.Valid || !event.Serial || capture.CapSize != 3 ||
-        capture.DstOffset || capture.YStart != 0 || capture.YEnd < 192 ||
-        capture.FinalNativeSourceA) return;
-
-    int mode = CaptureConfig.uDstMode;
-    for (int y = 0; y < 192; ++y)
-        if (CaptureConfig.uSrcAOffset[y] != 0) return;
-    GLuint sourceB = 0;
-    bool restartFeedback = false;
-    if (mode != 0 && capture.UsesSrcB)
-    {
-        if (capture.SrcB || capture.SrcBOffset || capture.SrcBBlock >= 4) return;
-        const bool self = capture.SrcBBlock == bank;
-        const u64 previous = self ? feedbackSerial : WideCapture[capture.SrcBBlock].Serial;
-        if (capture.SrcBUsesTrackedCapture && previous &&
-            (self || previous == HighResDisplayCapture256Event[capture.SrcBBlock].Serial))
-            sourceB = WideCaptureTex[capture.SrcBBlock];
-        if (!sourceB)
-        {
-            // CPU-written images have no extended history. A same-bank feedback
-            // chain would otherwise remain unavailable forever. Restart only at
-            // a fully black composed-A boundary (proved below), leaving native
-            // capture pixels and ordinary feedback blending unchanged.
-            restartFeedback = mode == 2 && self && !capture.SrcA && capture.EVA != 0;
-            if (!restartFeedback) return;
-        }
-    }
-    WideWindowRow windows[256] = {};
-    const auto& renderer = *static_cast<GLRenderer2D*>(Rend2D_A.get());
-    const auto* rows = renderer.ScanlineConfig.uScanline;
-    const bool expandBorder = CanExpandVerticalNarrowBorder(rows);
-    std::array<u8, 256> borders = {};
-    for (int x = 0; x < 256; ++x)
-        for (int side = 0; side < 2; ++side)
-        {
-            const int y = side ? 191 : 0;
-            const auto& row = renderer.ScanlineConfig.uScanline[y];
-            if (!capture.SrcA && (row.BGOffset[0][0] != 0 || row.BGOffset[0][1] != y || row.BGMosaicEnable[0]))
-                return;
-            windows[x].Current[side] = capture.SrcA ? WideEdgeVisible :
-                MakeVerticalWindowPolicy(rows, 0, x, side, expandBorder);
-            windows[x].Captured[side] = MakeVerticalWindowPolicy(rows, 0, x, side, expandBorder, true);
-            if (mode != 1 && !windows[x].Current[side]) return;
-            if (restartFeedback && (!IsWidePolicyFullyDark(windows[x].Current[side]) ||
-                !IsWidePolicyFullyDark(windows[x].Captured[side]))) return;
-            if (mode != 1 && (mode == 0 || capture.EVA) && (windows[x].Current[side] & WideNarrowBorder))
-                borders[x] |= 1u << side;
-            if (sourceB && (mode == 1 || capture.EVB))
-                borders[x] |= (capture.SrcBBlock == bank ? previousBorders :
-                    WideCapture[capture.SrcBBlock].VerticalBorders)[x] & (1u << side);
-        }
-
-    if (restartFeedback) mode = 0;
-
-    GLint oldRead, oldDraw, oldProgram, oldViewport[4];
-    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &oldRead);
-    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &oldDraw);
-    glGetIntegerv(GL_CURRENT_PROGRAM, &oldProgram);
-    glGetIntegerv(GL_VIEWPORT, oldViewport);
-    const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
-    if (!WideScratchTex)
-    {
-        glGenTextures(1, &WideScratchTex);
-        glBindTexture(GL_TEXTURE_2D, WideScratchTex);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 256 * ScaleFactor,
-            (WideMelon::Height() - 192 + 2 * WideMelon::VerticalCaptureOverlap()) * ScaleFactor, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-    }
-    if (!WideScratchFB) glGenFramebuffers(1, &WideScratchFB);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, WideScratchFB);
-    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, WideScratchTex, 0);
-    glDrawBuffer(GL_COLOR_ATTACHMENT0);
-    glViewport(0, 0, 256 * ScaleFactor, (WideMelon::Height() - 192 + 2 * WideMelon::VerticalCaptureOverlap()) * ScaleFactor);
-    glDisable(GL_SCISSOR_TEST);
-    glDisable(GL_BLEND);
-    glDisable(GL_DEPTH_TEST);
-    glDisable(GL_STENCIL_TEST);
-    glUseProgram(WideVerticalShader);
-    glUniform1i(glGetUniformLocation(WideVerticalShader, "uOperation"), mode + 1);
-    glUniform1i(glGetUniformLocation(WideVerticalShader, "uRaw3D"), capture.SrcA != 0);
-    glUniform2i(glGetUniformLocation(WideVerticalShader, "uBlend"), capture.EVA, capture.EVB);
-    glUniform1i(glGetUniformLocation(WideVerticalShader, "uHeight"), WideMelon::Height());
-    glUniform1i(glGetUniformLocation(WideVerticalShader, "uOverlap"), WideMelon::VerticalCaptureOverlap());
-    glUniform1i(glGetUniformLocation(WideVerticalShader, "InputA"), 0);
-    glUniform1i(glGetUniformLocation(WideVerticalShader, "InputB"), 1);
-    glBindBuffer(GL_UNIFORM_BUFFER, WideWindowUBO);
-    glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(windows), windows);
-    glBindBufferBase(GL_UNIFORM_BUFFER, 29, WideWindowUBO);
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D, sourceB);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, WideOutputTex3D);
-    glBindVertexArray(FPVertexArrayID);
-    glDrawArrays(GL_TRIANGLES, 0, 6);
-    std::swap(WideScratchTex, WideCaptureTex[bank]);
-    WideCapture[bank].Serial = event.Serial;
-    WideCapture[bank].FullWidth = true;
-    WideCapture[bank].VerticalBorders = borders;
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, oldRead);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, oldDraw);
-    glUseProgram(oldProgram);
-    glViewport(oldViewport[0], oldViewport[1], oldViewport[2], oldViewport[3]);
-    if (scissor) glEnable(GL_SCISSOR_TEST);
-}
-
-void GLRenderer::RenderVerticalWings(int ystart, int yend)
-{
-    GLuint textures[2] = {};
-    int modes[2] = {};
-    const WideCaptureState* captureStates[2] = {};
-    WideWindowRow windows[256] = {};
-    for (int engine = 0; engine < 2; ++engine)
-    {
-        const auto& renderer = *static_cast<GLRenderer2D*>(engine ? Rend2D_B.get() : Rend2D_A.get());
-        const u32 disp = engine ? DispCntB : DispCntA;
-        if (!GPU.ScreensEnabled || !renderer.GPU2D.Enabled || renderer.GPU2D.ForcedBlank) continue;
-        int layer = 0, bank = -1;
-        if (engine == 0 && ((disp >> 16) & 3) == 2)
-        {
-            bank = FindWideVRAMDisplay(disp);
-            if (bank < 0) continue;
-            modes[engine] = 3;
-        }
-        else if (((disp >> 16) & 3) == 1)
-        {
-            if (engine == 0 && (disp & 0x108) == 0x108)
-            {
-                textures[engine] = WideOutputTex3D;
-                modes[engine] = 1;
-            }
-            else
-            {
-                captureStates[engine] = ResolveWideCapture(renderer, ystart, yend, layer, textures[engine]);
-                if (!captureStates[engine]) continue;
-                modes[engine] = 2;
-            }
-        }
-        if (bank >= 0)
-        {
-            textures[engine] = WideCaptureTex[bank];
-            captureStates[engine] = &WideCapture[bank];
-        }
-        const auto* rows = renderer.ScanlineConfig.uScanline;
-        const bool expandBorder = ystart == 0 && yend == 192 && CanExpandVerticalNarrowBorder(rows);
-        for (int x = 0; x < 256; ++x)
-            for (int side = 0; side < 2; ++side)
-            {
-                windows[x].Current[engine * 2 + side] = modes[engine] == 3 ? WideEdgeVisible :
-                    MakeVerticalWindowPolicy(rows, layer, x, side, expandBorder);
-                windows[x].Captured[engine * 2 + side] = MakeVerticalWindowPolicy(rows, layer, x, side, expandBorder, true);
-            }
-    }
-    if (WideMelon::VerticalCaptureOverlap())
-        for (int x = 0; x < 256; ++x)
-            for (int side = 0; side < 2; ++side)
-            {
-                if (side ? yend != 192 : ystart != 0) continue;
-                const int y = side ? 191 : 0;
-                for (int engine = 0; engine < 2; ++engine)
-                {
-                    const int screen = FinalPassConfig.uScreenSwap[y] ? engine : 1 - engine;
-                    const auto* capturedState = captureStates[engine];
-                    const u32 capturedPolicy = !capturedState ? 0 : WideEdgeVisible |
-                        ((capturedState->VerticalBorders[x] & (1u << side)) ? WideNarrowBorder : 0);
-                    WideNarrowBorderColumns[x][screen] &= ~(1u << side);
-                    if (WideMelon::WidenDisplay(screen) && modes[engine] &&
-                        ShouldFillWideNarrowBorder(windows[x].Current[engine * 2 + side],
-                            capturedPolicy, modes[engine] >= 2))
-                        WideNarrowBorderColumns[x][screen] |= 1u << side;
-                }
-            }
-    const int margin = (WideMelon::Height() - 192) / 2;
-    const int y0 = ystart == 0 ? 0 : ystart + margin;
-    const int y1 = yend == 192 ? WideMelon::Height() : yend + margin;
-    const GLenum outputs[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, WideOutputFB[BackBuffer]);
-    glDrawBuffers(2, outputs);
-    glViewport(0, 0, 256 * ScaleFactor, WideMelon::Height() * ScaleFactor);
-    glEnable(GL_SCISSOR_TEST);
-    glScissor(0, y0 * ScaleFactor, 256 * ScaleFactor, (y1 - y0) * ScaleFactor);
-    glDisable(GL_BLEND);
-    glDisable(GL_DEPTH_TEST);
-    glDisable(GL_STENCIL_TEST);
-    glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    glColorMaski(1, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    glUseProgram(WideVerticalShader);
-    glUniform1i(glGetUniformLocation(WideVerticalShader, "uOperation"), 0);
-    glUniform1i(glGetUniformLocation(WideVerticalShader, "uHeight"), WideMelon::Height());
-    glUniform1i(glGetUniformLocation(WideVerticalShader, "uOverlap"), WideMelon::VerticalCaptureOverlap());
-    glUniform2iv(glGetUniformLocation(WideVerticalShader, "uModes"), 1, modes);
-    glUniform2i(glGetUniformLocation(WideVerticalShader, "uDisplays"), WideMelon::WidenDisplay(0), WideMelon::WidenDisplay(1));
-    for (int engine = 0; engine < 2; ++engine)
-    {
-        const auto& renderer = *static_cast<GLRenderer2D*>(engine ? Rend2D_B.get() : Rend2D_A.get());
-        const auto presentation = WideDisplayPresentation(GPU.ScreensEnabled,
-            renderer.GPU2D.Enabled, renderer.GPU2D.ForcedBlank, engine,
-            engine ? DispCntB : DispCntA, engine ? MasterBrightnessB : MasterBrightnessA);
-        glUniform3iv(glGetUniformLocation(WideVerticalShader,
-            engine ? "uPresentation[1]" : "uPresentation[0]"), 1, presentation.data());
-    }
-    glUniform1i(glGetUniformLocation(WideVerticalShader, "InputA"), 0);
-    glUniform1i(glGetUniformLocation(WideVerticalShader, "InputB"), 1);
-    glBindBuffer(GL_UNIFORM_BUFFER, WideWindowUBO);
-    glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(windows), windows);
-    glBindBufferBase(GL_UNIFORM_BUFFER, 29, WideWindowUBO);
-    glBindBuffer(GL_UNIFORM_BUFFER, FPConfigUBO);
-    glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(FinalPassConfig), &FinalPassConfig);
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D, textures[1]);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, textures[0]);
-    glBindVertexArray(FPVertexArrayID);
-    glDrawArrays(GL_TRIANGLES, 0, 6);
-}
-
-void GLRenderer::StoreWideFeedbackCapture(const sLastDisplayCaptureDebug& capture,
-                                         const sHighResDisplayCaptureEvent& event)
-{
-    const u32 bank = capture.DstBlock;
-    const auto previous = WideCapture[bank];
-    const u64 feedbackSerial = WideFeedbackSerial[bank];
-    WideFeedbackSerial[bank] = 0;
-    WideCapture[bank] = {};
-    if (!WideCaptureShader || !WideOutputTex3D || !event.Valid || !event.Serial ||
-        !IsFullDisplayHighResCaptureExactReplacementRecord(event, bank) || capture.DstOffset ||
-        capture.FinalNativeSourceA || capture.SrcBBlock >= 4) return;
-    const bool self = capture.SrcBBlock == bank;
-    const auto& sourceBState = self ? previous : WideCapture[capture.SrcBBlock];
-    const u64 sourceBSerial = self ? feedbackSerial : sourceBState.Serial;
-    const GLuint sourceB = WideCaptureTex[capture.SrcBBlock];
-    if (!CanUseWideFeedbackSource(capture.SrcB != 0, capture.SrcBUsesTrackedCapture,
-        capture.SrcBOffset, sourceB != 0, self, sourceBSerial,
-        HighResDisplayCapture256Event[capture.SrcBBlock].Serial)) return;
-
-    const int mode = CaptureConfig.uDstMode;
-    const bool usesA = mode != 1 && capture.EVA != 0;
-    const auto& renderer = *static_cast<GLRenderer2D*>(Rend2D_A.get());
-    if (usesA && !capture.SrcA && (renderer.GPU2D.ForcedBlank ||
-        !event.SourceDirect3DVisible || event.SourceKind != HighResCaptureSourceKind::CleanEngineA2DOutput ||
-        event.RejectReason != HighResCaptureRejectReason::None)) return;
-    WideWindowRow windows[192] = {};
-    for (int y = 0; y < 192; ++y)
-    {
-        const auto& row = renderer.ScanlineConfig.uScanline[y];
-        if (usesA && (CaptureConfig.uSrcAOffset[y] != 0 || (!capture.SrcA &&
-            (row.BGOffset[0][0] != 0 || row.BGOffset[0][1] != y || row.BGMosaicEnable[0])))) return;
-        for (int side = 0; side < 2; ++side)
-        {
-            const int x = side ? 255 : 0;
-            windows[y].Current[side] = MakeWideWindowPolicy(row, 0, x, row.OBJWindowEnabled != 0);
-            windows[y].Captured[side] = MakeWideWindowPolicy(row, 0, x, row.OBJWindowEnabled != 0, true);
-            windows[y].Current[2+side] = sourceBState.EdgePolicy[y][side];
-            windows[y].Captured[2+side] = sourceBState.BackdropPolicy[y][side];
-            if (usesA && !capture.SrcA && (!windows[y].Current[side] || !windows[y].Captured[side])) return;
-            if (sourceBState.NeedsComposition && (!windows[y].Current[2+side] || !windows[y].Captured[2+side])) return;
-        }
-    }
-    // Use a separate target even for same-bank feedback. The old image must
-    // remain readable until the complete blend has finished.
-    const bool fullWidth = WideSourceScale != ScaleFactor;
-    const WideCaptureStrips strips {WideMelon::Width(), WideMelon::CaptureOverlap()};
-    const int width = (fullWidth ? WideMelon::Width() : strips.PackedWidth()) * WideSourceScale;
-    const int height = 192 * WideSourceScale;
-    GLint oldRead, oldDraw, oldProgram, oldViewport[4];
-    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &oldRead);
-    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &oldDraw);
-    glGetIntegerv(GL_CURRENT_PROGRAM, &oldProgram);
-    glGetIntegerv(GL_VIEWPORT, oldViewport);
-    const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
-    if (!WideScratchTex)
-    {
-        GLint minFilter = GL_NEAREST, magFilter = GL_NEAREST;
-        if (fullWidth)
-        {
-            glBindTexture(GL_TEXTURE_2D, WideOutputTex3D);
-            glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &minFilter);
-            glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, &magFilter);
-        }
-        glGenTextures(1, &WideScratchTex);
-        glBindTexture(GL_TEXTURE_2D, WideScratchTex);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, minFilter);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, magFilter);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-    }
-    if (!WideScratchFB) glGenFramebuffers(1, &WideScratchFB);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, WideScratchFB);
-    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, WideScratchTex, 0);
-    glDrawBuffer(GL_COLOR_ATTACHMENT0);
-    glViewport(0, 0, width, height);
-    glDisable(GL_SCISSOR_TEST);
-    glDisable(GL_BLEND);
-    glDisable(GL_DEPTH_TEST);
-    glDisable(GL_STENCIL_TEST);
-    glUseProgram(WideCaptureShader);
-    glUniform1i(glGetUniformLocation(WideCaptureShader, "uWidth"), WideMelon::Width());
-    glUniform1i(glGetUniformLocation(WideCaptureShader, "uOverlap"), WideMelon::CaptureOverlap());
-    glUniform1i(glGetUniformLocation(WideCaptureShader, "uFullWidth"), fullWidth);
-    glUniform1i(glGetUniformLocation(WideCaptureShader, "uSourceBFullWidth"), sourceBState.FullWidth);
-    glUniform2i(glGetUniformLocation(WideCaptureShader, "uCompose"), !capture.SrcA, sourceBState.NeedsComposition);
-    glUniform1i(glGetUniformLocation(WideCaptureShader, "uMode"), mode);
-    glUniform2i(glGetUniformLocation(WideCaptureShader, "uBlend"), capture.EVA, capture.EVB);
-    glUniform1i(glGetUniformLocation(WideCaptureShader, "InputA"), 0);
-    glUniform1i(glGetUniformLocation(WideCaptureShader, "InputB"), 1);
-    glBindBuffer(GL_UNIFORM_BUFFER, WideWindowUBO);
-    glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(windows), windows);
-    glBindBufferBase(GL_UNIFORM_BUFFER, 29, WideWindowUBO);
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D, sourceB);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, WideOutputTex3D);
-    glBindVertexArray(FPVertexArrayID);
-    glDrawArrays(GL_TRIANGLES, 0, 6);
-    std::swap(WideScratchTex, WideCaptureTex[bank]);
-    WideCapture[bank].Serial = event.Serial;
-    WideCapture[bank].FullWidth = fullWidth;
-    for (int y = 0; y < 192; ++y)
-        for (int side = 0; side < 2; ++side)
-        {
-            // Feedback already contains its effects, but its native copy can
-            // still contain the original framing columns.
-            const u32 border = ((usesA && !capture.SrcA ? windows[y].Current[side] : 0) |
-                (mode == 1 || capture.EVB ? windows[y].Current[2 + side] : 0)) & WideNarrowBorder;
-            WideCapture[bank].EdgePolicy[y][side] = WideEdgeVisible | border;
-        }
-    if (WideCaptureFB[bank])
-    {
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, WideCaptureFB[bank]);
-        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, WideCaptureTex[bank], 0);
-    }
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, oldRead);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, oldDraw);
-    glUseProgram(oldProgram);
-    glViewport(oldViewport[0], oldViewport[1], oldViewport[2], oldViewport[3]);
-    if (scissor) glEnable(GL_SCISSOR_TEST);
-}
-
-void GLRenderer::StoreWideCapture(const sLastDisplayCaptureDebug& capture,
-                                 const sHighResDisplayCaptureEvent& event)
-{
-    if (!WideMelon::Enabled() || capture.DstBlock >= 4) return;
-    const u32 bank = capture.DstBlock;
-    if (WideMelon::Rectangular()) { StoreRectangularCapture(capture, event); return; }
-    if (WideMelon::Vertical()) { StoreVerticalCapture(capture, event); return; }
-    if (capture.UsesSrcB) { StoreWideFeedbackCapture(capture, event); return; }
-    WideFeedbackSerial[bank] = 0;
-    WideCapture[bank] = {};
-    // The side strips are presentation data belonging to this exact capture,
-    // never additional emulated VRAM. Keep the source-A-only copy path cheap;
-    // tracked source-B feedback is composed separately above.
-    const auto* sourceRenderer = static_cast<GLRenderer2D*>(Rend2D_A.get());
-    const auto nativeSourceKind = static_cast<FinalCaptureSourceKind>(capture.FinalNativeSourceAKind);
-    const bool nativePostprocessSource = capture.FinalNativeSourceA &&
-        event.RejectReason == HighResCaptureRejectReason::FinalNativePostprocessSource &&
-        nativeSourceKind == (capture.SrcA ? FinalCaptureSourceKind::FinalNativeResolved3D
-                                         : FinalCaptureSourceKind::FinalNativeEngineOutput) &&
-        sourceRenderer && sourceRenderer->WholeSceneTrace.PhysicalFinalNativeInputValid &&
-        sourceRenderer->WholeSceneTrace.Path == GLRenderer2D::WholeSceneRenderPath::PhysicalFinalPostprocessInput;
-    // Native Stack's OBJ layers prevent a full high-resolution center product,
-    // but do not invalidate the separately rendered direct-3D margins.
-    const bool nativeStackSource = !capture.FinalNativeSourceA && !capture.SrcA &&
-        event.RejectReason == HighResCaptureRejectReason::DirtyOrPartialSource &&
-        event.SourceKind == HighResCaptureSourceKind::NativeOnlyOutput2D &&
-        event.SourceOBJOnlyDirtyOrPartial &&
-        event.SourceWholeScenePath == static_cast<u32>(GLRenderer2D::WholeSceneRenderPath::LegacyNativeUpscale);
-    const bool nativeWideSource = (nativePostprocessSource || nativeStackSource) &&
-        CanRetainNativeCompositionWideSource(
-            event.SourceWholeSceneYStart <= 0 && event.SourceWholeSceneYEnd >= 192,
-            capture.SrcA != 0, event.SourceDirect3DVisible,
-            event.SourceVisibleBGLayers, event.SourceBGLayerTypes, event.SourceVisibleBitmapMask);
-    const bool highResWideSource = !capture.FinalNativeSourceA &&
-        event.RejectReason == HighResCaptureRejectReason::None &&
-        (event.ProductMask & HighResCaptureProductFullEquivalent) &&
-        (capture.SrcA || (event.SourceDirect3DVisible &&
-          event.SourceKind == HighResCaptureSourceKind::CleanEngineA2DOutput));
-    if (!WideOutputTex3D || !event.Valid || !event.Serial ||
-        !IsFullDisplayHighResCaptureEventRecord(event, bank) ||
-        event.DstOffset != 0 || capture.UsesSrcB ||
-        (!highResWideSource && !nativeWideSource))
-        return;
-
-    std::array<std::array<u32, 2>, 192> edgePolicy;
-    std::array<std::array<u32, 2>, 192> backdropPolicy = {};
-    for (auto& row : edgePolicy) row = {WideEdgeVisible, WideEdgeVisible};
-    for (int y = 0; y < 192; ++y)
-        if (CaptureConfig.uSrcAOffset[y] != 0) return;
-    if (!capture.SrcA)
-    {
-        const auto& renderer = *static_cast<GLRenderer2D*>(Rend2D_A.get());
-        if (renderer.GPU2D.ForcedBlank) return;
-        for (int y = 0; y < 192; ++y)
-        {
-            const auto& row = renderer.ScanlineConfig.uScanline[y];
-            if (row.BGOffset[0][0] != 0 || row.BGOffset[0][1] != y || row.BGMosaicEnable[0]) return;
-            for (int side = 0; side < 2; ++side)
-            {
-                edgePolicy[y][side] = MakeWideWindowEdgePolicy(row, 0, side != 0,
-                    row.OBJWindowEnabled != 0);
-                backdropPolicy[y][side] = MakeWideWindowPolicy(row, 0, side ? 255 : 0,
-                    row.OBJWindowEnabled != 0, true);
-                // Unproven rows stay black in both live and captured presentation.
-            }
-        }
-    }
-
-    const WideCaptureStrips strips {WideMelon::Width(), WideMelon::CaptureOverlap()};
-    const int stripWidth = strips.StripWidth() * ScaleFactor;
-    const int sourceStripWidth = strips.StripWidth() * WideSourceScale;
-    const int sourceRight = strips.RightSource() * WideSourceScale;
-    const int sourceHeight = 192 * WideSourceScale;
-    // At native 3D resolution, retain the small source image and its sampler.
-    // Resampling into packed strips would change the live renderer's filtering
-    // and boundary taps. A native full viewport is smaller than 4x side strips.
-    const bool fullWidth = WideSourceScale != ScaleFactor;
-    // This auxiliary copy must leave the native capture pipeline's state intact.
-    GLint previousReadFB, previousDrawFB;
-    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previousReadFB);
-    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previousDrawFB);
-    const GLboolean scissorEnabled = glIsEnabled(GL_SCISSOR_TEST);
-    const bool attachCaptureTexture = !WideCaptureTex[bank] || !WideCaptureFB[bank];
-    if (!WideCaptureTex[bank])
-    {
-        GLint previousTexture;
-        glGetIntegerv(GL_TEXTURE_BINDING_2D, &previousTexture);
-        GLint minFilter = GL_NEAREST, magFilter = GL_NEAREST;
-        GLint wrapS = GL_CLAMP_TO_EDGE, wrapT = GL_CLAMP_TO_EDGE;
-        if (fullWidth)
-        {
-            glBindTexture(GL_TEXTURE_2D, WideOutputTex3D);
-            glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &minFilter);
-            glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, &magFilter);
-            glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, &wrapS);
-            glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, &wrapT);
-        }
-        glGenTextures(1, &WideCaptureTex[bank]);
-        glBindTexture(GL_TEXTURE_2D, WideCaptureTex[bank]);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, minFilter);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, magFilter);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrapS);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrapT);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8,
-                     fullWidth ? WideMelon::Width() * WideSourceScale : stripWidth * 2,
-                     fullWidth ? sourceHeight : ScreenH, 0,
-                     GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-        glBindTexture(GL_TEXTURE_2D, previousTexture);
-    }
-    if (!WideCaptureFB[bank]) glGenFramebuffers(1, &WideCaptureFB[bank]);
-    if (!WideCaptureReadFB) glGenFramebuffers(1, &WideCaptureReadFB);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, WideCaptureReadFB);
-    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-                           GL_TEXTURE_2D, WideOutputTex3D, 0);
-    glReadBuffer(GL_COLOR_ATTACHMENT0);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, WideCaptureFB[bank]);
-    // Feedback swaps update their attachment once, rather than forcing an
-    // attachment change on every ordinary source-A copy.
-    if (attachCaptureTexture)
-        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, WideCaptureTex[bank], 0);
-    glDrawBuffer(GL_COLOR_ATTACHMENT0);
-    glDisable(GL_SCISSOR_TEST);
-    // Compute publishes image writes for texture sampling; this consumer reads
-    // the image through a framebuffer attachment instead.
-    if (IsCompute) glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT);
-    if (fullWidth)
-    {
-        const int width = WideMelon::Width() * WideSourceScale;
-        glBlitFramebuffer(0, 0, width, sourceHeight, 0, 0, width, sourceHeight,
-                          GL_COLOR_BUFFER_BIT, GL_NEAREST);
-    }
-    else
-    {
-        glBlitFramebuffer(0, 0, sourceStripWidth, sourceHeight, 0, 0, stripWidth, ScreenH,
-                          GL_COLOR_BUFFER_BIT, GL_NEAREST);
-        glBlitFramebuffer(sourceRight, 0,
-                          sourceRight + sourceStripWidth, sourceHeight,
-                          stripWidth, 0, stripWidth * 2, ScreenH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-    }
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, previousReadFB);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, previousDrawFB);
-    if (scissorEnabled) glEnable(GL_SCISSOR_TEST);
-    // Capture excludes master brightness. Apply the captured engine effect
-    // first, then the consuming layer's effect and physical display brightness.
-    WideCapture[bank] = {event.Serial, fullWidth, edgePolicy, backdropPolicy, !capture.SrcA};
-}
-
-int GLRenderer::FindWideVRAMDisplay(u32 dispCnt) const
-{
-    if (((dispCnt >> 16) & 3) != 2) return -1;
-    const int bank = (dispCnt >> 18) & 3;
-    return CanPresentWideVRAMCapture(GPU.VRAMMap_LCDC & (1u << bank),
-        CaptureOutput256Valid[bank], WideCaptureTex[bank] != 0,
-        WideCapture[bank].Serial, HighResDisplayCapture256Event[bank].Serial,
-        WideFeedbackSerial[bank]) ? bank : -1;
-}
-
-int GLRenderer::FindWideCapture(const GLRenderer2D& renderer,
-                              int ystart, int yend, int& layer) const
-{
-    layer = -1;
-    if (ystart < 0 || yend > 192 || ystart >= yend) return -1;
-    int bank = -1;
-    for (int bg = 0; bg < 4; ++bg)
-    {
-        if (!(renderer.LayerEnable & (1u << bg))) continue;
-        const auto& cfg = renderer.LayerConfig.uBGConfig[bg];
-        if (cfg.Type != 8) continue;
-        // A translated, rotated or scaled capture cannot borrow untransformed
-        // side strips. Ordinary overlays remain confined to the native center.
-        if (bg < 2 || bank >= 0 || cfg.Size[0] != 256 || cfg.Size[1] < 192) return -1;
-        for (int y = ystart; y < yend; ++y)
-        {
-            const auto& row = renderer.ScanlineConfig.uScanline[y];
-            const auto& matrix = row.BGRotscale[bg - 2];
-            if (matrix[0] != 256 || matrix[1] != 0 || matrix[2] != 0 || matrix[3] != 256 ||
-                row.BGOffset[bg][0] != 0 || row.BGOffset[bg][1] != y * 256 ||
-                row.BGMosaicEnable[bg]) return -1;
-        }
-        bank = cfg.TileOffset & 3;
-        layer = bg;
-    }
-    if (bank < 0)
-    {
-        if (!(renderer.LayerEnable & 0x10) || !renderer.OBJEnable) return -1;
-        // An enabled direct-color bitmap with no mapped VRAM contributes no
-        // pixels. Do not let it hide an otherwise exact OBJ capture copy.
-        for (int bg = 0; bg < 4; ++bg)
-        {
-            if (!(renderer.LayerEnable & (1u << bg))) continue;
-            const u32* mapping = renderer.GPU2D.Num ? GPU.VRAMMap_BBG : GPU.VRAMMap_ABG;
-            const int count = renderer.GPU2D.Num ? 8 : 32;
-            if (!IsUnmappedWideBitmap(renderer.LayerConfig.uBGConfig[bg].Type, mapping, count)) return -1;
-        }
-        WideCaptureLayout layout;
-        int capturePriority = -1, otherPriority = 512;
-        for (int i = 0; i < renderer.NumSprites; ++i)
-        {
-            const auto& s = renderer.SpriteConfig.uOAM[i];
-            const int priority = s.BGPrio * 128 + i;
-            if (s.Type < 3)
-            {
-                otherPriority = std::min(otherPriority, priority);
-                continue;
-            }
-            // 256-wide bitmap OBJ, opaque and placed at its source coordinate.
-            // DS OBJ Y wraps at 256: stored -128 also draws at screen row 128.
-            if (s.Type != 4 || s.OBJMode != 3 || s.PalOffset != 16 || s.Mosaic ||
-                s.Rotscale != static_cast<u32>(-1) || s.Flip[0] || s.Flip[1] ||
-                s.Size[0] != s.BoundSize[0] || s.Size[1] != s.BoundSize[1] ||
-                !layout.Add(s.Position[0], s.Position[1] & 255, s.Size[0], s.Size[1],
-                            (s.TileOffset >> 1) & 255, (s.TileOffset >> 9) & 255)) return -1;
-            const int spriteBank = s.TileStride & 3;
-            if (bank >= 0 && bank != spriteBank) return -1;
-            bank = spriteBank;
-            capturePriority = std::max(capturePriority, priority);
-        }
-        if (bank < 0 || !layout.Complete() || otherPriority < capturePriority) return -1;
-        layer = 4;
-    }
-    const auto& event = HighResDisplayCapture256Event[bank];
-    if (WideMelon::Vertical())
-    {
-        if (!WideCaptureTex[bank] || !(WideFeedbackSerial[bank] ||
-            (WideCapture[bank].Serial && WideCapture[bank].Serial == event.Serial &&
-             IsFullDisplayHighResCaptureExactReplacementRecord(event, bank)))) return -1;
-        return bank;
-    }
-    if (!WideCaptureTex[bank] || !WideCapture[bank].Serial ||
-        WideCapture[bank].Serial != event.Serial ||
-        !IsFullDisplayHighResCaptureExactReplacementRecord(event, bank)) return -1;
-    return bank;
-}
-
-const GLRenderer::WideCaptureState* GLRenderer::ResolveWideCapture(const GLRenderer2D& renderer,
-    int ystart, int yend, int& layer, GLuint& texture) const
-{
-    // The center overlay has already verified every consumed row and the
-    // presentation state. Never infer a copied source from a similar image.
-    if (ystart == 0 && yend == 192 && renderer.CopiedBitmapAppliedGeneration)
-    {
-        const auto slot = renderer.CopiedBitmapProof.Slot;
-        const auto& record = CopiedCaptures.Get(slot);
-        const auto& product = CopiedCaptureProducts[slot];
-        if (record.Generation == renderer.CopiedBitmapAppliedGeneration &&
-            product.EventSerial == renderer.CopiedBitmapAppliedEvent &&
-            product.WideTexture && product.WideState.Serial &&
-            product.WideState.Serial == product.EventSerial)
-        {
-            layer = renderer.CopiedBitmapLayer;
-            texture = product.WideTexture;
-            return &product.WideState;
-        }
-    }
-    const int bank = FindWideCapture(renderer, ystart, yend, layer);
-    if (bank < 0) return nullptr;
-    texture = WideCaptureTex[bank];
-    return &WideCapture[bank];
-}
-
-void GLRenderer::RenderWideWings(int ystart, int yend)
-{
-    if (WideMelon::Rectangular()) { RenderRectangularWings(ystart, yend); return; }
-    if (WideMelon::Vertical()) { RenderVerticalWings(ystart, yend); return; }
-    if (!WideMelon::Enabled()) return;
-    GLuint textures[2] = {0, 0};
-    int modes[2] = {0, 0};
-    WideWindowRow windows[192] = {};
-    for (int engine = 0; engine < 2; ++engine)
-    {
-        auto& renderer = *static_cast<GLRenderer2D*>(engine ? Rend2D_B.get() : Rend2D_A.get());
-        const u32 dispCnt = engine ? DispCntB : DispCntA;
-        if (!GPU.ScreensEnabled || !renderer.GPU2D.Enabled || renderer.GPU2D.ForcedBlank) continue;
-        int layer = 0;
-        const WideCaptureState* capturedState = nullptr;
-        const bool directVRAM = engine == 0 && ((dispCnt >> 16) & 3) == 2;
-        if (directVRAM)
-        {
-            const int captureBank = FindWideVRAMDisplay(dispCnt);
-            if (captureBank < 0) continue;
-            textures[engine] = WideCaptureTex[captureBank];
-            capturedState = &WideCapture[captureBank];
-            modes[engine] = capturedState->FullWidth ? 3 : 2;
-        }
-        else if (((dispCnt >> 16) & 3) != 1) continue;
-        else if (engine == 0 && WideOutputTex3D && (dispCnt & 0x108) == 0x108)
-        {
-            textures[engine] = WideOutputTex3D;
-            modes[engine] = 1;
-        }
-        else
-        {
-            capturedState = ResolveWideCapture(renderer, ystart, yend, layer, textures[engine]);
-            if (!capturedState) continue;
-            modes[engine] = capturedState->FullWidth ? 3 : 2;
-        }
-        for (int y = ystart; y < yend; ++y)
-            for (int side = 0; side < 2; ++side)
-            {
-                windows[y].Current[engine * 2 + side] = directVRAM ? WideEdgeVisible : MakeWideWindowEdgePolicy(
-                    renderer.ScanlineConfig.uScanline[y], layer, side != 0,
-                    renderer.ScanlineConfig.uScanline[y].OBJWindowEnabled != 0);
-                if (capturedState)
-                    windows[y].Captured[engine * 2 + side] = capturedState->EdgePolicy[y][side];
-            }
-        if (modes[engine] == 1 && WideMelon::ExtendWindows)
-        {
-            u32 covers[192][2] = {};
-            renderer.BuildWideCoverPolicies(ystart, yend, covers);
-            for (int y = ystart; y < yend; ++y)
-                for (int side = 0; side < 2; ++side)
-                    if (covers[y][side]) windows[y].Current[engine * 2 + side] = covers[y][side];
-        }
-    }
-    if (WideMelon::ExpandNarrowBorders)
-        for (int y = ystart; y < yend; ++y)
-            for (int engine = 0; engine < 2; ++engine)
-            {
-                const int screen = FinalPassConfig.uScreenSwap[y] ? engine : 1 - engine;
-                WideNarrowBorderRows[y][screen] = 0;
-                if (WideMelon::WidenDisplay(screen) && modes[engine])
-                    for (int side = 0; side < 2; ++side)
-                        if (ShouldFillWideNarrowBorder(windows[y].Current[engine * 2 + side],
-                            windows[y].Captured[engine * 2 + side], modes[engine] >= 2))
-                            WideNarrowBorderRows[y][screen] |= 1u << side;
-            }
-    const GLenum outputs[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, WideOutputFB[BackBuffer]);
-    glDrawBuffers(2, outputs);
-    glViewport(0, 0, WideMelon::Width() * ScaleFactor, ScreenH);
-    glEnable(GL_SCISSOR_TEST);
-    glScissor(0, ystart * ScaleFactor, WideMelon::Width() * ScaleFactor, (yend - ystart) * ScaleFactor);
-    glDisable(GL_DEPTH_TEST);
-    glDisable(GL_STENCIL_TEST);
-    glDisable(GL_BLEND);
-    glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    glColorMaski(1, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    glUseProgram(WideShader);
-    glUniform2i(glGetUniformLocation(WideShader, "uWideDisplays"),
-        WideMelon::WidenDisplay(0), WideMelon::WidenDisplay(1));
-    glUniform2iv(glGetUniformLocation(WideShader, "uWideModes"), 1, modes);
-    glBindBuffer(GL_UNIFORM_BUFFER, WideWindowUBO);
-    glBufferSubData(GL_UNIFORM_BUFFER, ystart * sizeof(WideWindowRow),
-                    (yend - ystart) * sizeof(WideWindowRow), windows + ystart);
-    glBindBufferBase(GL_UNIFORM_BUFFER, 29, WideWindowUBO);
-    for (int engine = 0; engine < 2; ++engine)
-    {
-        const auto& renderer = *static_cast<GLRenderer2D*>(engine ? Rend2D_B.get() : Rend2D_A.get());
-        const auto presentation = WideDisplayPresentation(GPU.ScreensEnabled,
-            renderer.GPU2D.Enabled, renderer.GPU2D.ForcedBlank, engine,
-            engine ? DispCntB : DispCntA, engine ? MasterBrightnessB : MasterBrightnessA);
-        glUniform3iv(glGetUniformLocation(WideShader,
-            engine ? "uPresentation[1]" : "uPresentation[0]"), 1, presentation.data());
-    }
-    glUniform1i(glGetUniformLocation(WideShader, "uWideWidth"), WideMelon::Width());
-    glUniform1i(glGetUniformLocation(WideShader, "uWideOverlap"), WideMelon::CaptureOverlap());
-    glUniform1i(glGetUniformLocation(WideShader, "WideInputA"), 0);
-    glUniform1i(glGetUniformLocation(WideShader, "WideInputB"), 1);
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D, textures[1]);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, textures[0]);
-    glBindBuffer(GL_UNIFORM_BUFFER, FPConfigUBO);
-    glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(FinalPassConfig), &FinalPassConfig);
-    glBindVertexArray(FPVertexArrayID);
-    glDrawArrays(GL_TRIANGLES, 0, 6);
-}
-
-void GLRenderer::CopyWideCenter()
-{
-    if (!WideMelon::Enabled()) return;
-    const int left = (WideMelon::Width() - 256) * ScaleFactor / 2;
-    const int top = (WideMelon::Height() - 192) * ScaleFactor / 2;
-    glDisable(GL_SCISSOR_TEST);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, FPOutputFB[BackBuffer]);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, WideOutputFB[BackBuffer]);
-    for (int i = 0; i < 2; ++i)
-    {
-        glReadBuffer(GL_COLOR_ATTACHMENT0 + i);
-        glDrawBuffer(GL_COLOR_ATTACHMENT0 + i);
-        if (WideMelon::Rectangular())
-        {
-            const int overlapX = WideMelon::CaptureOverlap();
-            const int overlapY = WideMelon::VerticalCaptureOverlap();
-            auto band = [&](int y) { return y < overlapY ? 1 : y >= 192-overlapY ? 2 : 0; };
-            for (int y = 0; y < 192; )
-            {
-                const int first = y++;
-                const u8 sides = WideNarrowBorderRows[first][i];
-                const int verticalSide = band(first);
-                while (y < 192 && WideNarrowBorderRows[y][i] == sides && band(y) == verticalSide) ++y;
-                const int firstX = sides & 1 ? overlapX : 0;
-                const int lastX = 256 - (sides & 2 ? overlapX : 0);
-                for (int x = firstX; x < lastX; )
-                {
-                    const int start = x++;
-                    const bool preserve = (WideNarrowBorderColumns[start][i] & verticalSide) != 0;
-                    while (x < lastX && ((WideNarrowBorderColumns[x][i] & verticalSide) != 0) == preserve) ++x;
-                    if (preserve) continue;
-                    const int x0 = start*ScaleFactor, x1 = x*ScaleFactor;
-                    const int y0 = first*ScaleFactor, y1 = y*ScaleFactor;
-                    glBlitFramebuffer(x0,y0,x1,y1,left+x0,top+y0,left+x1,top+y1,
-                        GL_COLOR_BUFFER_BIT,GL_NEAREST);
-                }
-            }
-            continue;
-        }
-        const int verticalOverlap = WideMelon::VerticalCaptureOverlap() * ScaleFactor;
-        if (verticalOverlap)
-        {
-            // Preserve real top/bottom scene pixels only in columns where the
-            // rotated mask was relaxed; ordinary native artwork remains intact.
-            for (int x = 0; x < 256; )
-            {
-                const int first = x++;
-                const u8 sides = WideNarrowBorderColumns[first][i];
-                while (x < 256 && WideNarrowBorderColumns[x][i] == sides) ++x;
-                const int y0 = (sides & 1) ? verticalOverlap : 0;
-                const int y1 = ScreenH - ((sides & 2) ? verticalOverlap : 0);
-                const int x0 = first * ScaleFactor, x1 = x * ScaleFactor;
-                glBlitFramebuffer(x0, y0, x1, y1, left + x0, top + y0, left + x1, top + y1,
-                                  GL_COLOR_BUFFER_BIT, GL_NEAREST);
-            }
-            continue;
-        }
-        const int overlap = WideMelon::CaptureOverlap() * ScaleFactor;
-        if (!overlap)
-        {
-            glBlitFramebuffer(0, 0, ScreenW, ScreenH, left, top, left + ScreenW, top + ScreenH,
-                              GL_COLOR_BUFFER_BIT, GL_NEAREST);
-            continue;
-        }
-        // The wings pass already rendered the actual scene across the overlap,
-        // with the captured and consuming effects. Keep those pixels only where
-        // a proven narrow border was relaxed. Never change emulated capture VRAM.
-        // Batch equal row policies; a full-height border needs just one blit.
-        for (int y = 0; y < 192; )
-        {
-            const int first = y++;
-            const u8 sides = WideNarrowBorderRows[first][i];
-            while (y < 192 && WideNarrowBorderRows[y][i] == sides) ++y;
-            const int x0 = (sides & 1) ? overlap : 0;
-            const int x1 = ScreenW - ((sides & 2) ? overlap : 0);
-            const int y0 = first * ScaleFactor, y1 = y * ScaleFactor;
-            glBlitFramebuffer(x0, y0, x1, y1, left + x0, top + y0, left + x1, top + y1,
-                              GL_COLOR_BUFFER_BIT, GL_NEAREST);
-        }
-    }
 }
 
 bool GLRenderer::RenderPhysicalFinalUpscale()
@@ -3036,6 +2310,8 @@ bool GLRenderer::RenderPhysicalFinalUpscale()
     }
 
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (auto* shadow = LCDRouteShadow::Current())
+        for (unsigned lcd = 0; lcd < 2; ++lcd) shadow->ForwardNative(lcd, 0, 192);
     PhysicalFinalPostprocessApplied = true;
     return true;
 }
@@ -3048,6 +2324,7 @@ void GLRenderer::VBlank()
     Rend2D_B->VBlank();
 
     RenderScreen(LastLine, 192);
+    for (auto& movie : OpaqueMovies) movie = {};
 
     if (GPU.CaptureEnable)
         DoCapture(LastCapLine, 192);
@@ -3066,6 +2343,7 @@ void GLRenderer::VBlankEnd()
 {
     const auto phaseStart = std::chrono::steady_clock::now();
     AuxUsageMask = 0;
+    DisplayCaptureRows.fill({});
     AddWholeScenePhaseTiming(WholeSceneFrameTiming.VBlankEnd, ElapsedUS(phaseStart));
 }
 
@@ -3076,32 +2354,21 @@ void GLRenderer::DoCapture(int ystart, int yend)
 
     u32 dispcnt = DispCntA;
     u32 capcnt = CaptureCnt;
-    u32 dispmode = (dispcnt >> 16) & 0x3;
-    u32 srcA = (capcnt >> 24) & 0x1;
-    u32 srcB = (capcnt >> 25) & 0x1;
-    u32 srcBblock = (dispcnt >> 18) & 0x3;
-    u32 srcBoffset = (dispmode == 2) ? 0 : ((capcnt >> 26) & 0x3);
-    u32 dstblock = (capcnt >> 16) & 0x3;
-    u32 dstoffset = (capcnt >> 18) & 0x3;
-    u32 capsize = (capcnt >> 20) & 0x3;
-    u32 dstmode = (capcnt >> 29) & 0x3;
-    u32 eva = std::min(capcnt & 0x1F, 16u);
-    u32 evb = std::min((capcnt >> 8) & 0x1F, 16u);
+    const auto layout = DisplayCaptureLayout::Decode(capcnt);
+    const auto sources = DisplayCaptureLayout::DecodeSources(capcnt);
+    const u32 srcA = sources.Direct3D;
+    const u32 srcB = sources.FIFO;
+    const u32 srcBblock = (dispcnt >> 18) & 0x3;
+    const u32 srcBoffset = DisplayCaptureLayout::SourceBOffset(capcnt, dispcnt);
+    const u32 dstblock = layout.Bank;
+    if (Movies) Movies->Detector.CaptureWrite(dstblock);
+    const u32 dstoffset = layout.Start;
+    const u32 capsize = layout.Size;
+    const u32 dstmode = sources.Mode;
+    const u32 eva = sources.EVA, evb = sources.EVB;
 
-    // determine the region we're going to capture to
-
-    int dstwidth, dstheight;
-
-    if (capsize == 0)
-    {
-        dstwidth = 128;
-        dstheight = 128;
-    }
-    else
-    {
-        dstwidth = 256;
-        dstheight = 64 * capsize;
-    }
+    const int dstwidth = layout.Width();
+    const int dstheight = layout.Height();
 
     if (ystart >= dstheight)
     {
@@ -3111,6 +2378,11 @@ void GLRenderer::DoCapture(int ystart, int yend)
     if (yend > dstheight)
         yend = dstheight;
 
+    // A state can resume with a capture already in progress.
+    SeedCaptureBankFromVRAM(dstblock, dstoffset, capsize);
+    // Writes since allocation must precede this draw as well. A later
+    // allocation must never replay them on top of the new capture.
+    ApplyCaptureGuestEdits(dstblock);
     glUseProgram(CaptureShader);
     glUniform1i(CaptureQuantizeRGB555ULoc, ScaleFactor == 1);
 
@@ -3126,40 +2398,40 @@ void GLRenderer::DoCapture(int ystart, int yend)
              : FinalCaptureSourceKind::NormalOutputTex2D;
 
     auto* rendA = dynamic_cast<GLRenderer2D*>(Rend2D_A.get());
-    const bool finalNativeCaptureEligible =
-        ystart == 0 &&
-        yend >= 192 &&
-        IsFullDisplayCaptureFromSourceAOnly(capcnt);
-    const bool finalNativeRangeValid =
-        PhysicalFinalUpscale &&
-        finalNativeCaptureEligible &&
-        rendA &&
-        rendA->WholeSceneTrace.Path == GLRenderer2D::WholeSceneRenderPath::PhysicalFinalPostprocessInput &&
-        rendA->WholeSceneTrace.PhysicalFinalNativeInputValid &&
-        ystart >= rendA->WholeSceneTrace.YStart &&
-        yend <= rendA->WholeSceneTrace.YEnd;
-
-    if (finalNativeRangeValid)
+    if (rendA && ystart == 0 && yend == 192 &&
+        DisplayCaptureLayout::IsFullSourceAOnly(capcnt))
     {
-        if (!srcA)
+        const auto& prepared = rendA->PreparedPresentation;
+        if (ystart >= prepared.YStart && yend <= prepared.YEnd)
         {
-            FinalCaptureSourceDebug.SourceAKind = FinalCaptureSourceKind::FinalNativeEngineOutput;
-            FinalCaptureSourceDebug.SourceANativeSized = true;
-            FinalCaptureSourceDebug.SourceARangeValid = true;
-            FinalCaptureSourceDebug.SourceAUsed = true;
-            inputA = rendA->NativeOutputTex;
-        }
-        else if (rendA->WholeSceneTrace.Native3DResolveValid)
-        {
-            FinalCaptureSourceDebug.SourceAKind = FinalCaptureSourceKind::FinalNativeResolved3D;
-            FinalCaptureSourceDebug.SourceANativeSized = true;
-            FinalCaptureSourceDebug.SourceARangeValid = true;
-            FinalCaptureSourceDebug.SourceAUsed = true;
-            inputA = rendA->NativeDirect3DTex;
+            using Path = GLRenderer2D::WholeSceneRenderPath;
+            const bool physical = PhysicalFinalUpscale && prepared.Path == Path::PhysicalFinalPostprocessInput &&
+                                  prepared.PhysicalFinalNativeInputValid;
+            GLuint nativeSource = 0;
+            if (!srcA && physical)
+                nativeSource = rendA->NativeOutputTex;
+            else if (!srcA && PhysicalFinalUpscale && prepared.Path == Path::FinalNativeUpscale && prepared.NativeExactFinalValid)
+                // The engine output texture has already passed through the screen scaler.
+                nativeSource = rendA->NativeExactFinalTex;
+            else if (!srcA && prepared.Path == Path::ConservativeHybridUpscale && prepared.NativeExactFinalValid &&
+                     rendA->NativeBGCaptureEnd == yend)
+                nativeSource = rendA->NativeExactFinalTex;
+            else if (srcA && physical && prepared.Native3DResolveValid)
+                nativeSource = rendA->NativeDirect3DTex;
+
+            if (nativeSource)
+            {
+                inputA = nativeSource;
+                FinalCaptureSourceDebug.SourceAKind = srcA ? FinalCaptureSourceKind::FinalNativeResolved3D
+                                                          : FinalCaptureSourceKind::FinalNativeEngineOutput;
+                FinalCaptureSourceDebug.SourceANativeSized = true;
+                FinalCaptureSourceDebug.SourceARangeValid = true;
+                FinalCaptureSourceDebug.SourceAUsed = true;
+            }
         }
     }
 
-    bool useSrcB = (dstmode == 1) || (dstmode == 2 && evb > 0);
+    const bool useSrcB = sources.UsesB();
 
     GLuint inputB = AuxInputTex;
     u32 layerB = srcB;
@@ -3183,8 +2455,7 @@ void GLRenderer::DoCapture(int ystart, int yend)
         useSrcB &&
         srcBWouldUseTrackedCapture &&
         !srcBHasTrackedCapture &&
-        dstmode == 2 &&
-        eva > 0;
+        sources.Mixed();
 
     if (useSrcB && srcBHasTrackedCapture)
     {
@@ -3328,9 +2599,10 @@ void GLRenderer::DoCapture(int ystart, int yend)
 
     // y0/y1 = coordinates in destination buffer
     // t0/t1 = coordinates in source buffers
-    if (capsize == 0) dstoffset = 0;
-    int y0 = (dstoffset * 64) + ystart;
-    int y1 = (dstoffset * 64) + yend;
+    // Each 128-wide GL layer starts at y=0; its DS bank offset is still significant.
+    const int textureY = capsize == 0 ? 0 : dstoffset * 64;
+    int y0 = textureY + ystart;
+    int y1 = textureY + yend;
     int t0 = ystart;
     int t1 = yend;
 
@@ -3376,8 +2648,31 @@ void GLRenderer::DoCapture(int ystart, int yend)
     glBindVertexArray(CaptureVtxArray);
     glDrawArrays(GL_TRIANGLES, 0, numvtx);
 
+    if (auto* shadow = LCDRouteShadow::Current(); shadow && dstwidth == 256)
+    {
+        const auto event = shadow->authority.Producer(layout);
+        for (int y = ystart; y < yend; ++y)
+        {
+            const auto row = layout.RowAddress(y) / VRAMDisplayAuthority::RowBytes;
+            shadow->glBank[dstblock][row] = VRAMDisplayAuthority::ProductRow(event, dstblock, row);
+        }
+    }
+
     if (dstblock < 4)
     {
+        // RenderScreen consumed the preceding LCD range before this write.
+        // A later readback of overwritten texels cannot repair that old scanout.
+        const u32 first = dstoffset * 64 + ystart * dstwidth / 256;
+        const u32 end = dstoffset * 64 + (yend * dstwidth + 255) / 256;
+        const int allocation = (dstblock << 2) | dstoffset;
+        for (int y = 0; y < int(DisplayCaptureRows.size()); ++y)
+        {
+            auto& binding = DisplayCaptureRows[y];
+            const u32 relative = (y + binding.rowOffset - first) & 255;
+            if (binding.allocation == allocation && relative < end - first)
+                binding.pending = false;
+        }
+        CompletedCaptureReadback[dstblock] = 0;
         if (capsize == 0)
             CaptureOutput256Valid[dstblock] = false;
         else
@@ -3441,58 +2736,85 @@ void GLRenderer::DoCapture(int ystart, int yend)
     AddWholeScenePhaseTiming(WholeSceneFrameTiming.DoCapture, ElapsedUS(phaseStart));
 }
 
-void GLRenderer::MeasureCaptureNativeLumaDebug(u32 capcnt, u32 dstblock, u32 dstoffset,
-                                               int dstwidth, int dstheight, u32 capsize,
-                                               GLuint captureFB)
+// A newly allocated capture is already tagged in guest VRAM, although the
+// first scanout and feedback blend still read the preceding contents. On
+// save or load those contents are authoritative in native VRAM. Seed the entire
+// bank so partial and wrapping captures leave untouched rows available.
+void GLRenderer::SeedCaptureBankFromVRAM(u32 bank, u32 start, u32 size)
 {
-    ++CaptureLumaProbeReadbacks;
-    const int bufferwidth = (capsize == 0) ? 128 : 256;
-    const int bufferheight = (capsize == 0) ? 128 : 256;
+    if (!CaptureBankSeedPending[bank])
+        return;
+    CaptureBankSeedPending[bank] = false;
 
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, captureFB);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, CaptureLumaProbeFB);
-    glBlitFramebuffer(0, 0, bufferwidth * ScaleFactor, bufferheight * ScaleFactor,
-                      0, 0, bufferwidth, bufferheight,
-                      GL_COLOR_BUFFER_BIT, GL_LINEAR);
-
-    std::vector<u8> pixels((size_t)bufferwidth * bufferheight * 4);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, CaptureLumaProbeFB);
-    glReadPixels(0, 0, bufferwidth, bufferheight, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
-
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, captureFB);
-
-    // 128-size captures use a dedicated per-offset buffer starting at row 0;
-    // 256-size captures land at dstoffset*64 in the shared bank buffer and can
-    // wrap, matching the destination math in DoCapture.
-    const int y0 = (capsize == 0) ? 0 : (int)((dstoffset & 3) * 64);
-    u64 sum = 0;
-    u64 count = 0;
-    for (int row = 0; row < dstheight; row++)
+    const auto blit = [&](GLuint destination, int width, const u8* pixels)
     {
-        const int y = (y0 + row) & (bufferheight - 1);
-        const u8* line = &pixels[(size_t)y * bufferwidth * 4];
-        for (int x = 0; x < dstwidth; x++)
-        {
-            sum += line[x * 4 + 0];
-            sum += line[x * 4 + 1];
-            sum += line[x * 4 + 2];
-        }
-        count += (u64)dstwidth * 3;
-    }
+        glBindTexture(GL_TEXTURE_2D, CaptureSyncTex);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, width,
+                        GL_RGBA, GL_UNSIGNED_SHORT_1_5_5_5_REV, pixels);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, destination);
+        glBlitFramebuffer(0, 0, width, width, 0, 0, width * ScaleFactor,
+                          width * ScaleFactor, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    };
 
-    LastCaptureNativeLumaDebug.Valid = true;
-    LastCaptureNativeLumaDebug.CaptureCnt = capcnt;
-    LastCaptureNativeLumaDebug.DstBlock = dstblock;
-    LastCaptureNativeLumaDebug.DstOffset = dstoffset;
-    LastCaptureNativeLumaDebug.LumaX1000 = count ? (int)((sum * 1000) / count) : 0;
+    const bool scissor = glIsEnabled(GL_SCISSOR_TEST);
+    glDisable(GL_SCISSOR_TEST);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, CaptureSyncFB);
+    blit(CaptureOutput256FB[bank], 256, GPU.VRAM[bank]);
+    if (auto* shadow = LCDRouteShadow::Current())
+        for (unsigned y = 0; y < 256; ++y)
+            shadow->glBank[bank][y] = shadow->authority.Read(bank, y, GPU.VRAMMap_LCDC);
+    CaptureOutput256Valid[bank] = true;
+    if (size == 0)
+    {
+        // A narrow capture uses a separate framebuffer for its packed block.
+        blit(CaptureOutput128FB[(bank << 2) | start], 128,
+             GPU.VRAM[bank] + start * DisplayCaptureLayout::BlockBytes);
+    }
+    if (scissor)
+        glEnable(GL_SCISSOR_TEST);
 }
 
+// The destination tag for a new allocation is already live, but a same-bank
+// feedback reader still needs the preceding contents. Repair only guest-written
+// words, preserving the enhanced samples in the rest of the old image.
+void GLRenderer::ApplyCaptureGuestEdits(u32 bank)
+{
+    auto& edits = CaptureEdits[bank];
+    if (edits.EndRow == 0) return;
+    const int first = edits.FirstRow;
+    const int height = edits.EndRow - first;
+    const bool scissor = glIsEnabled(GL_SCISSOR_TEST);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_DITHER);
+    glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, CaptureEditMaskTex);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 8, 256, GL_RED_INTEGER, GL_UNSIGNED_INT,
+                    edits.Mask.data());
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, CaptureSyncTex);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, first, 256, height, GL_RGBA,
+                    GL_UNSIGNED_SHORT_1_5_5_5_REV, GPU.VRAM[bank] + first * 512);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, CaptureOutput256FB[bank]);
+    glViewport(0, 0, 256 * ScaleFactor, 256 * ScaleFactor);
+    glUseProgram(CaptureEditShader);
+    glBindVertexArray(RectVtxArray);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    if (scissor) glEnable(GL_SCISSOR_TEST);
+    edits = {};
+}
 
 void GLRenderer::AllocCapture(u32 bank, u32 start, u32 len)
 {
+    Crossfade.Capture(bank, start, len, GPU.CaptureCnt);
     if (bank < 4)
     {
+        SeedCaptureBankFromVRAM(bank, start, len);
+        ApplyCaptureGuestEdits(bank);
+        CompletedCaptureReadback[bank] = 0;
         WideFeedbackSerial[bank] = start == 0 && len == 3
             ? WideCapture[bank].Serial : 0;
         if (WideFeedbackSerial[bank]) WideCapture[bank].Serial = 0;
@@ -3536,11 +2858,6 @@ void GLRenderer::DownscaleCapture(int width, int height, int layer)
     glBindBuffer(GL_ARRAY_BUFFER, RectVtxBuffer);
     glBindVertexArray(RectVtxArray);
     glDrawArrays(GL_TRIANGLES, 0, 2*3);
-}
-
-void GLRenderer::SetVRAMCaptureSyncReason(u32 reason)
-{
-    PendingVRAMCaptureSyncReason = reason;
 }
 
 void GLRenderer::RecordVRAMDisplayWriteDebug(u32 bank, u32 offset, u32 bytes, bool changed)
@@ -3597,13 +2914,46 @@ void GLRenderer::RecordVRAMDisplayWriteDebug(u32 bank, u32 offset, u32 bytes, bo
     debug.DisplayDirtyYEnd = std::max(debug.DisplayDirtyYEnd, dirtyYEnd);
 }
 
+void GLRenderer::NotifyCaptureBankMapping(u32 bank, u8)
+{
+    if (Movies) Movies->Detector.BankMapping(bank);
+}
+
+MovieTextureAtlas GLRenderer::MovieAtlas() const
+{
+    return Movies ? Movies->Detector.TextureAtlas(GPU) : MovieTextureAtlas{};
+}
+
+GLRenderer::MovieTextureView GLRenderer::MoviePolygonTexture(const Polygon& polygon)
+{
+    if (!Movies) return {};
+    const auto picture = Movies->Detector.Texture(GPU, polygon);
+    if (!picture.pixels) return {};
+    return {Movies->Polygon(picture, GPU.NDS.NumFrames), picture.width, picture.height};
+}
+
 void GLRenderer::NotifyVRAMWrite(u32 bank, u32 offset, u32 bytes, bool changed)
 {
+    if (Movies) Movies->Detector.Write(GPU, bank, offset, bytes);
     RecordVRAMDisplayWriteDebug(bank, offset, bytes, changed);
 
     if (!changed || bank >= 4)
         return;
 
+    if (CaptureOutput256Valid[bank])
+    {
+        auto& edits = CaptureEdits[bank];
+        const u32 endWord = (offset + bytes + 1) / 2;
+        for (u32 word = offset / 2; word < endWord; ++word)
+        {
+            const unsigned row = (word >> 8) & 255;
+            edits.FirstRow = std::min(edits.FirstRow, row);
+            edits.EndRow = std::max(edits.EndRow, row + 1);
+            edits.Mask[row][(word >> 5) & 7] |= 1u << (word & 31);
+        }
+    }
+
+    CompletedCaptureReadback[bank] = 0;
     WideCapture[bank] = {};
     WideFeedbackSerial[bank] = 0;
     MainVRAMDisplayExactProductEvent[bank] = {};
@@ -3659,19 +3009,8 @@ void GLRenderer::NotifyDMA9Copy(u32 source, u32 destination, u32 bytes)
 {
     if (ScaleFactor <= 1 && !WideMelon::Enabled()) return;
 
-    if ((destination >> 24) == 6 && destination < 0x06400000)
-    {
-        // Any DMA overwrite removes a prior row link, including untracked input.
-        CopiedCaptures.NoteCopy((source >> 24) == 2 ? source & GPU.NDS.MainRAMMask : 0xFFFFFFFFu,
-                                destination, bytes);
-        return;
-    }
-    if ((destination >> 24) == 2)
-        CopiedCaptures.InvalidateRAMRange(destination & GPU.NDS.MainRAMMask, bytes);
-    if ((destination >> 24) != 2 || (destination & 1) ||
-        !GPU.IsCompleteCaptureCopy(source, bytes)) return;
-    const u32 address = destination & GPU.NDS.MainRAMMask;
-    if (static_cast<u64>(address) + bytes > static_cast<u64>(GPU.NDS.MainRAMMask) + 1) return;
+    const auto copy = GPU.ObserveCaptureCopy(CopiedCaptures, source, destination, bytes);
+    if (!copy) return;
     // Avoid retaining GPU copies for indexed streams and unrelated readbacks.
     // Unsupported consumers remain native; no interpretation of RAM is guessed.
     bool hasBitmapConsumer = false;
@@ -3684,7 +3023,7 @@ void GLRenderer::NotifyDMA9Copy(u32 source, u32 destination, u32 bytes)
                 cfg.Type == 5 && cfg.Size[0] == 256 && cfg.Size[1] == 256;
         }
     if (!hasBitmapConsumer) return;
-    const u32 bank = (source - 0x06800000) >> 17;
+    const u32 bank = copy->Bank;
     const auto& event = HighResDisplayCapture256Event[bank];
     const auto* renderer = static_cast<const GLRenderer2D*>(Rend2D_A.get());
     const bool enhanced = renderer->WholeSceneScaleRequested && renderer->WholeSceneScaleCaptureBacked &&
@@ -3695,12 +3034,12 @@ void GLRenderer::NotifyDMA9Copy(u32 source, u32 destination, u32 bytes)
     // It is sufficient for fidelity; optional enhanced products are separate.
     if (!enhanced && (!CaptureOutput256Valid[bank] ||
         !IsFullDisplaySourceACaptureRecord(LastDisplayCapture256Debug[bank], bank))) return;
-    const auto* data = GPU.NDS.MainRAM + address;
+    const auto* data = copy->Data;
     // A full opaque bitmap can be reconstructed with the existing black/white
     // overlay endpoints. Transparent captures retain the ordinary native route.
-    for (u32 i = 1; i < bytes; i += 2) if (!(data[i] & 0x80)) return;
+    if (!CaptureCopyTracker::MatchesBank(data, GPU.VRAM[bank]) || !CaptureCopyTracker::IsOpaque(data)) return;
 
-    const size_t slot = CopiedCaptures.Store(address, data);
+    const size_t slot = CopiedCaptures.Store(copy->RAMOffset, data);
     auto& product = CopiedCaptureProducts[slot];
     if (!RetainCopiedCaptureProduct(slot, bank, enhanced))
     {
@@ -3807,13 +3146,15 @@ void GLRenderer::RetainCopiedWideCaptureProduct(size_t slot, u32 bank)
     product.WideState = state;
 }
 
-void GLRenderer::SyncVRAMCapture(u32 bank, u32 start, u32 len, bool complete, bool invalidate)
+void GLRenderer::SyncVRAMCapture(u32 bank, u32 start, u32 len, bool complete, bool invalidate, CaptureSync reason)
 {
     if (!complete)
         Log(LogLevel::Error, "GPU_OpenGL: !!! READING VRAM AS IT IS BEING CAPTURED TO\n");
 
-    const u32 reason = PendingVRAMCaptureSyncReason;
-    PendingVRAMCaptureSyncReason = 0;
+    const u8 range = 1 + (start | (len << 2));
+    const bool reuseReadback = complete && invalidate && reason == CaptureSync::BeforeWrite &&
+        CompletedCaptureReadback[bank] == range;
+    CompletedCaptureReadback[bank] = 0;
 
     if (invalidate && bank < 4)
     {
@@ -3821,8 +3162,8 @@ void GLRenderer::SyncVRAMCapture(u32 bank, u32 start, u32 len, bool complete, bo
         WideFeedbackSerial[bank] = 0;
         LastDisplayCapture256Debug[bank] = {};
         HighResDisplayCapture256Event[bank] = {};
-        if (reason != VRAMCaptureInvalidationPreWriteSync)
-            InvalidateMainVRAMDisplayEpochForBank(bank, reason, start, len, complete);
+        if (reason != CaptureSync::BeforeWrite)
+            InvalidateMainVRAMDisplayEpochForBank(bank, u32(reason), start, len, complete);
     }
 
     u8* vram = GPU.VRAM[bank];
@@ -3831,21 +3172,24 @@ void GLRenderer::SyncVRAMCapture(u32 bank, u32 start, u32 len, bool complete, bo
 
     if (len == 0) // 128x128
     {
-        DownscaleCapture(128, 128, (bank<<2) | start);
-
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, CaptureSyncFB);
-
-        glReadPixels(0, 0, 128, 128,
-                     GL_RGBA, GL_UNSIGNED_SHORT_1_5_5_5_REV, &vram[start * 64 * 512]);
+        if (!reuseReadback)
+        {
+            DownscaleCapture(128, 128, (bank<<2) | start);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, CaptureSyncFB);
+            glReadPixels(0, 0, 128, 128,
+                         GL_RGBA, GL_UNSIGNED_SHORT_1_5_5_5_REV, &vram[start * 64 * 512]);
+        }
 
         for (u32 j = start * 64; j < (start+1) * 64; j++)
             GPU.VRAMDirty[bank][j] = true;
     }
     else
     {
-        DownscaleCapture(256, 256, bank);
-
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, CaptureSyncFB);
+        if (!reuseReadback)
+        {
+            DownscaleCapture(256, 256, bank);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, CaptureSyncFB);
+        }
 
         u32 pos = start;
         for (u32 i = 0; i < len;)
@@ -3854,8 +3198,9 @@ void GLRenderer::SyncVRAMCapture(u32 bank, u32 start, u32 len, bool complete, bo
             if (end > 4)
                 end = 4;
 
-            glReadPixels(0, pos * 64, 256, (end - pos) * 64,
-                         GL_RGBA, GL_UNSIGNED_SHORT_1_5_5_5_REV, &vram[pos * 64 * 512]);
+            if (!reuseReadback)
+                glReadPixels(0, pos * 64, 256, (end - pos) * 64,
+                             GL_RGBA, GL_UNSIGNED_SHORT_1_5_5_5_REV, &vram[pos * 64 * 512]);
 
             for (u32 j = pos * 64; j < end * 64; j++)
                 GPU.VRAMDirty[bank][j] = true;
@@ -3865,6 +3210,30 @@ void GLRenderer::SyncVRAMCapture(u32 bank, u32 start, u32 len, bool complete, bo
             pos &= 3;
         }
     }
+
+    // While capture ownership was live, DrawScanline could only stage the
+    // CPU mirror. Refresh those samples now, before a guest write can change
+    // the bank or invalidate its GPU texture. Later scanlines sample normally.
+    const int allocation = (bank << 2) | start;
+    for (int y = 0; y < int(DisplayCaptureRows.size()); ++y)
+    {
+        auto& binding = DisplayCaptureRows[y];
+        if (binding.allocation != allocation) continue;
+        const int row = y + binding.rowOffset;
+        const VRAMDisplayRow request {bank, u32(row) * 512, true};
+        if (!request.WordOffset({bank, start, len})) continue;
+        if (binding.pending)
+        {
+            memcpy(&AuxInputBuffer[0][y * 256], &vram[row * 512], 512);
+            binding.pending = false;
+            if (auto* shadow = LCDRouteShadow::Current()) shadow->glAuxPending[y] = false;
+        }
+        if (invalidate) binding = {};
+    }
+
+    if (complete && !invalidate)
+        CompletedCaptureReadback[bank] = range;
+    Crossfade.OnSync(bank, start, len, complete, invalidate, reason, vram);
 }
 
 
@@ -3881,225 +3250,6 @@ void GLRenderer::SwapBuffers()
 {
     CaptureRollingFinalDebugFrame(BackBuffer);
     Renderer::SwapBuffers();
-}
-
-bool GLRenderer::ReadFinalDebugFrameFromFramebuffer(int framebuffer,
-                                                    u64 serial,
-                                                    WholeScene2DFinalDebugFrame& frame,
-                                                    std::string* status)
-{
-    frame = {};
-
-    if (framebuffer < 0 || framebuffer >= 2 || FPOutputFB[framebuffer] == 0)
-    {
-        if (status)
-            *status = "Final output framebuffer is unavailable.";
-        return false;
-    }
-
-    GLint prevReadFB = 0;
-    GLint prevReadBuffer = GL_COLOR_ATTACHMENT0;
-    GLint prevPackAlignment = 4;
-    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevReadFB);
-    glGetIntegerv(GL_READ_BUFFER, &prevReadBuffer);
-    glGetIntegerv(GL_PACK_ALIGNMENT, &prevPackAlignment);
-
-    frame = CaptureRollingFinalDebugMetadata(serial);
-    frame.Width = WideMelon::Enabled() ? WideMelon::Width() * ScaleFactor : ScreenW;
-    frame.Height = WideMelon::Height() * ScaleFactor;
-    const size_t pixelCount = static_cast<size_t>(frame.Width) *
-                              static_cast<size_t>(frame.Height);
-    frame.TopRGBA.resize(pixelCount);
-    frame.BottomRGBA.resize(pixelCount);
-
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, WideMelon::Enabled() ? WideOutputFB[framebuffer] : FPOutputFB[framebuffer]);
-    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-
-    glReadBuffer(GL_COLOR_ATTACHMENT0);
-    glReadPixels(0,
-                 0,
-                 frame.Width,
-                 frame.Height,
-                 GL_RGBA,
-                 GL_UNSIGNED_BYTE,
-                 frame.TopRGBA.data());
-
-    glReadBuffer(GL_COLOR_ATTACHMENT1);
-    glReadPixels(0,
-                 0,
-                 frame.Width,
-                 frame.Height,
-                 GL_RGBA,
-                 GL_UNSIGNED_BYTE,
-                 frame.BottomRGBA.data());
-
-    glPixelStorei(GL_PACK_ALIGNMENT, prevPackAlignment);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, prevReadFB);
-    glReadBuffer(prevReadBuffer);
-
-    if (status)
-    {
-        *status = "Read current final output frame from buffer ";
-        *status += std::to_string(framebuffer);
-        *status += ".";
-    }
-    return true;
-}
-
-bool GLRenderer::SetWholeScene2DRollingDebugCapture(bool enabled,
-                                                    int frameCount,
-                                                    std::string* status)
-{
-    if (frameCount <= 0)
-        frameCount = 60;
-    if (frameCount > 180)
-        frameCount = 180;
-
-    RollingFinalDebugCaptureEnabled = enabled;
-    RollingFinalDebugCapacity = enabled ? frameCount : 0;
-    RollingFinalDebugWriteIndex = 0;
-    RollingFinalDebugSerial = 0;
-    RollingFinalDebugWidth = 0;
-    RollingFinalDebugHeight = 0;
-    RollingFinalDebugSlots.clear();
-
-    if (!enabled)
-    {
-        if (RollingFinalDebugTex != 0)
-        {
-            glDeleteTextures(1, &RollingFinalDebugTex);
-            RollingFinalDebugTex = 0;
-        }
-        if (RollingFinalDebugFB != 0)
-        {
-            glDeleteFramebuffers(1, &RollingFinalDebugFB);
-            RollingFinalDebugFB = 0;
-        }
-    }
-
-    if (enabled && !EnsureRollingFinalDebugStorage())
-    {
-        RollingFinalDebugCaptureEnabled = false;
-        RollingFinalDebugCapacity = 0;
-        if (status)
-            *status = "Failed to allocate whole-scene rolling debug capture.";
-        return false;
-    }
-
-    if (status)
-    {
-        if (enabled)
-        {
-            const u64 bytes =
-                static_cast<u64>(RollingFinalDebugWidth) *
-                static_cast<u64>(ScreenH) *
-                2u *
-                static_cast<u64>(RollingFinalDebugCapacity) *
-                4u;
-            *status = "Whole-scene rolling debug capture enabled: ";
-            *status += std::to_string(RollingFinalDebugCapacity);
-            *status += " frames, ";
-            *status += std::to_string(bytes / (1024u * 1024u));
-            *status += " MiB GPU texture ring.";
-        }
-        else
-        {
-            *status = "Whole-scene rolling debug capture disabled.";
-        }
-    }
-
-    return true;
-}
-
-bool GLRenderer::ReadWholeScene2DCurrentFinalDebugFrame(WholeScene2DFinalDebugFrame& frame,
-                                                        std::string* status)
-{
-    return ReadFinalDebugFrameFromFramebuffer(BackBuffer ^ 1, 0, frame, status);
-}
-
-bool GLRenderer::ReadWholeScene2DRollingDebugFrames(std::vector<WholeScene2DFinalDebugFrame>& frames,
-                                                    std::string* status)
-{
-    frames.clear();
-
-    if (!RollingFinalDebugCaptureEnabled ||
-        RollingFinalDebugCapacity <= 0 ||
-        RollingFinalDebugWidth <= 0 ||
-        RollingFinalDebugHeight <= 0)
-    {
-        if (status)
-            *status = "Whole-scene rolling debug capture is not active.";
-        return false;
-    }
-
-    std::vector<int> slotOrder;
-    for (int i = 0; i < static_cast<int>(RollingFinalDebugSlots.size()); i++)
-    {
-        if (RollingFinalDebugSlots[i].Valid)
-            slotOrder.push_back(i);
-    }
-
-    std::sort(slotOrder.begin(), slotOrder.end(), [this](int a, int b) {
-        return RollingFinalDebugSlots[a].Serial < RollingFinalDebugSlots[b].Serial;
-    });
-
-    GLint prevPackAlignment = 4;
-    glGetIntegerv(GL_PACK_ALIGNMENT, &prevPackAlignment);
-    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, RollingFinalDebugFB);
-    glReadBuffer(GL_COLOR_ATTACHMENT0);
-
-    const size_t pixelCount = static_cast<size_t>(RollingFinalDebugWidth) *
-                              static_cast<size_t>(RollingFinalDebugHeight);
-    for (int slot : slotOrder)
-    {
-        WholeScene2DFinalDebugFrame frame = RollingFinalDebugSlots[slot].Metadata;
-        frame.Width = RollingFinalDebugWidth;
-        frame.Height = RollingFinalDebugHeight;
-        frame.TopRGBA.resize(pixelCount);
-        frame.BottomRGBA.resize(pixelCount);
-
-        glFramebufferTextureLayer(GL_READ_FRAMEBUFFER,
-                                  GL_COLOR_ATTACHMENT0,
-                                  RollingFinalDebugTex,
-                                  0,
-                                  slot * 2);
-        glReadPixels(0,
-                     0,
-                     RollingFinalDebugWidth,
-                     RollingFinalDebugHeight,
-                     GL_RGBA,
-                     GL_UNSIGNED_BYTE,
-                     frame.TopRGBA.data());
-
-        glFramebufferTextureLayer(GL_READ_FRAMEBUFFER,
-                                  GL_COLOR_ATTACHMENT0,
-                                  RollingFinalDebugTex,
-                                  0,
-                                  slot * 2 + 1);
-        glReadPixels(0,
-                     0,
-                     RollingFinalDebugWidth,
-                     RollingFinalDebugHeight,
-                     GL_RGBA,
-                     GL_UNSIGNED_BYTE,
-                     frame.BottomRGBA.data());
-
-        frames.push_back(std::move(frame));
-    }
-
-    glPixelStorei(GL_PACK_ALIGNMENT, prevPackAlignment);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
-
-    if (status)
-    {
-        *status = "Read ";
-        *status += std::to_string(frames.size());
-        *status += " rolling final frames.";
-    }
-
-    return !frames.empty();
 }
 
 bool GLRenderer::IsEngineRoutedToFinalBottom(u32 engine) const
@@ -4131,117 +3281,13 @@ bool GLRenderer::GetFinalPassScreenSwapForRange(int ystart, int yend, bool& scre
     return true;
 }
 
-void GLRenderer::UpdateFinalPresentationTransitionGuard()
-{
-    sFinalPresentationState state = {};
-    state.Valid = true;
-    state.ScreenSwap = GPU.ScreenSwap;
-    state.DispModeA = (GPU.GPU2D_A.DispCnt >> 16) & 0x3u;
-    state.DispModeB = (GPU.GPU2D_B.DispCnt >> 16) & 0x1u;
-
-    const bool stateChanged =
-        LastFinalPresentationState.Valid &&
-        (state.ScreenSwap != LastFinalPresentationState.ScreenSwap ||
-         state.DispModeA != LastFinalPresentationState.DispModeA ||
-         state.DispModeB != LastFinalPresentationState.DispModeB);
-    const bool screenSwapOnlyChanged =
-        stateChanged &&
-        state.ScreenSwap != LastFinalPresentationState.ScreenSwap &&
-        state.DispModeA == LastFinalPresentationState.DispModeA &&
-        state.DispModeB == LastFinalPresentationState.DispModeB;
-    const bool stateMatchesExcursionBaseline =
-        FinalPresentationScreenSwapExcursionActive &&
-        state.ScreenSwap == FinalPresentationScreenSwapExcursionBaseline.ScreenSwap &&
-        state.DispModeA == FinalPresentationScreenSwapExcursionBaseline.DispModeA &&
-        state.DispModeB == FinalPresentationScreenSwapExcursionBaseline.DispModeB;
-    const bool directOutputScreenSwapOnlyChanged =
-        screenSwapOnlyChanged &&
-        state.DispModeA == 1 &&
-        state.DispModeB == 1 &&
-        LastFinalPresentationState.DispModeA == 1 &&
-        LastFinalPresentationState.DispModeB == 1;
-    const auto masterBrightnessActive = [](u16 masterBrightness)
-    {
-        const u32 mode = (masterBrightness >> 14) & 0x3;
-        const u32 factor = masterBrightness & 0x1F;
-        return (mode == 1 || mode == 2) && factor > 0;
-    };
-    const bool directOutputFadeSwap =
-        directOutputScreenSwapOnlyChanged &&
-        GPU.MasterBrightnessA == GPU.MasterBrightnessB &&
-        masterBrightnessActive(GPU.MasterBrightnessA);
-    const u32 requiredStableScanlines =
-        directOutputScreenSwapOnlyChanged ?
-            kFinalPresentationDirectSwapGuardStableScanlines :
-            kFinalPresentationStableRouteScanlines;
-    const bool startsScreenSwapExcursion =
-        screenSwapOnlyChanged &&
-        !directOutputFadeSwap &&
-        !FinalPresentationScreenSwapExcursionActive &&
-        FinalPresentationStateStableScanlines >= requiredStableScanlines;
-
-    // Master brightness is applied in the final pass; fade-only changes do not
-    // alter which renderer owns the screen content.
-    if (startsScreenSwapExcursion)
-    {
-        FinalPresentationScreenSwapExcursionBaseline = LastFinalPresentationState;
-        FinalPresentationScreenSwapExcursionScanlines = 0;
-        FinalPresentationScreenSwapExcursionActive = true;
-    }
-    else if (stateChanged && !screenSwapOnlyChanged)
-    {
-        FinalPresentationScreenSwapExcursionActive = false;
-        FinalPresentationScreenSwapExcursionBaseline = {};
-        FinalPresentationScreenSwapExcursionScanlines = 0;
-        if (FinalPresentationTransitionGuardFrames < kFinalPresentationTransitionGuardFrames)
-            FinalPresentationTransitionGuardFrames = kFinalPresentationTransitionGuardFrames;
-    }
-
-    if (FinalPresentationScreenSwapExcursionActive)
-    {
-        if (stateMatchesExcursionBaseline)
-        {
-            FinalPresentationScreenSwapExcursionActive = false;
-            FinalPresentationScreenSwapExcursionBaseline = {};
-            FinalPresentationScreenSwapExcursionScanlines = 0;
-            if (FinalPresentationTransitionGuardFrames < kFinalPresentationTransitionGuardFrames)
-                FinalPresentationTransitionGuardFrames = kFinalPresentationTransitionGuardFrames;
-        }
-        else
-        {
-            if (FinalPresentationTransitionGuardFrames < kFinalPresentationTransitionGuardFrames)
-                FinalPresentationTransitionGuardFrames = kFinalPresentationTransitionGuardFrames;
-            if (FinalPresentationScreenSwapExcursionScanlines < 0xFFFFFFFFu)
-                FinalPresentationScreenSwapExcursionScanlines++;
-            if (FinalPresentationScreenSwapExcursionScanlines >= kFinalPresentationScreenSwapExcursionMaxScanlines)
-            {
-                FinalPresentationScreenSwapExcursionActive = false;
-                FinalPresentationScreenSwapExcursionBaseline = {};
-                FinalPresentationScreenSwapExcursionScanlines = 0;
-            }
-        }
-    }
-
-    if (stateChanged)
-    {
-        LastFinalPresentationState = state;
-        FinalPresentationStateStableScanlines = 1;
-    }
-    else
-    {
-        LastFinalPresentationState = state;
-        if (FinalPresentationStateStableScanlines < 0xFFFFFFFFu)
-            FinalPresentationStateStableScanlines++;
-    }
-}
-
 bool GLRenderer::IsFinalPresentationTransitionGuardActiveForRange(int ystart, int yend) const
 {
     bool screenSwap = false;
     if (!GetFinalPassScreenSwapForRange(ystart, yend, screenSwap))
         return true;
 
-    return FinalPresentationTransitionGuardFrames > 0;
+    return RouteGuard.Active();
 }
 
 bool GLRenderer::IsEngineRoutedToFinalBottom(u32 engine, int ystart, int yend) const
@@ -4402,7 +3448,7 @@ bool GLRenderer::CanUseMainVRAMDisplayHighResCaptureReplacement(u32 displayBank,
     if (!rendA ||
         !rendA->WholeSceneScaleRequested ||
         !rendA->WholeSceneScaleCaptureBacked ||
-        rendA->WholeSceneScaleMode != RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale)
+        rendA->CompositionMode() != RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale)
     {
         if (rejectReason)
             *rejectReason = 2;
@@ -4633,9 +3679,9 @@ GLRenderer::sHighResDisplayCaptureEvent GLRenderer::BuildHighResDisplayCaptureEv
             (sourceRenderer->DispCnt & (1 << 3)) && (sourceRenderer->LayerEnable & (1 << 0));
         event.SourceOBJVisible =
             (sourceRenderer->LayerEnable & (1 << 4)) && sourceRenderer->OBJEnable && sourceRenderer->NumSprites > 0;
-        event.SourceWholeScenePath = static_cast<u32>(sourceRenderer->WholeSceneTrace.Path);
-        event.SourceWholeSceneYStart = sourceRenderer->WholeSceneTrace.YStart;
-        event.SourceWholeSceneYEnd = sourceRenderer->WholeSceneTrace.YEnd;
+        event.SourceWholeScenePath = static_cast<u32>(sourceRenderer->PreparedPresentation.Path);
+        event.SourceWholeSceneYStart = sourceRenderer->PreparedPresentation.YStart;
+        event.SourceWholeSceneYEnd = sourceRenderer->PreparedPresentation.YEnd;
         event.SourceVisibleBGLayers = sourceRenderer->LayerEnable & 0x0Fu;
         for (int layer = 0; layer < 4; layer++)
         {
@@ -4643,9 +3689,9 @@ GLRenderer::sHighResDisplayCaptureEvent GLRenderer::BuildHighResDisplayCaptureEv
                 (sourceRenderer->LayerConfig.uBGConfig[layer].Type & 0xFFu) << (layer * 8);
         }
         event.SourceRenderedFullWholeScene =
-            sourceRenderer->WholeSceneTrace.YStart <= 0 &&
-            sourceRenderer->WholeSceneTrace.YEnd >= 192 &&
-            IsFullWholeSceneSourcePath(sourceRenderer->WholeSceneTrace.Path);
+            sourceRenderer->PreparedPresentation.YStart <= 0 &&
+            sourceRenderer->PreparedPresentation.YEnd >= 192 &&
+            IsFullWholeSceneSourcePath(sourceRenderer->PreparedPresentation.Path);
         event.SourcePresentationHash = sourceRenderer->CapturePresentationHash();
     }
 
@@ -4832,6 +3878,8 @@ bool GLRenderer::TryPromoteCaptureEventFromMainVRAMDisplayEpoch(const sLastDispl
         return false;
     }
 
+    if (auto* shadow = LCDRouteShadow::Current())
+        shadow->glFull[capture.DstBlock] = shadow->glEpoch[capture.DstBlock];
     event.Source3DSerial = epoch.Source3DSerial;
     event.Source3DSceneHash = epoch.Source3DSceneHash;
     event.SourceLayerEnable = epoch.SourceLayerEnable;
@@ -4927,7 +3975,7 @@ void GLRenderer::RecordHighResDisplayCaptureEvent(const sLastDisplayCaptureDebug
         capture.DstHeight == 192 &&
         capture.YStart == 0 &&
         capture.YEnd >= 192;
-    const bool sourceAOnly = IsFullDisplayCaptureFromSourceAOnly(capture.CaptureCnt) && !capture.UsesSrcB;
+    const bool sourceAOnly = DisplayCaptureLayout::IsFullSourceAOnly(capture.CaptureCnt) && !capture.UsesSrcB;
     const auto storeCapturedRouteProduct = [&]()
     {
         if (!sourceRenderer ||
@@ -5052,9 +4100,12 @@ bool GLRenderer::StoreHighResDisplayCaptureFullProductFromCaptureOutput(u32 capt
     if (captureBank >= 4)
         return false;
 
-    return StoreHighResDisplayCaptureProductFromFramebuffer(HighResDisplayCaptureFullFB[captureBank],
-                                                           HighResDisplayCaptureFullTex[captureBank],
-                                                           CaptureOutput256FB[captureBank]);
+    const bool stored = StoreHighResDisplayCaptureProductFromFramebuffer(HighResDisplayCaptureFullFB[captureBank],
+                                                                         HighResDisplayCaptureFullTex[captureBank],
+                                                                         CaptureOutput256FB[captureBank]);
+    if (auto* shadow = LCDRouteShadow::Current(); shadow && stored)
+        shadow->glFull[captureBank] = shadow->FullGLBankEvent(captureBank);
+    return stored;
 }
 
 bool GLRenderer::UpdateCaptureBackgroundEpochForRoute(int routeSlot,
@@ -5216,6 +4267,8 @@ bool GLRenderer::UpdateMainVRAMDisplayEpochFromEvent(const sHighResDisplayCaptur
         return false;
     }
 
+    if (auto* shadow = LCDRouteShadow::Current())
+        shadow->glEpoch[event.DstBlock] = shadow->glFull[event.DstBlock];
     auto& epoch = MainVRAMDisplayEpoch[event.DstBlock];
     epoch.Valid = true;
     epoch.Serial = event.Serial;
@@ -5266,7 +4319,7 @@ bool GLRenderer::IsFullDisplaySourceACaptureRecord(const sLastDisplayCaptureDebu
            capture.DstHeight == 192 &&
            capture.YStart == 0 &&
            capture.YEnd >= 192 &&
-           IsFullDisplayCaptureFromSourceAOnly(capture.CaptureCnt);
+           DisplayCaptureLayout::IsFullSourceAOnly(capture.CaptureCnt);
 }
 
 bool GLRenderer::IsFullDisplayHighResCaptureEventRecord(const sHighResDisplayCaptureEvent& event,
@@ -5278,7 +4331,7 @@ bool GLRenderer::IsFullDisplayHighResCaptureEventRecord(const sHighResDisplayCap
            event.DstHeight == 192 &&
            event.YStart == 0 &&
            event.YEnd >= 192 &&
-           IsFullDisplayCaptureFromSourceAOnly(event.CaptureCnt);
+           DisplayCaptureLayout::IsFullSourceAOnly(event.CaptureCnt);
 }
 
 bool GLRenderer::IsFullDisplayHighResCaptureExactReplacementRecord(
@@ -5434,41 +4487,17 @@ GLuint GLRenderer::GetHighResDisplayCaptureFullTexForBG(u32 type,
     return HighResDisplayCaptureFullTex[captureBank];
 }
 
-bool GLRenderer::IsSourceAOnlyFullDisplayCapture(u32 capcnt) const
-{
-    const u32 srcA = (capcnt >> 24) & 0x1;
-    if (srcA != 0)
-        return false;
-
-    return IsFullDisplayCaptureFromSourceAOnly(capcnt);
-}
-
-bool GLRenderer::IsFullDisplayCaptureFromSourceAOnly(u32 capcnt) const
-{
-    const u32 capsize = (capcnt >> 20) & 0x3;
-    if (capsize != 3)
-        return false;
-
-    const u32 dstmode = (capcnt >> 29) & 0x3;
-    const u32 eva = std::min(capcnt & 0x1F, 16u);
-    const u32 evb = std::min((capcnt >> 8) & 0x1F, 16u);
-
-    if (dstmode == 0)
-        return true;
-    return (dstmode == 2 || dstmode == 3) && eva > 0 && evb == 0;
-}
-
 bool GLRenderer::IsCurrentSourceAOnlyFullDisplayCaptureBlock(u32 captureBank) const
 {
-    const u32 currentDstBank = (GPU.CaptureCnt >> 16) & 0x3;
+    const u32 currentDstBank = DisplayCaptureLayout::Decode(GPU.CaptureCnt).Bank;
     if (GPU.CaptureEnable &&
         currentDstBank == captureBank &&
-        IsSourceAOnlyFullDisplayCapture(GPU.CaptureCnt))
+        DisplayCaptureLayout::IsFullCompositeAOnly(GPU.CaptureCnt))
         return true;
 
     return LastDisplayCaptureDebug.Valid &&
            LastDisplayCaptureDebug.DstBlock == captureBank &&
-           IsSourceAOnlyFullDisplayCapture(LastDisplayCaptureDebug.CaptureCnt);
+           DisplayCaptureLayout::IsFullCompositeAOnly(LastDisplayCaptureDebug.CaptureCnt);
 }
 
 bool GLRenderer::IsCurrentSourceAOnlyFullDisplayCaptureBG(u32 type, u32 tileOffset) const
@@ -5490,10 +4519,10 @@ bool GLRenderer::IsCurrentSourceAOnlyFullDisplayCaptureOBJ(u32 type, u32 tileStr
 
 bool GLRenderer::IsCurrentFullDisplayCaptureFromSourceABlock(u32 captureBank) const
 {
-    const u32 currentDstBank = (GPU.CaptureCnt >> 16) & 0x3;
+    const u32 currentDstBank = DisplayCaptureLayout::Decode(GPU.CaptureCnt).Bank;
     if (GPU.CaptureEnable &&
         currentDstBank == captureBank &&
-        IsFullDisplayCaptureFromSourceAOnly(GPU.CaptureCnt))
+        DisplayCaptureLayout::IsFullSourceAOnly(GPU.CaptureCnt))
         return true;
 
     if (captureBank >= 4)
@@ -5510,1497 +4539,6 @@ bool GLRenderer::IsCurrentFullDisplayCaptureFromSourceABG(u32 type, u32 tileOffs
     return IsCurrentFullDisplayCaptureFromSourceABlock(tileOffset & 0x3);
 }
 
-std::string GLRenderer::DescribeFinalScreenSource(int layer) const
-{
-    int engineALines = 0;
-    int engineBLines = 0;
-
-    for (int line = 0; line < 192; line++)
-    {
-        const bool swapped = FinalPassConfig.uScreenSwap[line] != 0;
-        const bool sourceIsEngineA = (layer == 0) ? swapped : !swapped;
-        if (sourceIsEngineA)
-            engineALines++;
-        else
-            engineBLines++;
-    }
-
-    if (engineALines == 192)
-        return "engine A/main";
-    if (engineBLines == 192)
-        return "engine B/sub";
-
-    return "mixed: engine A/main " + std::to_string(engineALines) +
-           " lines, engine B/sub " + std::to_string(engineBLines) + " lines";
-}
-
-std::string GLRenderer::DescribeMainDisplayRoute() const
-{
-    const u32 modeA = (DispCntA >> 16) & 0x3;
-    if (modeA == 0)
-        return "engine A display disabled";
-    if (modeA == 1)
-        return "engine A BG/OBJ compositor output";
-    if (modeA == 3)
-        return "engine A display FIFO";
-
-    const u32 vrambank = (DispCntA >> 18) & 0x3;
-    std::string route = "engine A VRAM display: bank ";
-    route += static_cast<char>('A' + vrambank);
-    route += " / LCDC ";
-    route += (GPU.VRAMMap_LCDC & (1u << vrambank)) ? "mapped" : "not mapped";
-
-    if (Aux0VRAMCap >= 0)
-    {
-        route += ", tracked capture layer ";
-        route += std::to_string(Aux0VRAMCap);
-    }
-    else
-        route += ", no tracked capture layer";
-
-    return route;
-}
-
-std::string GLRenderer::DescribeLastDisplayCapture() const
-{
-    if (!LastDisplayCaptureDebug.Valid)
-        return "none since renderer reset";
-
-    auto dstModeName = [](u32 mode) -> const char*
-    {
-        switch (mode)
-        {
-        case 0: return "source A only";
-        case 1: return "source B only";
-        case 2: return "source A+B blend";
-        case 3: return "source A+B blend";
-        default: return "unknown";
-        }
-    };
-
-    const auto& cap = LastDisplayCaptureDebug;
-    char capcntText[9];
-    snprintf(capcntText, sizeof(capcntText), "%08X", cap.CaptureCnt);
-
-    std::string text;
-    text += "DISPCAPCNT: 0x";
-    text += capcntText;
-    text += "\n  destination: bank ";
-    text += static_cast<char>('A' + cap.DstBlock);
-    text += ", offset ";
-    text += std::to_string(cap.DstOffset);
-    text += ", size ";
-    text += std::to_string(cap.DstWidth) + "x" + std::to_string(cap.DstHeight);
-    text += ", captured lines ";
-    text += std::to_string(cap.YStart) + "-" + std::to_string(cap.YEnd);
-
-    text += "\n  mode: ";
-    text += dstModeName(cap.DstMode);
-    text += ", EVA ";
-    text += std::to_string(cap.EVA);
-    text += ", EVB ";
-    text += std::to_string(cap.EVB);
-
-    text += "\n  source A: ";
-    text += cap.SrcA ? "3D renderer output" : "engine A 2D output";
-
-    text += "\n  source B: ";
-    if (cap.SrcB)
-        text += "display FIFO";
-    else
-    {
-        text += "VRAM bank ";
-        text += static_cast<char>('A' + cap.SrcBBlock);
-        text += ", offset ";
-        text += std::to_string(cap.SrcBOffset);
-    }
-
-    text += "\n  source B used by mode: ";
-    text += cap.UsesSrcB ? "yes" : "no";
-    text += ", tracked capture input: ";
-    if (cap.SrcBUsesTrackedCapture)
-    {
-        text += "yes, layer ";
-        text += std::to_string(cap.SrcBTrackedLayer);
-        text += cap.SrcBSameDstBank ? " (same destination bank blit)" : " (different bank)";
-    }
-    else
-        text += "no";
-
-    return text;
-}
-
-bool GLRenderer::ReadWholeScene2DDebugView(int screen,
-                                           WholeScene2DDebugView view,
-                                           int& width,
-                                           int& height,
-                                           std::vector<u32>& rgba,
-                                           std::string* status,
-                                           WholeScene2DDebugReadContext* context)
-{
-    auto fixedBankIndex = [](WholeScene2DDebugView view,
-                             WholeScene2DDebugView first) -> int
-    {
-        const int index = static_cast<int>(view) - static_cast<int>(first);
-        return (index >= 0 && index < 4) ? index : -1;
-    };
-    auto readTexture2D = [&](GLuint tex,
-                             int texWidth,
-                             int texHeight) -> bool
-    {
-        if (!tex || texWidth <= 0 || texHeight <= 0)
-            return false;
-
-        GLint prevActiveTexture = GL_TEXTURE0;
-        GLint prevBinding = 0;
-        GLint prevPackAlignment = 4;
-        glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTexture);
-        glActiveTexture(GL_TEXTURE0);
-        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevBinding);
-        glGetIntegerv(GL_PACK_ALIGNMENT, &prevPackAlignment);
-
-        width = texWidth;
-        height = texHeight;
-        rgba.resize(static_cast<size_t>(width) * height);
-        glBindTexture(GL_TEXTURE_2D, tex);
-        glPixelStorei(GL_PACK_ALIGNMENT, 1);
-        glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
-
-        glPixelStorei(GL_PACK_ALIGNMENT, prevPackAlignment);
-        glBindTexture(GL_TEXTURE_2D, prevBinding);
-        glActiveTexture(prevActiveTexture);
-        return true;
-    };
-    auto readFramebuffer = [&](GLuint fb,
-                               int fbWidth,
-                               int fbHeight) -> bool
-    {
-        if (!fb || fbWidth <= 0 || fbHeight <= 0)
-            return false;
-
-        GLint prevReadFB = 0;
-        GLint prevReadBuffer = GL_COLOR_ATTACHMENT0;
-        GLint prevPackAlignment = 4;
-        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevReadFB);
-        glGetIntegerv(GL_READ_BUFFER, &prevReadBuffer);
-        glGetIntegerv(GL_PACK_ALIGNMENT, &prevPackAlignment);
-
-        width = fbWidth;
-        height = fbHeight;
-        rgba.resize(static_cast<size_t>(width) * height);
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, fb);
-        glReadBuffer(GL_COLOR_ATTACHMENT0);
-        glPixelStorei(GL_PACK_ALIGNMENT, 1);
-        glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
-
-        glPixelStorei(GL_PACK_ALIGNMENT, prevPackAlignment);
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, prevReadFB);
-        glReadBuffer(prevReadBuffer);
-        return true;
-    };
-    auto appendEventStatus = [](std::string& text,
-                                const sHighResDisplayCaptureEvent& event)
-    {
-        text += "\n  event valid: ";
-        text += event.Valid ? "yes" : "no";
-        text += "\n  event serial: ";
-        text += std::to_string(event.Serial);
-        text += "\n  source 3D serial: ";
-        text += std::to_string(event.Source3DSerial);
-        text += "\n  source 3D scene hash: ";
-        text += std::to_string(event.Source3DSceneHash);
-        text += "\n  source presentation hash: ";
-        text += std::to_string(event.SourcePresentationHash);
-        text += "\n  source kind: ";
-        text += std::to_string(static_cast<u32>(event.SourceKind));
-        text += "\n  product mask: ";
-        text += std::to_string(event.ProductMask);
-        text += "\n  reject reason: ";
-        text += std::to_string(static_cast<u32>(event.RejectReason));
-        text += "\n  destination: bank ";
-        text += static_cast<char>('A' + event.DstBlock);
-        text += ", offset ";
-        text += std::to_string(event.DstOffset);
-        text += "\n  route bottom: ";
-        text += event.MainEngineFinalBottom ? "yes" : "no";
-    };
-
-    const int rawBank = fixedBankIndex(view, WholeScene2DDebugView::MainVRAMDisplayRawBank0);
-    if (rawBank >= 0)
-    {
-        width = 256;
-        height = 192;
-        rgba.assign(static_cast<size_t>(width) * height, 0xFF000000u);
-
-        const u16* vram = reinterpret_cast<const u16*>(GPU.VRAM[rawBank]);
-        auto expand5 = [](u16 value) -> u32
-        {
-            return (value << 3) | (value >> 2);
-        };
-
-        for (int y = 0; y < height; y++)
-        {
-            for (int x = 0; x < width; x++)
-            {
-                const u16 pixel = vram[y * width + x];
-                const u32 r = expand5(pixel & 0x1Fu);
-                const u32 g = expand5((pixel >> 5) & 0x1Fu);
-                const u32 b = expand5((pixel >> 10) & 0x1Fu);
-                rgba[static_cast<size_t>(y) * width + x] =
-                    r | (g << 8) | (b << 16) | 0xFF000000u;
-            }
-        }
-
-        if (status)
-        {
-            const bool mapped = (GPU.VRAMMap_LCDC & (1u << rawBank)) != 0;
-            *status = "Raw native-resolution CPU VRAM interpreted as a 256x192 display image.";
-            *status += "\n  screen selector: ignored";
-            *status += "\n  bank: ";
-            *status += static_cast<char>('A' + rawBank);
-            *status += mapped ? " mapped to LCDC" : " not mapped to LCDC";
-            *status += "\n  main display route: ";
-            *status += DescribeMainDisplayRoute();
-        }
-        return true;
-    }
-
-    const int captureOutputBank =
-        fixedBankIndex(view, WholeScene2DDebugView::CaptureOutput256Bank0);
-    if (captureOutputBank >= 0)
-    {
-        if (!CaptureOutput256Valid[captureOutputBank])
-        {
-            if (status)
-            {
-                *status = "No valid high-resolution 256x256 capture output for bank ";
-                *status += static_cast<char>('A' + captureOutputBank);
-                *status += ".";
-            }
-            return false;
-        }
-
-        if (!readFramebuffer(CaptureOutput256FB[captureOutputBank],
-                             256 * ScaleFactor,
-                             256 * ScaleFactor))
-        {
-            if (status)
-                *status = "Capture output framebuffer is unavailable.";
-            return false;
-        }
-
-        if (status)
-        {
-            *status = "High-resolution 256x256 display-capture output layer.";
-            *status += "\n  screen selector: ignored";
-            *status += "\n  bank: ";
-            *status += static_cast<char>('A' + captureOutputBank);
-            *status += "\n  size: ";
-            *status += std::to_string(width) + "x" + std::to_string(height);
-            appendEventStatus(*status, HighResDisplayCapture256Event[captureOutputBank]);
-        }
-        return true;
-    }
-
-    const int fullProductBank =
-        fixedBankIndex(view, WholeScene2DDebugView::HighResDisplayCaptureFullBank0);
-    if (fullProductBank >= 0)
-    {
-        const auto& event = HighResDisplayCapture256Event[fullProductBank];
-        if (!event.Valid || !(event.ProductMask & HighResCaptureProductFullEquivalent))
-        {
-            if (status)
-            {
-                *status = "No valid full-equivalent high-resolution capture product for bank ";
-                *status += static_cast<char>('A' + fullProductBank);
-                *status += ".";
-                appendEventStatus(*status, event);
-            }
-            return false;
-        }
-        if (!readTexture2D(HighResDisplayCaptureFullTex[fullProductBank], ScreenW, ScreenH))
-        {
-            if (status)
-                *status = "Full-equivalent capture product texture is unavailable.";
-            return false;
-        }
-
-        if (status)
-        {
-            *status = "High-resolution full-equivalent display-capture product.";
-            *status += "\n  screen selector: ignored";
-            *status += "\n  bank: ";
-            *status += static_cast<char>('A' + fullProductBank);
-            *status += "\n  size: ";
-            *status += std::to_string(width) + "x" + std::to_string(height);
-            appendEventStatus(*status, event);
-        }
-        return true;
-    }
-
-    const int backgroundProductBank =
-        fixedBankIndex(view, WholeScene2DDebugView::HighResDisplayCaptureBackgroundBank0);
-    if (backgroundProductBank >= 0)
-    {
-        const auto& event = HighResDisplayCapture256Event[backgroundProductBank];
-        if (!event.Valid || !(event.ProductMask & HighResCaptureProductBackground3DUnderlay))
-        {
-            if (status)
-            {
-                *status = "No valid background/3D-underlay capture product for bank ";
-                *status += static_cast<char>('A' + backgroundProductBank);
-                *status += ".";
-                appendEventStatus(*status, event);
-            }
-            return false;
-        }
-        if (!readTexture2D(HighResDisplayCaptureBackgroundTex[backgroundProductBank], ScreenW, ScreenH))
-        {
-            if (status)
-                *status = "Background/3D-underlay capture product texture is unavailable.";
-            return false;
-        }
-
-        if (status)
-        {
-            *status = "High-resolution background/3D-underlay display-capture product.";
-            *status += "\n  screen selector: ignored";
-            *status += "\n  bank: ";
-            *status += static_cast<char>('A' + backgroundProductBank);
-            *status += "\n  size: ";
-            *status += std::to_string(width) + "x" + std::to_string(height);
-            appendEventStatus(*status, event);
-        }
-        return true;
-    }
-
-    const int fixedEpochBank =
-        fixedBankIndex(view, WholeScene2DDebugView::MainVRAMDisplayEpochBank0);
-    if (fixedEpochBank >= 0)
-    {
-        const auto& epoch = MainVRAMDisplayEpoch[fixedEpochBank];
-        if (!epoch.Valid || !MainVRAMDisplayEpochTex[fixedEpochBank])
-        {
-            if (status)
-            {
-                *status = "No valid main VRAM display epoch texture for bank ";
-                *status += static_cast<char>('A' + fixedEpochBank);
-                *status += ".";
-            }
-            return false;
-        }
-        if (!readTexture2D(MainVRAMDisplayEpochTex[fixedEpochBank], ScreenW, ScreenH))
-        {
-            if (status)
-                *status = "Main VRAM display epoch texture is unavailable.";
-            return false;
-        }
-
-        if (status)
-        {
-            *status = "Main VRAM display epoch texture before dirty-row native overlay.";
-            *status += "\n  screen selector: ignored";
-            *status += "\n  bank: ";
-            *status += static_cast<char>('A' + fixedEpochBank);
-            *status += "\n  size: ";
-            *status += std::to_string(width) + "x" + std::to_string(height);
-            *status += "\n  serial: ";
-            *status += std::to_string(epoch.Serial);
-            *status += "\n  source 3D serial: ";
-            *status += std::to_string(epoch.Source3DSerial);
-            *status += "\n  source 3D scene hash: ";
-            *status += std::to_string(epoch.Source3DSceneHash);
-            *status += "\n  source presentation hash: ";
-            *status += std::to_string(epoch.SourcePresentationHash);
-            *status += "\n  source kind: ";
-            *status += std::to_string(static_cast<u32>(epoch.SourceKind));
-            *status += "\n  product mask: ";
-            *status += std::to_string(epoch.ProductMask);
-            *status += "\n  dirty rows: ";
-            if (epoch.HasDirtyRows)
-                *status += std::to_string(epoch.DirtyYStart) + "-" + std::to_string(epoch.DirtyYEnd);
-            else
-                *status += "none";
-        }
-        return true;
-    }
-
-    if (view == WholeScene2DDebugView::MainVRAMDisplayRaw)
-    {
-        width = 256;
-        height = 192;
-        rgba.clear();
-
-        const u32 finalDispModeA = (DispCntA >> 16) & 0x3u;
-        if (finalDispModeA != 2)
-        {
-            if (status)
-                *status = "Main engine is not currently using VRAM display mode.";
-            return false;
-        }
-
-        const u32 displayBank = (DispCntA >> 18) & 0x3u;
-        if (displayBank >= 4)
-        {
-            if (status)
-                *status = "Main VRAM display bank is invalid.";
-            return false;
-        }
-
-        rgba.assign(static_cast<size_t>(width) * height, 0xFF000000u);
-        const bool mapped = (GPU.VRAMMap_LCDC & (1u << displayBank)) != 0;
-        if (mapped)
-        {
-            const u16* vram = reinterpret_cast<const u16*>(GPU.VRAM[displayBank]);
-            auto expand5 = [](u16 value) -> u32
-            {
-                return (value << 3) | (value >> 2);
-            };
-
-            for (int y = 0; y < height; y++)
-            {
-                for (int x = 0; x < width; x++)
-                {
-                    const u16 pixel = vram[y * width + x];
-                    const u32 r = expand5(pixel & 0x1Fu);
-                    const u32 g = expand5((pixel >> 5) & 0x1Fu);
-                    const u32 b = expand5((pixel >> 10) & 0x1Fu);
-                    rgba[static_cast<size_t>(y) * width + x] =
-                        r | (g << 8) | (b << 16) | 0xFF000000u;
-                }
-            }
-        }
-
-        if (status)
-        {
-            *status = "Raw native-resolution CPU VRAM selected by main engine VRAM display.";
-            *status += "\n  screen selector: ignored";
-            *status += "\n  bank: ";
-            *status += static_cast<char>('A' + displayBank);
-            *status += mapped ? " mapped" : " not mapped";
-            *status += "\n  size: 256x192";
-            *status += "\n  output 3D serial: ";
-            *status += std::to_string(Output3DSerial);
-            if (WholeSceneDebugViewsActive.load(std::memory_order_relaxed))
-            {
-                const auto& debug = VRAMDisplayWriteDebug;
-                *status += "\n  VRAM writes this frame: ";
-                *status += std::to_string(debug.WriteCount);
-                *status += " total, ";
-                *status += std::to_string(debug.ChangedWriteCount);
-                *status += " changed";
-                *status += "\n  visible display-bank writes: ";
-                *status += std::to_string(debug.DisplayWriteCount);
-                *status += " total, ";
-                *status += std::to_string(debug.DisplayChangedWriteCount);
-                *status += " changed";
-                *status += "\n  visible changed rows: ";
-                if (debug.DisplayDirtyYStart < debug.DisplayDirtyYEnd)
-                    *status += std::to_string(debug.DisplayDirtyYStart) + "-" +
-                               std::to_string(debug.DisplayDirtyYEnd);
-                else
-                    *status += "none";
-            }
-            else
-            {
-                *status += "\n  VRAM write coverage: inactive because whole-scene debug views are disabled";
-            }
-            *status += "\n  main display route: ";
-            *status += DescribeMainDisplayRoute();
-        }
-        return true;
-    }
-
-    if (view == WholeScene2DDebugView::FinalTop || view == WholeScene2DDebugView::FinalBottom)
-    {
-        const int layer = (view == WholeScene2DDebugView::FinalTop) ? 0 : 1;
-        width = WideMelon::DisplayWidth(layer) * ScaleFactor;
-        height = WideMelon::DisplayHeight(layer) * ScaleFactor;
-        rgba.clear();
-
-        if (width <= 0 || height <= 0)
-        {
-            if (status)
-                *status = "Final physical screen output is not currently available.";
-            return false;
-        }
-
-        const int frontbuf = BackBuffer ^ 1;
-        const int storageWidth = WideMelon::Width() * ScaleFactor;
-        const int storageHeight = WideMelon::Height() * ScaleFactor;
-        std::vector<u32> layers(storageWidth * storageHeight * 2);
-
-        GLint prevActiveTexture = GL_TEXTURE0;
-        GLint prevArrayBinding = 0;
-        GLint prevPackAlignment = 4;
-        glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTexture);
-        glActiveTexture(GL_TEXTURE0);
-        glGetIntegerv(GL_TEXTURE_BINDING_2D_ARRAY, &prevArrayBinding);
-        glGetIntegerv(GL_PACK_ALIGNMENT, &prevPackAlignment);
-
-        glBindTexture(GL_TEXTURE_2D_ARRAY,
-                      WideMelon::Enabled() ? WideOutputTex[frontbuf] : FPOutputTex[frontbuf]);
-        glPixelStorei(GL_PACK_ALIGNMENT, 1);
-        glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA, GL_UNSIGNED_BYTE, layers.data());
-
-        glPixelStorei(GL_PACK_ALIGNMENT, prevPackAlignment);
-        glBindTexture(GL_TEXTURE_2D_ARRAY, prevArrayBinding);
-        glActiveTexture(prevActiveTexture);
-
-        const size_t pixelsPerLayer = static_cast<size_t>(storageWidth) * storageHeight;
-        const int left = (storageWidth - width) / 2;
-        rgba.resize(static_cast<size_t>(width) * height);
-        for (int y = 0; y < height; y++)
-            std::copy_n(layers.data() + pixelsPerLayer * layer + (y + (storageHeight - height) / 2) * storageWidth + left,
-                        width, rgba.data() + y * width);
-
-        if (status)
-        {
-            *status = (layer == 0)
-                ? "Renderer top output after widescreen composition, with side padding cropped."
-                : "Renderer bottom output after widescreen composition, with side padding cropped.";
-
-            *status += "\nFinal output";
-            *status += (layer == 0) ? "\n  top source: " : "\n  bottom source: ";
-            *status += DescribeFinalScreenSource(layer);
-            *status += "\n  screen selector: ignored for final physical views";
-            *status += "\n  main display route: ";
-            *status += DescribeMainDisplayRoute();
-
-            auto* rendA = dynamic_cast<GLRenderer2D*>(Rend2D_A.get());
-            auto* rendB = dynamic_cast<GLRenderer2D*>(Rend2D_B.get());
-            if (rendA || rendB)
-            {
-                *status += "\n\nEngine states";
-                *status += "\n  A/main: ";
-                *status += rendA ? rendA->DescribeWholeSceneScaleState(context) : "unavailable";
-                *status += "\n  B/sub: ";
-                *status += rendB ? rendB->DescribeWholeSceneScaleState(context) : "unavailable";
-            }
-
-            *status += "\n\nLast display capture\n  ";
-            *status += DescribeLastDisplayCapture();
-        }
-        return true;
-    }
-
-    auto* rend2d = dynamic_cast<GLRenderer2D*>((screen == 0) ? Rend2D_A.get() : Rend2D_B.get());
-    if (!rend2d)
-    {
-        width = 0;
-        height = 0;
-        rgba.clear();
-        if (status)
-            *status = "The selected screen does not use the OpenGL 2D renderer.";
-        return false;
-    }
-
-    return rend2d->ReadWholeSceneDebugView(view, width, height, rgba, status, context);
-}
-
-bool GLRenderer::SetWholeScene2DDebugPoison(bool source3D,
-                                            bool native3DResolve,
-                                            bool native3DResolveAlpha,
-                                            std::string* status)
-{
-    auto* rendA = dynamic_cast<GLRenderer2D*>(Rend2D_A.get());
-    auto* rendB = dynamic_cast<GLRenderer2D*>(Rend2D_B.get());
-    if (!rendA && !rendB)
-    {
-        if (status)
-            *status = "The active OpenGL renderer does not provide whole-scene 2D debug poison controls.";
-        return false;
-    }
-
-    if (rendA)
-        rendA->SetWholeSceneDebugPoison(source3D, native3DResolve, native3DResolveAlpha);
-    if (rendB)
-        rendB->SetWholeSceneDebugPoison(source3D, native3DResolve, native3DResolveAlpha);
-
-    if (status)
-    {
-        *status = "Whole-scene 2D debug poison updated. Source 3D poison: ";
-        *status += source3D ? "on" : "off";
-        *status += ". Native 3D resolve poison: ";
-        *status += native3DResolve ? "on" : "off";
-        *status += ". Native 3D resolve alpha force: ";
-        *status += native3DResolveAlpha ? "on." : "off.";
-    }
-    return true;
-}
-
-bool GLRenderer::SetWholeScene2DDebugViewsActive(bool active,
-                                                 std::string* status)
-{
-    WholeSceneDebugViewsActive.store(active, std::memory_order_relaxed);
-
-    auto* rendA = dynamic_cast<GLRenderer2D*>(Rend2D_A.get());
-    auto* rendB = dynamic_cast<GLRenderer2D*>(Rend2D_B.get());
-    if (!rendA && !rendB)
-    {
-        if (status)
-            *status = "The active OpenGL renderer does not provide whole-scene 2D debug view controls.";
-        return false;
-    }
-
-    if (rendA)
-        rendA->SetWholeSceneDebugViewsActive(active);
-    if (rendB)
-        rendB->SetWholeSceneDebugViewsActive(active);
-
-    if (status)
-    {
-        *status = "Whole-scene 2D debug views ";
-        *status += active ? "enabled." : "disabled.";
-    }
-    return true;
-}
-
-void GLRenderer::AppendWholeSceneFrameTimingCSVHeader(std::string& header)
-{
-    auto add = [&header](const char* name)
-    {
-        if (!header.empty())
-            header += ",";
-        header += name;
-    };
-    auto addName = [&header](const std::string& name)
-    {
-        if (!header.empty())
-            header += ",";
-        header += name;
-    };
-    auto addPhase = [&header](const char* name)
-    {
-        if (!header.empty())
-            header += ",";
-        header += name;
-        header += "_us";
-        header += ",";
-        header += name;
-        header += "_max_us";
-        header += ",";
-        header += name;
-        header += "_count";
-    };
-
-    addPhase("phase_draw_scanline");
-    addPhase("phase_draw_sprites");
-    addPhase("phase_render_screen");
-    addPhase("phase_do_capture");
-    addPhase("phase_start_3d");
-    addPhase("phase_finish_3d");
-    addPhase("phase_restart_3d");
-    addPhase("phase_vblank");
-    addPhase("phase_vblank_end");
-    add("renderer_capture_cnt");
-    add("gpu_capture_cnt");
-    add("gpu_capture_enable");
-    add("last_capture_valid");
-    add("last_capture_cnt");
-    add("last_capture_ystart");
-    add("last_capture_yend");
-    add("last_capture_dst_width");
-    add("last_capture_dst_height");
-    add("last_capture_src_a");
-    add("last_capture_src_b");
-    add("last_capture_dst_block");
-    add("last_capture_dst_offset");
-    add("last_capture_cap_size");
-    add("last_capture_dst_mode");
-    add("last_capture_eva");
-    add("last_capture_evb");
-    add("last_capture_native_luma_valid");
-    add("capture_luma_probe_enabled");
-    add("capture_luma_probe_readbacks");
-    add("last_capture_native_luma_x1000");
-    add("last_capture_native_luma_dst_block");
-    add("capture256_valid_mask");
-    add("capture256_full_source_a_mask");
-    add("output_3d_serial");
-    add("output_3d_scene_hash");
-    add("capture_event_serial");
-    add("capture_event_source_3d_serial");
-    add("capture_event_source_3d_scene_hash");
-    add("capture_event_valid_mask");
-    add("capture_event_clean3d_mask");
-    add("capture_event_clean_2d_output_mask");
-    add("capture_event_background_product_mask");
-    add("capture_event_full_product_mask");
-    add("capture_event_source_kind");
-    add("capture_event_product_mask");
-    add("capture_event_reject_reason");
-    add("capture_event_dst_block");
-    add("capture_event_dst_offset");
-    add("capture_event_screen_swap");
-    add("capture_event_route_bottom");
-    add("capture_event_source_layer_enable");
-    add("capture_event_source_bitmap_mask");
-    add("capture_event_source_direct3d");
-    add("capture_event_source_obj");
-    add("capture_event_source_path");
-    add("capture_event_source_y_start");
-    add("capture_event_source_y_end");
-    add("capture_event_source_visible_bg_layers");
-    add("capture_event_source_bg_layer_types");
-    add("capture_event_source_full_whole_scene");
-    add("capture_event_source_direct3d_only_background");
-    add("capture_event_source_text_bg_shape_full_equivalent");
-    add("capture_event_source_text_bg_full_equivalent");
-    add("capture_event_source_obj_only_dirty_or_partial");
-    add("capture_event_source_presentation_hash");
-    add("capture_event_final_native_source");
-    add("capture_event_hybrid_product_suppressed");
-    add("final_disp_mode_a");
-    add("final_disp_mode_b");
-    add("final_screen_swap");
-    add("final_master_brightness_a");
-    add("final_master_brightness_b");
-    add("final_physical_presentation_brightness_mask");
-    add("final_physical_presentation_brightness_next_mask");
-    add("final_bright_mode_a");
-    add("final_bright_mode_b");
-    add("final_bright_factor_a");
-    add("final_bright_factor_b");
-    add("final_main_input_brightness_applied");
-    add("final_main_input_effect_owner");
-    add("final_main_input_effect_state");
-    add("final_main_input_tex");
-    add("final_sub_input_brightness_applied");
-    add("final_sub_input_effect_owner");
-    add("final_sub_input_effect_state");
-    add("final_sub_input_tex");
-    add("final_main_vram_bank");
-    add("final_aux0_vramcap");
-    add("final_aux_layer");
-    add("final_invalid_capture_reseed");
-    add("final_main_source");
-    add("final_top_source");
-    add("final_bottom_source");
-    add("final_vram_display_capture_bank");
-    add("final_vram_display_capture_offset");
-    add("final_vram_display_capture_match");
-    add("final_vram_display_capture_serial");
-    add("final_vram_display_capture_product_mask");
-    add("final_vram_display_capture_source_kind");
-    add("final_vram_display_capture_reject_reason");
-    add("final_vram_display_replacement_eligible");
-    add("final_vram_display_replacement_reject_reason");
-    add("final_vram_display_chosen_bank");
-    add("final_vram_display_chosen_serial");
-    add("final_vram_display_chosen_source_3d_serial");
-    add("final_vram_display_chosen_source_3d_scene_hash");
-    add("final_vram_display_chosen_source_presentation_hash");
-    add("final_vram_display_chosen_source_kind");
-    add("final_vram_display_chosen_product_mask");
-    add("final_vram_display_chosen_tex");
-    add("final_vram_display_chosen_epoch");
-    add("final_vram_display_render_time_bank");
-    add("final_vram_display_render_time_eligible");
-    add("final_vram_display_render_time_reject_reason");
-    add("final_vram_display_render_time_used_epoch");
-    add("final_vram_display_render_time_chosen_bank");
-    add("final_vram_display_render_time_chosen_serial");
-    add("final_vram_display_render_time_chosen_source_3d_serial");
-    add("final_vram_display_render_time_chosen_source_3d_scene_hash");
-    add("final_vram_display_render_time_chosen_source_presentation_hash");
-    add("final_vram_display_render_time_chosen_source_kind");
-    add("final_vram_display_render_time_chosen_product_mask");
-    add("final_vram_display_render_time_chosen_tex");
-    add("final_vram_display_render_time_event_valid");
-    add("final_vram_display_render_time_event_serial");
-    add("final_vram_display_render_time_event_dst_block");
-    add("final_vram_display_render_time_event_dst_offset");
-    add("final_vram_display_render_time_event_screen_swap");
-    add("final_vram_display_render_time_event_main_final_bottom");
-    add("final_vram_display_render_time_event_source_obj");
-    add("final_vram_display_render_time_event_source_full_whole_scene");
-    add("final_vram_display_render_time_event_source_kind");
-    add("final_vram_display_render_time_event_product_mask");
-    add("final_vram_display_render_time_event_reject_reason");
-    add("final_vram_display_render_time_event_full_tex");
-    add("final_vram_display_render_time_event_matches_native_capture");
-    add("final_vram_display_render_time_exact_event_route_matches");
-    add("final_vram_display_render_time_exact_event_product_available");
-    add("final_vram_display_render_time_exact_event_product_usable");
-    add("final_vram_display_epoch_valid");
-    add("final_vram_display_epoch_used");
-    add("final_vram_display_epoch_serial");
-    add("final_vram_display_epoch_source_3d_serial");
-    add("final_vram_display_epoch_source_3d_scene_hash");
-    add("final_vram_display_epoch_source_kind");
-    add("final_vram_display_epoch_product_mask");
-    add("final_vram_display_epoch_dirty_rows");
-    add("final_vram_display_epoch_dirty_y_start");
-    add("final_vram_display_epoch_dirty_y_end");
-    add("final_vram_display_epoch_invalidation_reason");
-    add("final_vram_display_epoch_invalidation_bank");
-    add("final_vram_display_epoch_invalidation_start");
-    add("final_vram_display_epoch_invalidation_len");
-    add("final_vram_display_epoch_invalidation_complete");
-    for (int bank = 0; bank < 4; bank++)
-    {
-        const std::string prefix = "capture_bank" + std::to_string(bank) + "_";
-        addName(prefix + "native_valid");
-        addName(prefix + "native_capture_cnt");
-        addName(prefix + "native_dst_block");
-        addName(prefix + "native_dst_offset");
-        addName(prefix + "native_cap_size");
-        addName(prefix + "native_dst_mode");
-        addName(prefix + "native_src_a");
-        addName(prefix + "native_src_b");
-        addName(prefix + "native_uses_src_b");
-        addName(prefix + "native_src_b_block");
-        addName(prefix + "native_src_b_offset");
-        addName(prefix + "native_src_b_tracked_layer");
-        addName(prefix + "native_src_b_same_dst");
-        addName(prefix + "native_final_native_source_a");
-        addName(prefix + "output256_valid");
-        addName(prefix + "event_valid");
-        addName(prefix + "event_serial");
-        addName(prefix + "event_source_3d_serial");
-        addName(prefix + "event_source_3d_scene_hash");
-        addName(prefix + "event_source_presentation_hash");
-        addName(prefix + "event_source_kind");
-        addName(prefix + "event_product_mask");
-        addName(prefix + "event_reject_reason");
-        addName(prefix + "event_dst_block");
-        addName(prefix + "event_dst_offset");
-        addName(prefix + "event_screen_swap");
-        addName(prefix + "event_main_final_bottom");
-        addName(prefix + "event_source_layer_enable");
-        addName(prefix + "event_source_bitmap_mask");
-        addName(prefix + "event_source_direct3d");
-        addName(prefix + "event_source_obj");
-        addName(prefix + "event_source_path");
-        addName(prefix + "event_source_y_start");
-        addName(prefix + "event_source_y_end");
-        addName(prefix + "event_source_visible_bg_layers");
-        addName(prefix + "event_source_bg_layer_types");
-        addName(prefix + "event_source_full_whole_scene");
-        addName(prefix + "event_source_direct3d_only_background");
-        addName(prefix + "event_source_text_bg_shape_full_equivalent");
-        addName(prefix + "event_source_text_bg_full_equivalent");
-        addName(prefix + "event_source_obj_only_dirty_or_partial");
-        addName(prefix + "full_tex_id");
-        addName(prefix + "background_tex_id");
-        addName(prefix + "epoch_valid");
-        addName(prefix + "epoch_serial");
-        addName(prefix + "epoch_source_3d_serial");
-        addName(prefix + "epoch_source_3d_scene_hash");
-        addName(prefix + "epoch_source_presentation_hash");
-        addName(prefix + "epoch_source_kind");
-        addName(prefix + "epoch_product_mask");
-        addName(prefix + "epoch_screen_swap");
-        addName(prefix + "epoch_main_final_bottom");
-        addName(prefix + "epoch_dirty_rows");
-        addName(prefix + "epoch_dirty_y_start");
-        addName(prefix + "epoch_dirty_y_end");
-        addName(prefix + "epoch_tex_id");
-    }
-    add("vram_write_count");
-    add("vram_write_changed_count");
-    add("vram_write_bank_mask");
-    add("vram_write_bytes");
-    add("vram_write_changed_bytes");
-    add("vram_display_write_bank");
-    add("vram_display_write_count");
-    add("vram_display_write_changed_count");
-    add("vram_display_write_bytes");
-    add("vram_display_write_changed_bytes");
-    add("vram_display_write_first_offset");
-    add("vram_display_write_last_end");
-    add("vram_display_write_dirty_y_start");
-    add("vram_display_write_dirty_y_end");
-    add("physical_final_postprocess_enabled");
-    add("physical_final_postprocess_applied");
-    add("physical_final_postprocess_reject_reason");
-    add("physical_final_native_rows");
-    add("physical_final_a_native_input_valid");
-    add("physical_final_b_native_input_valid");
-    add("physical_final_a_input_path");
-    add("physical_final_b_input_path");
-    add("final_capture_source_a_kind");
-    add("final_capture_source_a_native_sized");
-    add("final_capture_source_a_range_valid");
-    add("final_capture_source_a_used");
-    add("physical_history_unknown_target_count");
-    add("physical_history_mixed_target_count");
-    AppendWholeScenePhysicalPresentationCSVHeader(header, "physical_top");
-    AppendWholeScenePhysicalPresentationCSVHeader(header, "physical_bottom");
-}
-
-void GLRenderer::AppendWholeSceneFrameTimingCSVRow(std::string& row) const
-{
-    auto addInt = [&row](auto value)
-    {
-        if (!row.empty())
-        row += ",";
-        row += std::to_string(static_cast<int>(value));
-    };
-    auto addU64 = [&row](u64 value)
-    {
-        if (!row.empty())
-            row += ",";
-        row += std::to_string(value);
-    };
-    auto addPhase = [&row](const sPhaseTiming& phase)
-    {
-        if (!row.empty())
-            row += ",";
-        row += std::to_string(phase.TotalUS);
-        row += ",";
-        row += std::to_string(phase.MaxUS);
-        row += ",";
-        row += std::to_string(phase.Count);
-    };
-
-    addPhase(WholeSceneFrameTiming.DrawScanline);
-    addPhase(WholeSceneFrameTiming.DrawSprites);
-    addPhase(WholeSceneFrameTiming.RenderScreen);
-    addPhase(WholeSceneFrameTiming.DoCapture);
-    addPhase(WholeSceneFrameTiming.Start3D);
-    addPhase(WholeSceneFrameTiming.Finish3D);
-    addPhase(WholeSceneFrameTiming.Restart3D);
-    addPhase(WholeSceneFrameTiming.VBlank);
-    addPhase(WholeSceneFrameTiming.VBlankEnd);
-    addInt(CaptureCnt);
-    addInt(GPU.CaptureCnt);
-    addInt(GPU.CaptureEnable);
-    addInt(LastDisplayCaptureDebug.Valid);
-    addInt(LastDisplayCaptureDebug.CaptureCnt);
-    addInt(LastDisplayCaptureDebug.YStart);
-    addInt(LastDisplayCaptureDebug.YEnd);
-    addInt(LastDisplayCaptureDebug.DstWidth);
-    addInt(LastDisplayCaptureDebug.DstHeight);
-    addInt(LastDisplayCaptureDebug.SrcA);
-    addInt(LastDisplayCaptureDebug.SrcB);
-    addInt(LastDisplayCaptureDebug.DstBlock);
-    addInt(LastDisplayCaptureDebug.DstOffset);
-    addInt(LastDisplayCaptureDebug.CapSize);
-    addInt(LastDisplayCaptureDebug.DstMode);
-    addInt(LastDisplayCaptureDebug.EVA);
-    addInt(LastDisplayCaptureDebug.EVB);
-    addInt(LastCaptureNativeLumaDebug.Valid);
-    addInt(CaptureLumaProbeEnabled);
-    addU64(CaptureLumaProbeReadbacks);
-    addInt(LastCaptureNativeLumaDebug.LumaX1000);
-    addInt(LastCaptureNativeLumaDebug.DstBlock);
-    addInt(DisplayCapture256ValidMask());
-    addInt(DisplayCapture256FullSourceAMask());
-    addU64(Output3DSerial);
-    addU64(Output3DSceneHash);
-    addU64(LastHighResDisplayCaptureEvent.Serial);
-    addU64(LastHighResDisplayCaptureEvent.Source3DSerial);
-    addU64(LastHighResDisplayCaptureEvent.Source3DSceneHash);
-    addInt(HighResDisplayCapture256ValidMask());
-    addInt(HighResDisplayCapture256SourceKindMask(HighResCaptureSourceKind::CleanOutput3D));
-    addInt(HighResDisplayCapture256SourceKindMask(HighResCaptureSourceKind::CleanEngineA2DOutput));
-    addInt(HighResDisplayCapture256ProductMask(HighResCaptureProductBackground3DUnderlay));
-    addInt(HighResDisplayCapture256ProductMask(HighResCaptureProductFullEquivalent));
-    addInt(LastHighResDisplayCaptureEvent.SourceKind);
-    addInt(LastHighResDisplayCaptureEvent.ProductMask);
-    addInt(LastHighResDisplayCaptureEvent.RejectReason);
-    addInt(LastHighResDisplayCaptureEvent.DstBlock);
-    addInt(LastHighResDisplayCaptureEvent.DstOffset);
-    addInt(LastHighResDisplayCaptureEvent.ScreenSwap);
-    addInt(LastHighResDisplayCaptureEvent.MainEngineFinalBottom);
-    addInt(LastHighResDisplayCaptureEvent.SourceLayerEnable);
-    addInt(LastHighResDisplayCaptureEvent.SourceVisibleBitmapMask);
-    addInt(LastHighResDisplayCaptureEvent.SourceDirect3DVisible);
-    addInt(LastHighResDisplayCaptureEvent.SourceOBJVisible);
-    addInt(LastHighResDisplayCaptureEvent.SourceWholeScenePath);
-    addInt(LastHighResDisplayCaptureEvent.SourceWholeSceneYStart);
-    addInt(LastHighResDisplayCaptureEvent.SourceWholeSceneYEnd);
-    addInt(LastHighResDisplayCaptureEvent.SourceVisibleBGLayers);
-    addInt(LastHighResDisplayCaptureEvent.SourceBGLayerTypes);
-    addInt(LastHighResDisplayCaptureEvent.SourceRenderedFullWholeScene);
-    addInt(LastHighResDisplayCaptureEvent.SourceDirect3DOnlyBackground);
-    addInt(LastHighResDisplayCaptureEvent.SourceTextBGShapeFullEquivalent);
-    addInt(LastHighResDisplayCaptureEvent.SourceTextBGFullEquivalent);
-    addInt(LastHighResDisplayCaptureEvent.SourceOBJOnlyDirtyOrPartial);
-    addU64(LastHighResDisplayCaptureEvent.SourcePresentationHash);
-    addInt(LastDisplayCaptureDebug.FinalNativeSourceA);
-    addInt(LastHighResDisplayCaptureEvent.RejectReason ==
-           HighResCaptureRejectReason::FinalNativePostprocessSource);
-
-    const int finalDispModeA = (DispCntA >> 16) & 0x3;
-    const int finalDispModeB = (DispCntB >> 16) & 0x1;
-    const int finalScreenSwap = FinalPassConfig.uScreenSwap[0] ? 1 : 0;
-    const int finalMainVRAMBank = finalDispModeA == 2 ? static_cast<int>((DispCntA >> 18) & 0x3) : -1;
-    const int finalAuxLayer =
-        (finalDispModeA == 2 && Aux0VRAMCap != -1) ? (Aux0VRAMCap >> 2) :
-        (finalDispModeA == 3) ? 1 :
-        (finalDispModeA == 2) ? 0 : -1;
-
-    // Final VRAM-display replacement reject reasons:
-    // 0 eligible, 1 not main VRAM display, 2 no tracked capture source,
-    // 3 invalid tracked bank, 4 no matching full-display event,
-    // 5 capture event itself rejected, 6 missing full-equivalent product,
-    // 7 unsupported product source kind, 8 mixed/OBJ full-frame capture,
-    // 9 no valid main VRAM display epoch, 10 full native dirty-row coverage,
-    // 11 guaranteed full-screen black brightness endpoint.
-    int finalVRAMDisplayCaptureBank = -1;
-    int finalVRAMDisplayCaptureOffset = -1;
-    int finalVRAMDisplayCaptureMatch = 0;
-    u64 finalVRAMDisplayCaptureSerial = 0;
-    u32 finalVRAMDisplayCaptureProductMask = 0;
-    u32 finalVRAMDisplayCaptureSourceKind = static_cast<u32>(HighResCaptureSourceKind::None);
-    u32 finalVRAMDisplayCaptureRejectReason = static_cast<u32>(HighResCaptureRejectReason::None);
-    int finalVRAMDisplayReplacementEligible = 0;
-    int finalVRAMDisplayReplacementRejectReason = 0;
-    int finalVRAMDisplayChosenBank = -1;
-    u64 finalVRAMDisplayChosenSerial = 0;
-    u64 finalVRAMDisplayChosenSource3DSerial = 0;
-    u32 finalVRAMDisplayChosenSource3DSceneHash = 0;
-    u32 finalVRAMDisplayChosenSourcePresentationHash = 0;
-    u32 finalVRAMDisplayChosenSourceKind = static_cast<u32>(HighResCaptureSourceKind::None);
-    u32 finalVRAMDisplayChosenProductMask = 0;
-    int finalVRAMDisplayChosenTex = 0;
-    int finalVRAMDisplayChosenEpoch = 0;
-    int finalVRAMDisplayEpochValid = 0;
-    int finalVRAMDisplayEpochUsed = 0;
-    u64 finalVRAMDisplayEpochSerial = 0;
-    u64 finalVRAMDisplayEpochSource3DSerial = 0;
-    u32 finalVRAMDisplayEpochSource3DSceneHash = 0;
-    u32 finalVRAMDisplayEpochSourceKind = static_cast<u32>(HighResCaptureSourceKind::None);
-    u32 finalVRAMDisplayEpochProductMask = 0;
-    int finalVRAMDisplayEpochDirtyRows = 0;
-    int finalVRAMDisplayEpochDirtyYStart = -1;
-    int finalVRAMDisplayEpochDirtyYEnd = -1;
-    bool finalVRAMDisplayUsedEpoch = false;
-
-    if (finalMainVRAMBank >= 0 && finalMainVRAMBank < 4)
-    {
-        const auto& epoch = MainVRAMDisplayEpoch[finalMainVRAMBank];
-        finalVRAMDisplayEpochValid = epoch.Valid ? 1 : 0;
-        finalVRAMDisplayEpochSerial = epoch.Serial;
-        finalVRAMDisplayEpochSource3DSerial = epoch.Source3DSerial;
-        finalVRAMDisplayEpochSource3DSceneHash = epoch.Source3DSceneHash;
-        finalVRAMDisplayEpochSourceKind = static_cast<u32>(epoch.SourceKind);
-        finalVRAMDisplayEpochProductMask = epoch.ProductMask;
-        finalVRAMDisplayEpochDirtyRows = epoch.HasDirtyRows ? 1 : 0;
-        finalVRAMDisplayEpochDirtyYStart = epoch.HasDirtyRows ? static_cast<int>(epoch.DirtyYStart) : -1;
-        finalVRAMDisplayEpochDirtyYEnd = epoch.HasDirtyRows ? static_cast<int>(epoch.DirtyYEnd) : -1;
-    }
-
-    const bool finalVRAMDisplayPersistentReplacement =
-        finalDispModeA == 2 &&
-        finalMainVRAMBank >= 0 &&
-        CanUseMainVRAMDisplayHighResCaptureReplacement(static_cast<u32>(finalMainVRAMBank),
-                                                       nullptr,
-                                                       &finalVRAMDisplayReplacementRejectReason,
-                                                       &finalVRAMDisplayUsedEpoch);
-    if (finalDispModeA != 2)
-    {
-        finalVRAMDisplayReplacementRejectReason = 1;
-    }
-    else
-    {
-        finalVRAMDisplayCaptureBank =
-            Aux0VRAMCap != -1 ? (Aux0VRAMCap >> 2) : finalMainVRAMBank;
-        finalVRAMDisplayCaptureOffset =
-            Aux0VRAMCap != -1 ? (Aux0VRAMCap & 0x3) : 0;
-
-        if (finalVRAMDisplayCaptureBank < 0 || finalVRAMDisplayCaptureBank >= 4)
-        {
-            finalVRAMDisplayReplacementRejectReason = 3;
-        }
-        else
-        {
-            const auto& event = HighResDisplayCapture256Event[finalVRAMDisplayCaptureBank];
-            finalVRAMDisplayCaptureSerial = event.Serial;
-            finalVRAMDisplayCaptureProductMask = event.ProductMask;
-            finalVRAMDisplayCaptureSourceKind = static_cast<u32>(event.SourceKind);
-            finalVRAMDisplayCaptureRejectReason = static_cast<u32>(event.RejectReason);
-            finalVRAMDisplayCaptureMatch =
-                IsFullDisplayHighResCaptureExactReplacementRecord(event, static_cast<u32>(finalVRAMDisplayCaptureBank)) &&
-                event.DstOffset == static_cast<u32>(finalVRAMDisplayCaptureOffset);
-
-            if (finalVRAMDisplayPersistentReplacement)
-            {
-                finalVRAMDisplayReplacementEligible = 1;
-                finalVRAMDisplayEpochUsed = finalVRAMDisplayUsedEpoch ? 1 : 0;
-                finalVRAMDisplayReplacementRejectReason = 0;
-
-                if (finalVRAMDisplayUsedEpoch &&
-                    finalMainVRAMBank >= 0 &&
-                    finalMainVRAMBank < 4)
-                {
-                    const auto& chosen = MainVRAMDisplayEpoch[finalMainVRAMBank];
-                    finalVRAMDisplayChosenBank = finalMainVRAMBank;
-                    finalVRAMDisplayChosenSerial = chosen.Serial;
-                    finalVRAMDisplayChosenSource3DSerial = chosen.Source3DSerial;
-                    finalVRAMDisplayChosenSource3DSceneHash = chosen.Source3DSceneHash;
-                    finalVRAMDisplayChosenSourcePresentationHash = chosen.SourcePresentationHash;
-                    finalVRAMDisplayChosenSourceKind = static_cast<u32>(chosen.SourceKind);
-                    finalVRAMDisplayChosenProductMask = chosen.ProductMask;
-                    finalVRAMDisplayChosenTex = static_cast<int>(MainVRAMDisplayEpochTex[finalMainVRAMBank]);
-                    finalVRAMDisplayChosenEpoch = 1;
-                }
-                else
-                {
-                    finalVRAMDisplayChosenBank = finalVRAMDisplayCaptureBank;
-                    finalVRAMDisplayChosenSerial = event.Serial;
-                    finalVRAMDisplayChosenSource3DSerial = event.Source3DSerial;
-                    finalVRAMDisplayChosenSource3DSceneHash = event.Source3DSceneHash;
-                    finalVRAMDisplayChosenSourcePresentationHash = event.SourcePresentationHash;
-                    finalVRAMDisplayChosenSourceKind = static_cast<u32>(event.SourceKind);
-                    finalVRAMDisplayChosenProductMask = event.ProductMask;
-                    finalVRAMDisplayChosenTex =
-                        static_cast<int>(HighResDisplayCaptureFullTex[finalVRAMDisplayCaptureBank]);
-                }
-            }
-        }
-    }
-
-    // Source kind values: 0 disabled/white, 1 A output, 2 B output,
-    // 3 A VRAM tracked capture, 4 A VRAM raw aux copy, 5 A display FIFO,
-    // 6 A output used to reseed an invalid tracked feedback capture.
-    const int finalMainSource =
-        FinalPassInvalidCaptureReseed ? 6 :
-        (finalDispModeA == 0) ? 0 :
-        (finalDispModeA == 1) ? 1 :
-        (finalDispModeA == 2 && (Aux0VRAMCap != -1 || finalVRAMDisplayReplacementEligible)) ? 3 :
-        (finalDispModeA == 2) ? 4 :
-        (finalDispModeA == 3) ? 5 : -1;
-    const int finalSubSource = finalDispModeB == 0 ? 0 : 2;
-    const int finalTopSource = finalScreenSwap ? finalMainSource : finalSubSource;
-    const int finalBottomSource = finalScreenSwap ? finalSubSource : finalMainSource;
-    const auto* rendA = dynamic_cast<const GLRenderer2D*>(Rend2D_A.get());
-    const auto* rendB = dynamic_cast<const GLRenderer2D*>(Rend2D_B.get());
-    const u32 physicalPresentationBrightnessMask =
-        (rendA && rendA->WholeScenePhysicalPresentationBrightnessActive ? 1u : 0u) |
-        (rendB && rendB->WholeScenePhysicalPresentationBrightnessActive ? 2u : 0u);
-    const u32 physicalPresentationBrightnessNextMask =
-        (rendA && rendA->WholeScenePhysicalPresentationBrightnessNextActive ? 1u : 0u) |
-        (rendB && rendB->WholeScenePhysicalPresentationBrightnessNextActive ? 2u : 0u);
-
-    addInt(finalDispModeA);
-    addInt(finalDispModeB);
-    addInt(finalScreenSwap);
-    addInt(MasterBrightnessA);
-    addInt(MasterBrightnessB);
-    addInt(physicalPresentationBrightnessMask);
-    addInt(physicalPresentationBrightnessNextMask);
-    addInt(FinalPassConfig.uBrightModeA);
-    addInt(FinalPassConfig.uBrightModeB);
-    addInt(FinalPassConfig.uBrightFactorA);
-    addInt(FinalPassConfig.uBrightFactorB);
-    addInt(rendA ? rendA->WholeSceneTrace.OutputPresentationMasterBrightnessApplied : 0);
-    addInt(rendA ? rendA->WholeSceneTrace.OutputPresentationEffectOwner : 0);
-    addInt(rendA ? rendA->WholeSceneTrace.OutputPresentationEffectState : 0);
-    addInt(rendA ? rendA->WholeSceneTrace.OutputPresentationTex : 0);
-    addInt(rendB ? rendB->WholeSceneTrace.OutputPresentationMasterBrightnessApplied : 0);
-    addInt(rendB ? rendB->WholeSceneTrace.OutputPresentationEffectOwner : 0);
-    addInt(rendB ? rendB->WholeSceneTrace.OutputPresentationEffectState : 0);
-    addInt(rendB ? rendB->WholeSceneTrace.OutputPresentationTex : 0);
-    addInt(finalMainVRAMBank);
-    addInt(Aux0VRAMCap);
-    addInt(finalAuxLayer);
-    addInt(FinalPassInvalidCaptureReseed);
-    addInt(finalMainSource);
-    addInt(finalTopSource);
-    addInt(finalBottomSource);
-    addInt(finalVRAMDisplayCaptureBank);
-    addInt(finalVRAMDisplayCaptureOffset);
-    addInt(finalVRAMDisplayCaptureMatch);
-    addU64(finalVRAMDisplayCaptureSerial);
-    addInt(finalVRAMDisplayCaptureProductMask);
-    addInt(finalVRAMDisplayCaptureSourceKind);
-    addInt(finalVRAMDisplayCaptureRejectReason);
-    addInt(finalVRAMDisplayReplacementEligible);
-    addInt(finalVRAMDisplayReplacementRejectReason);
-    addInt(finalVRAMDisplayChosenBank);
-    addU64(finalVRAMDisplayChosenSerial);
-    addU64(finalVRAMDisplayChosenSource3DSerial);
-    addU64(finalVRAMDisplayChosenSource3DSceneHash);
-    addU64(finalVRAMDisplayChosenSourcePresentationHash);
-    addInt(finalVRAMDisplayChosenSourceKind);
-    addInt(finalVRAMDisplayChosenProductMask);
-    addInt(finalVRAMDisplayChosenTex);
-    addInt(finalVRAMDisplayChosenEpoch);
-    addInt(FinalVRAMDisplayRenderTrace.DisplayBank);
-    addInt(FinalVRAMDisplayRenderTrace.ReplacementEligible);
-    addInt(FinalVRAMDisplayRenderTrace.RejectReason);
-    addInt(FinalVRAMDisplayRenderTrace.UsedEpoch);
-    addInt(FinalVRAMDisplayRenderTrace.ChosenBank);
-    addU64(FinalVRAMDisplayRenderTrace.ChosenSerial);
-    addU64(FinalVRAMDisplayRenderTrace.ChosenSource3DSerial);
-    addU64(FinalVRAMDisplayRenderTrace.ChosenSource3DSceneHash);
-    addU64(FinalVRAMDisplayRenderTrace.ChosenSourcePresentationHash);
-    addInt(FinalVRAMDisplayRenderTrace.ChosenSourceKind);
-    addInt(FinalVRAMDisplayRenderTrace.ChosenProductMask);
-    addInt(FinalVRAMDisplayRenderTrace.ChosenTex);
-    addInt(FinalVRAMDisplayRenderTrace.EventValid);
-    addU64(FinalVRAMDisplayRenderTrace.EventSerial);
-    addInt(FinalVRAMDisplayRenderTrace.EventDstBlock);
-    addInt(FinalVRAMDisplayRenderTrace.EventDstOffset);
-    addInt(FinalVRAMDisplayRenderTrace.EventScreenSwap);
-    addInt(FinalVRAMDisplayRenderTrace.EventMainFinalBottom);
-    addInt(FinalVRAMDisplayRenderTrace.EventSourceOBJ);
-    addInt(FinalVRAMDisplayRenderTrace.EventSourceRenderedFullWholeScene);
-    addInt(FinalVRAMDisplayRenderTrace.EventSourceKind);
-    addInt(FinalVRAMDisplayRenderTrace.EventProductMask);
-    addInt(FinalVRAMDisplayRenderTrace.EventRejectReason);
-    addInt(FinalVRAMDisplayRenderTrace.EventFullTex);
-    addInt(FinalVRAMDisplayRenderTrace.EventMatchesNativeCapture);
-    addInt(FinalVRAMDisplayRenderTrace.ExactEventRouteMatches);
-    addInt(FinalVRAMDisplayRenderTrace.ExactEventProductAvailable);
-    addInt(FinalVRAMDisplayRenderTrace.ExactEventProductUsable);
-    addInt(finalVRAMDisplayEpochValid);
-    addInt(finalVRAMDisplayEpochUsed);
-    addU64(finalVRAMDisplayEpochSerial);
-    addU64(finalVRAMDisplayEpochSource3DSerial);
-    addU64(finalVRAMDisplayEpochSource3DSceneHash);
-    addInt(finalVRAMDisplayEpochSourceKind);
-    addInt(finalVRAMDisplayEpochProductMask);
-    addInt(finalVRAMDisplayEpochDirtyRows);
-    addInt(finalVRAMDisplayEpochDirtyYStart);
-    addInt(finalVRAMDisplayEpochDirtyYEnd);
-    addInt(MainVRAMDisplayEpochInvalidationDebug.Reason);
-    addInt(MainVRAMDisplayEpochInvalidationDebug.Bank);
-    addInt(MainVRAMDisplayEpochInvalidationDebug.Start);
-    addInt(MainVRAMDisplayEpochInvalidationDebug.Len);
-    addInt(MainVRAMDisplayEpochInvalidationDebug.Complete);
-
-    for (int bank = 0; bank < 4; bank++)
-    {
-        const auto& native = LastDisplayCapture256Debug[bank];
-        const auto& event = HighResDisplayCapture256Event[bank];
-        const auto& epoch = MainVRAMDisplayEpoch[bank];
-
-        addInt(native.Valid);
-        addInt(native.CaptureCnt);
-        addInt(native.DstBlock);
-        addInt(native.DstOffset);
-        addInt(native.CapSize);
-        addInt(native.DstMode);
-        addInt(native.SrcA);
-        addInt(native.SrcB);
-        addInt(native.UsesSrcB);
-        addInt(native.SrcBBlock);
-        addInt(native.SrcBOffset);
-        addInt(native.SrcBTrackedLayer);
-        addInt(native.SrcBSameDstBank);
-        addInt(native.FinalNativeSourceA);
-        addInt(CaptureOutput256Valid[bank]);
-        addInt(event.Valid);
-        addU64(event.Serial);
-        addU64(event.Source3DSerial);
-        addU64(event.Source3DSceneHash);
-        addU64(event.SourcePresentationHash);
-        addInt(event.SourceKind);
-        addInt(event.ProductMask);
-        addInt(event.RejectReason);
-        addInt(event.DstBlock);
-        addInt(event.DstOffset);
-        addInt(event.ScreenSwap);
-        addInt(event.MainEngineFinalBottom);
-        addInt(event.SourceLayerEnable);
-        addInt(event.SourceVisibleBitmapMask);
-        addInt(event.SourceDirect3DVisible);
-        addInt(event.SourceOBJVisible);
-        addInt(event.SourceWholeScenePath);
-        addInt(event.SourceWholeSceneYStart);
-        addInt(event.SourceWholeSceneYEnd);
-        addInt(event.SourceVisibleBGLayers);
-        addInt(event.SourceBGLayerTypes);
-        addInt(event.SourceRenderedFullWholeScene);
-        addInt(event.SourceDirect3DOnlyBackground);
-        addInt(event.SourceTextBGShapeFullEquivalent);
-        addInt(event.SourceTextBGFullEquivalent);
-        addInt(event.SourceOBJOnlyDirtyOrPartial);
-        addInt(HighResDisplayCaptureFullTex[bank]);
-        addInt(HighResDisplayCaptureBackgroundTex[bank]);
-        addInt(epoch.Valid);
-        addU64(epoch.Serial);
-        addU64(epoch.Source3DSerial);
-        addU64(epoch.Source3DSceneHash);
-        addU64(epoch.SourcePresentationHash);
-        addInt(epoch.SourceKind);
-        addInt(epoch.ProductMask);
-        addInt(epoch.ScreenSwap);
-        addInt(epoch.MainEngineFinalBottom);
-        addInt(epoch.HasDirtyRows);
-        addInt(epoch.HasDirtyRows ? static_cast<int>(epoch.DirtyYStart) : -1);
-        addInt(epoch.HasDirtyRows ? static_cast<int>(epoch.DirtyYEnd) : -1);
-        addInt(MainVRAMDisplayEpochTex[bank]);
-    }
-
-    const int vramDisplayWriteBank =
-        VRAMDisplayWriteDebug.DisplayBank == 0xFFFFFFFFu
-            ? -1
-            : static_cast<int>(VRAMDisplayWriteDebug.DisplayBank);
-    const int vramDisplayWriteFirstOffset =
-        VRAMDisplayWriteDebug.DisplayFirstOffset == 0xFFFFFFFFu
-            ? -1
-            : static_cast<int>(VRAMDisplayWriteDebug.DisplayFirstOffset);
-    const int vramDisplayWriteLastEnd =
-        VRAMDisplayWriteDebug.DisplayWriteCount == 0
-            ? -1
-            : static_cast<int>(VRAMDisplayWriteDebug.DisplayLastEnd);
-    const int vramDisplayWriteDirtyYStart =
-        VRAMDisplayWriteDebug.DisplayDirtyYStart < VRAMDisplayWriteDebug.DisplayDirtyYEnd
-            ? static_cast<int>(VRAMDisplayWriteDebug.DisplayDirtyYStart)
-            : -1;
-    const int vramDisplayWriteDirtyYEnd =
-        VRAMDisplayWriteDebug.DisplayDirtyYStart < VRAMDisplayWriteDebug.DisplayDirtyYEnd
-            ? static_cast<int>(VRAMDisplayWriteDebug.DisplayDirtyYEnd)
-            : -1;
-    addInt(VRAMDisplayWriteDebug.WriteCount);
-    addInt(VRAMDisplayWriteDebug.ChangedWriteCount);
-    addInt(VRAMDisplayWriteDebug.BankMask);
-    addU64(VRAMDisplayWriteDebug.WriteBytes);
-    addU64(VRAMDisplayWriteDebug.ChangedWriteBytes);
-    addInt(vramDisplayWriteBank);
-    addInt(VRAMDisplayWriteDebug.DisplayWriteCount);
-    addInt(VRAMDisplayWriteDebug.DisplayChangedWriteCount);
-    addU64(VRAMDisplayWriteDebug.DisplayWriteBytes);
-    addU64(VRAMDisplayWriteDebug.DisplayChangedWriteBytes);
-    addInt(vramDisplayWriteFirstOffset);
-    addInt(vramDisplayWriteLastEnd);
-    addInt(vramDisplayWriteDirtyYStart);
-    addInt(vramDisplayWriteDirtyYEnd);
-
-    addInt(PhysicalFinalUpscale);
-    addInt(PhysicalFinalPostprocessApplied);
-    addInt(PhysicalFinalPostprocessRejectReason);
-    addInt(PhysicalFinalNativeValidRows);
-    addInt(PhysicalFinalNativeInputValid[0]);
-    addInt(PhysicalFinalNativeInputValid[1]);
-    addInt(PhysicalFinalNativeInputPath[0]);
-    addInt(PhysicalFinalNativeInputPath[1]);
-    addInt(FinalCaptureSourceDebug.SourceAKind);
-    addInt(FinalCaptureSourceDebug.SourceANativeSized);
-    addInt(FinalCaptureSourceDebug.SourceARangeValid);
-    addInt(FinalCaptureSourceDebug.SourceAUsed);
-    addU64(PhysicalPresentationLedger.UnknownTargetCount);
-    addU64(PhysicalPresentationLedger.MixedTargetCount);
-    AppendWholeScenePhysicalPresentationCSVRow(row,
-                                               PhysicalPresentationLedger.Top);
-    AppendWholeScenePhysicalPresentationCSVRow(row,
-                                               PhysicalPresentationLedger.Bottom);
-}
-
-bool GLRenderer::ReadWholeScene2DTimingCSV(std::string& header,
-                                           std::string& row)
-{
-    auto* rendA = dynamic_cast<GLRenderer2D*>(Rend2D_A.get());
-    auto* rendB = dynamic_cast<GLRenderer2D*>(Rend2D_B.get());
-    if (!rendA && !rendB)
-    {
-        header.clear();
-        row.clear();
-        return false;
-    }
-
-    header.clear();
-    row.clear();
-    AppendWholeSceneFrameTimingCSVHeader(header);
-    AppendWholeSceneFrameTimingCSVRow(row);
-
-    if (auto* rend3d = dynamic_cast<GLRenderer3D*>(Rend3D.get()))
-    {
-        rend3d->AppendRenderFrameTimingCSVHeader(header, "gl3d");
-        rend3d->AppendRenderFrameTimingCSVRow(row);
-    }
-
-    if (rendA)
-    {
-        rendA->AppendWholeSceneTimingCSVHeader(header, "a");
-        rendA->AppendWholeSceneTimingCSVRow(row);
-    }
-    if (rendB)
-    {
-        rendB->AppendWholeSceneTimingCSVHeader(header, "b");
-        rendB->AppendWholeSceneTimingCSVRow(row);
-    }
-
-    return true;
-}
-
-bool GLRenderer::ReadTextureScalingDebugStats(TextureScalingDebugStats& stats,
-                                              std::string* status)
-{
-    if (auto* rend3d = dynamic_cast<GLRenderer3D*>(Rend3D.get()))
-        return rend3d->GetTextureScalingDebugStats(stats, status);
-    if (auto* rend3d = dynamic_cast<ComputeRenderer3D*>(Rend3D.get()))
-        return rend3d->GetTextureScalingDebugStats(stats, status);
-
-    stats = {};
-    if (status)
-        *status = "The selected renderer does not provide 3D texture scaling diagnostics.";
-    return false;
-}
-
-bool GLRenderer::ResetTextureScalingDebugStats(std::string* status)
-{
-    if (auto* rend3d = dynamic_cast<GLRenderer3D*>(Rend3D.get()))
-        return rend3d->ResetTextureScalingDebugStats(status);
-    if (auto* rend3d = dynamic_cast<ComputeRenderer3D*>(Rend3D.get()))
-        return rend3d->ResetTextureScalingDebugStats(status);
-
-    if (status)
-        *status = "The selected renderer does not provide 3D texture scaling diagnostics.";
-    return false;
-}
-
-bool GLRenderer::ReadTextureScalingDebugLastMiss(TextureScalingDebugLastMiss& miss,
-                                                 std::string* status)
-{
-    if (auto* rend3d = dynamic_cast<GLRenderer3D*>(Rend3D.get()))
-        return rend3d->GetTextureScalingDebugLastMiss(miss, status);
-    if (auto* rend3d = dynamic_cast<ComputeRenderer3D*>(Rend3D.get()))
-        return rend3d->GetTextureScalingDebugLastMiss(miss, status);
-
-    miss = {};
-    if (status)
-        *status = "The selected renderer does not provide 3D texture scaling last-miss data.";
-    return false;
-}
-
-bool GLRenderer::SetTextureScalingDebugCaptureEnabled(bool enabled,
-                                                      std::string* status)
-{
-    if (auto* rend3d = dynamic_cast<GLRenderer3D*>(Rend3D.get()))
-        return rend3d->SetTextureScalingDebugCaptureEnabled(enabled, status);
-    if (auto* rend3d = dynamic_cast<ComputeRenderer3D*>(Rend3D.get()))
-        return rend3d->SetTextureScalingDebugCaptureEnabled(enabled, status);
-
-    if (status)
-        *status = "The selected renderer does not provide 3D texture scaling miss capture control.";
-    return false;
-}
-
-bool GLRenderer::ReadTextureScalingDebugFrameTextures(TextureScalingDebugFrameTextures& frame,
-                                                      std::string* status)
-{
-    if (auto* rend3d = dynamic_cast<GLRenderer3D*>(Rend3D.get()))
-        return rend3d->GetTextureScalingDebugFrameTextures(frame, status);
-    if (auto* rend3d = dynamic_cast<ComputeRenderer3D*>(Rend3D.get()))
-        return rend3d->GetTextureScalingDebugFrameTextures(frame, status);
-
-    frame = {};
-    if (status)
-        *status = "The selected renderer does not provide 3D texture frame browsing.";
-    return false;
-}
-
-bool GLRenderer::SetTextureScalingDebugFrameCaptureEnabled(bool enabled,
-                                                           std::string* status)
-{
-    if (auto* rend3d = dynamic_cast<GLRenderer3D*>(Rend3D.get()))
-        return rend3d->SetTextureScalingDebugFrameCaptureEnabled(enabled, status);
-    if (auto* rend3d = dynamic_cast<ComputeRenderer3D*>(Rend3D.get()))
-        return rend3d->SetTextureScalingDebugFrameCaptureEnabled(enabled, status);
-
-    if (status)
-        *status = "The selected renderer does not provide 3D texture frame capture control.";
-    return false;
-}
-
-
 bool GLRenderer::NeedsShaderCompile()
 {
     return Rend3D->NeedsShaderCompile();
@@ -7008,7 +4546,12 @@ bool GLRenderer::NeedsShaderCompile()
 
 void GLRenderer::ShaderCompileStep(int& current, int& count)
 {
-    return Rend3D->ShaderCompileStep(current, count);
+    Rend3D->ShaderCompileStep(current, count);
+    if (RestoreRasterAfterCompile && !NeedsShaderCompile())
+    {
+        RestoreRasterAfterCompile = false;
+        Start3DRendering();
+    }
 }
 
 }

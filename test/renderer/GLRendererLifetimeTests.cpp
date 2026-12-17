@@ -3,6 +3,8 @@
 
 #include "frontend/glad/glad.h"
 #include <QOffscreenSurface>
+#include <QScopedValueRollback>
+#include <QTemporaryDir>
 #include <QOpenGLContext>
 #include <QSurfaceFormat>
 #include <array>
@@ -14,10 +16,18 @@
 #include <stdexcept>
 #include <string>
 #include "NDS.h"
+#include "Savestate.h"
+#include "GPU_ColorOp.h"
+#include "LocalizedOBJPresentation.h"
+#include "WindowedAffineEdge.h"
+#include "TextBGScanline.h"
 #include "GPU_OpenGL.h"
+#include "OpenGLProgramBatch.h"
 #include "GPU_Soft.h"
 #include "WideMelon.h"
 #include "WideCaptureLayout.h"
+
+extern QString emuDirectory;
 
 namespace
 {
@@ -42,7 +52,7 @@ struct Names
     }
 };
 Names Textures{"texture"}, Buffers{"buffer"}, Framebuffers{"framebuffer"},
-      VertexArrays{"vertex array"}, Samplers{"sampler"}, Programs{"program"}, Shaders{"shader"};
+      VertexArrays{"vertex array"}, Samplers{"sampler"}, Queries{"query"}, Programs{"program"}, Shaders{"shader"};
 
 #define TRACK_ARRAY(Suffix, State) \
     auto RealGen##Suffix = glad_glGen##Suffix; \
@@ -56,6 +66,7 @@ TRACK_ARRAY(Buffers, Buffers)
 TRACK_ARRAY(Framebuffers, Framebuffers)
 TRACK_ARRAY(VertexArrays, VertexArrays)
 TRACK_ARRAY(Samplers, Samplers)
+TRACK_ARRAY(Queries, Queries)
 #undef TRACK_ARRAY
 
 auto RealCreateShader = glad_glCreateShader;
@@ -72,6 +83,16 @@ void APIENTRY DrawArrays(GLenum mode, GLint first, GLsizei count)
 {
     ++DrawArraysCalls;
     RealDrawArrays(mode, first, count);
+}
+
+auto RealReadPixels = glad_glReadPixels;
+size_t CaptureReadbacks = 0;
+void APIENTRY ReadPixels(GLint x, GLint y, GLsizei width, GLsizei height,
+                         GLenum format, GLenum type, void* pixels)
+{
+    if (type == GL_UNSIGNED_SHORT_1_5_5_5_REV)
+        ++CaptureReadbacks;
+    RealReadPixels(x, y, width, height, format, type, pixels);
 }
 
 auto RealTexSubImage2D = glad_glTexSubImage2D;
@@ -165,10 +186,12 @@ void InstallHooks()
     HOOK(GenFramebuffers); HOOK(DeleteFramebuffers);
     HOOK(GenVertexArrays); HOOK(DeleteVertexArrays);
     HOOK(GenSamplers); HOOK(DeleteSamplers);
+    HOOK(GenQueries); HOOK(DeleteQueries);
     HOOK(CreateShader); HOOK(DeleteShader);
     HOOK(CreateProgram); HOOK(DeleteProgram);
     HOOK(CompileShader); HOOK(LinkProgram);
     HOOK(TexImage2D); HOOK(MapBufferRange); HOOK(UnmapBuffer); HOOK(DrawArrays); HOOK(TexSubImage2D);
+    HOOK(ReadPixels);
 #undef HOOK
 }
 
@@ -178,7 +201,7 @@ void CheckReleased(const char* phase)
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glBindVertexArray(0);
     glFinish();
-    for (auto* state : {&Textures, &Buffers, &Framebuffers, &VertexArrays, &Samplers, &Programs, &Shaders})
+    for (auto* state : {&Textures, &Buffers, &Framebuffers, &VertexArrays, &Samplers, &Queries, &Programs, &Shaders})
         if (!state->Live.empty())
             throw std::runtime_error(std::string(phase) + ": leaked " + std::to_string(state->Live.size()) + " " + state->Label);
     Check(glGetError() == GL_NO_ERROR, "GL error during lifetime test");
@@ -194,6 +217,77 @@ void PoisonedConstruction(Args&&... args)
     T* value = new (storage) T(std::forward<Args>(args)...);
     value->~T();
     ::operator delete(storage);
+}
+
+int RejectedBinaries = 0;
+void APIENTRY RejectBinary(GLuint, GLenum, const void*, GLsizei)
+{
+    // A newly created program stays unlinked, just like a rejected binary.
+    ++RejectedBinaries;
+}
+
+void TestProgramBinaries()
+{
+    using namespace melonDS::OpenGL;
+    QTemporaryDir dir;
+    Check(dir.isValid(), "temporary program cache directory");
+    QScopedValueRollback<QString> restoreDirectory(emuDirectory, dir.path());
+    const std::string vs = "#version 430 core\nin vec4 pos; void main(){gl_Position=pos;}";
+    const std::string fs = "#version 430 core\nout vec4 color; void main(){color=vec4(1);}";
+    const std::string cs = "#version 430 core\nlayout(local_size_x=1) in; void main(){}";
+    auto graphics = [&](GLuint attr, GLuint output, const std::string& source)
+    {
+        const int before = CompileCalls;
+        GLuint program = 0;
+        Check(CompileVertexFragmentProgram(program, vs, source, "graphics",
+              {{"pos",attr}}, {{"color",output}}), "binary graphics program");
+        Check(glGetAttribLocation(program, "pos") == GLint(attr) &&
+              glGetFragDataLocation(program, "color") == GLint(output), "restored bindings");
+        glDeleteProgram(program);
+        return CompileCalls - before;
+    };
+    {
+        QScopedValueRollback<PFNGLPROGRAMBINARYPROC> missing(glad_glProgramBinary, nullptr);
+        Check(graphics(0,0,fs) == 2, "no binary support falls back to source");
+    }
+    GLint formats = 0;
+    glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &formats);
+    if (!formats) return;
+
+    Check(graphics(0,0,fs) == 2, "first link");
+    Check(graphics(0,0,fs) == 0, "graphics binary hit");
+    Check(graphics(1,0,fs) == 2 && graphics(1,1,fs) == 2, "both binding sets invalidate");
+    Check(graphics(1,1,fs+"\n") == 2, "source edit invalidates");
+    {
+        QScopedValueRollback<PFNGLPROGRAMBINARYPROC> reject(glad_glProgramBinary, RejectBinary);
+        Check(graphics(0,0,fs) == 2 && RejectedBinaries == 1, "rejected binary recompiles");
+    }
+    Check(graphics(0,0,fs) == 0, "recompiled entry is reusable");
+    GLuint a = 0, b = 0;
+    const int before = CompileCalls;
+    {
+        ProgramBatch batch;
+        Check(batch.Add(a,vs,fs,"graphics",{{"pos",0}},{{"color",0}}) &&
+              batch.AddCompute(b,cs,"compute") && batch.Finish(), "mixed hit and source batch");
+        Check(CompileCalls == before+1, "only missing program compiled");
+        glDeleteProgram(a);
+        glDeleteProgram(b);
+    }
+    {
+        ProgramBatch batch;
+        Check(batch.AddCompute(b,cs,"cached compute") && batch.Finish(), "compute binary hit");
+        glDeleteProgram(b);
+        Check(CompileCalls == before+1, "no compile on warm batch");
+    }
+    Check(CompileComputeProgram(b,cs,"serial compute") && CompileCalls == before+1,
+          "serial compute reuses a parallel program");
+    glDeleteProgram(b);
+    {
+        ProgramBatch batch;
+        Check(batch.AddCompute(b,cs,"abandoned"), "abandoned cached program");
+    }
+    Check(!b, "abandoned hit released");
+    CheckReleased("program binary cache, mixed batches, rejection and fallback");
 }
 
 void TestShaderHelpers()
@@ -240,6 +334,548 @@ namespace melonDS
 // frontend API. It exercises production lazy publication and per-engine scratch.
 struct GLRendererLifetimeTestAccess
 {
+    static void RetryEnhancedCompositor(GLRenderer& renderer)
+    {
+        auto& a = static_cast<GLRenderer2D&>(*renderer.Rend2D_A);
+        auto& b = static_cast<GLRenderer2D&>(*renderer.Rend2D_B);
+        const GLuint standard = a.StandardCompositor.Shader;
+        Check(standard && !a.EnhancedCompositor.Shader && a.Compositor == b.Compositor,
+              "ordinary startup leaves the enhanced compositor unlinked");
+        RendererSettings settings {};
+        settings.ScaleFactor = 2;
+        settings.WholeScene2D.Enabled = true;
+        FailCompileAt = CompileCalls + 2;
+        renderer.SetRenderSettings(settings);
+        FailCompileAt = 0;
+        Check(!a.EnhancedCompositor.Shader && a.Compositor->Shader == standard &&
+              a.Compositor == b.Compositor && !a.WholeSceneScaleRequested && !b.WholeSceneScaleRequested,
+              "a failed enhanced link preserves both ordinary engines and the previous settings");
+        renderer.SetRenderSettings(settings);
+        Check(a.EnhancedCompositor.Shader && a.Compositor->Shader == a.EnhancedCompositor.Shader &&
+              a.Compositor == b.Compositor && a.WholeSceneScaleRequested && b.WholeSceneScaleRequested,
+              "a later settings change can retry the failed link");
+    }
+
+    static void CompositorSwitching(GLRenderer& renderer, RendererSettings settings)
+    {
+        auto& a = static_cast<GLRenderer2D&>(*renderer.Rend2D_A);
+        auto& b = static_cast<GLRenderer2D&>(*renderer.Rend2D_B);
+        const GLuint enhanced = a.EnhancedCompositor.Shader;
+        Check(enhanced && !a.StandardCompositor.Shader && a.Compositor == b.Compositor,
+              "initialize only the requested compositor for both engines");
+        settings.WholeScene2D.Enabled = false;
+        renderer.SetRenderSettings(settings);
+        const GLuint standard = a.StandardCompositor.Shader;
+        Check(standard && standard != enhanced && a.Compositor == b.Compositor &&
+              a.Compositor->Shader == standard && glGetUniformLocation(standard, "uDirect3DEndpointMode") == -1,
+              "ordinary composition excludes enhanced endpoints");
+        const int compiled = CompileCalls;
+        for (bool active : {true, false, true})
+        {
+            settings.WholeScene2D.Enabled = active;
+            renderer.SetRenderSettings(settings);
+            Check(a.Compositor == b.Compositor && a.Compositor->Shader == (active ? enhanced : standard) &&
+                  CompileCalls == compiled, "both engines reuse warmed compositor programs without compiling");
+        }
+    }
+
+    static void FilterHistoryChanges(GLRenderer& renderer)
+    {
+        auto& engine = static_cast<GLRenderer2D&>(*renderer.Rend2D_A);
+        const GLuint textures[] = {engine.NativeTopColorTex, engine.NativeSecondColorTex, engine.NativeMetaTex};
+        const std::vector<u32> black(256 * 192);
+        for (GLuint tex : textures)
+        {
+            glBindTexture(GL_TEXTURE_2D, tex);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 192, GL_RGBA, GL_UNSIGNED_BYTE, black.data());
+        }
+        auto& history = engine.LayerFilterHistory;
+        history.Valid = true;
+        engine.FilteredInputsCurrent = true;
+        engine.PreserveFilterInputs(0, 192);
+        const GLuint current[] = {engine.NativeTopColorTex, engine.NativeSecondColorTex, engine.NativeMetaTex};
+        for (GLuint tex : current)
+        {
+            glBindTexture(GL_TEXTURE_2D, tex);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 192, GL_RGBA, GL_UNSIGNED_BYTE, black.data());
+        }
+        auto changed = [&] {
+            const GLuint query = engine.CompareFilterInputs(history, history.Settings, current, 3);
+            Check(query != 0, "filter history has a comparable frame");
+            GLuint samples = 0;
+            glGetQueryObjectuiv(query, GL_QUERY_RESULT, &samples);
+            return samples != 0;
+        };
+        Check(!changed(), "identical filter inputs");
+        for (GLuint tex : current)
+        {
+            for (const u8 alpha : {1, 0})
+            {
+                const u8 pixel[] = {0, 0, 0, alpha};
+                glBindTexture(GL_TEXTURE_2D, tex);
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 255, 191, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+                Check(changed() == (alpha != 0), "one changed native texel, including metadata alpha");
+            }
+        }
+        auto settings = history.Settings;
+        ++settings[0];
+        Check(!engine.CompareFilterInputs(history, settings, current, 3), "new filter settings must render");
+        engine.FilteredInputsCurrent = true;
+        engine.PreserveFilterInputs(1, 192);
+        Check(!history.Valid && current[0] == engine.NativeTopColorTex, "partial draw keeps retained rows");
+    }
+
+    static void InactiveCaptureEligibility(GLRenderer& renderer)
+    {
+        for(bool engineB:{false,true})
+        {
+            auto& engine=static_cast<GLRenderer2D&>(engineB?*renderer.Rend2D_B:*renderer.Rend2D_A);
+            auto& gpu=engine.GPU;auto& live=engine.GPU2D;
+            const bool screens=gpu.ScreensEnabled,capturing=gpu.CaptureEnable;
+            const auto liveDisp=live.DispCnt;const auto liveLayers=live.LayerEnable;const bool liveOBJ=live.OBJEnable;
+            const auto mode=engine.WholeSceneScaleMode;const bool captures=engine.WholeSceneScaleCaptureBacked;
+            renderer.Reset();gpu.ScreensEnabled=true;gpu.CaptureEnable=false;
+            engine.UnitEnabled=true;engine.ForcedBlank=false;engine.DispCnt=live.DispCnt=1u<<16;
+            engine.LayerEnable=live.LayerEnable=4;engine.OBJEnable=live.OBJEnable=true;
+            engine.WholeSceneScaleMode=RendererSettings::WholeScene2DScaleMode::HighResCompositor;
+            engine.WholeSceneScaleCaptureBacked=false;engine.NumSprites=1;engine.SpriteConfig.uOAM[0].Type=4;
+            for(auto& bg:engine.LayerConfig.uBGConfig)bg.Type=0;
+            engine.LayerConfig.uBGConfig[3].Type=7;
+            using Eligibility=GLRenderer2D::WholeSceneScaleEligibility;
+            Check(engine.ClassifyWholeSceneScalePath()==Eligibility::Eligible,
+                "disabled captured BG/OBJ metadata must not reject the selected scaler");
+            live.LayerEnable|=8;
+            Check(engine.ClassifyWholeSceneScalePath()==Eligibility::CaptureBackedBG,"newly visible capture BG preserves its guard");
+            live.LayerEnable=4;engine.LayerEnable|=8;
+            Check(engine.ClassifyWholeSceneScalePath()==Eligibility::CaptureBackedBG,"cached visible capture BG preserves handoff guard");
+            engine.LayerEnable=4;live.LayerEnable|=16;
+            Check(engine.ClassifyWholeSceneScalePath()==Eligibility::CaptureBackedOBJ,"newly visible capture OBJ preserves its guard");
+            live.LayerEnable=4;engine.LayerEnable|=16;
+            Check(engine.ClassifyWholeSceneScalePath()==Eligibility::CaptureBackedOBJ,"cached visible capture OBJ preserves its guard");
+            engine.LayerEnable=4;live.DispCnt|=0x8000;
+            Check(engine.ClassifyWholeSceneScalePath()==Eligibility::CaptureBackedOBJ,"OBJ-window activity remains conservatively guarded");
+            live.DispCnt=liveDisp;live.LayerEnable=liveLayers;live.OBJEnable=liveOBJ;
+            engine.WholeSceneScaleMode=mode;engine.WholeSceneScaleCaptureBacked=captures;
+            gpu.ScreensEnabled=screens;gpu.CaptureEnable=capturing;renderer.Reset();
+        }
+    }
+
+    static void DeferredPromotionRollback(GLRenderer& renderer)
+    {
+        auto& engine = static_cast<GLRenderer2D&>(*renderer.Rend2D_B);
+        renderer.Reset();
+        const bool oldEnhancement = engine.WholeSceneScaleHybridStrictAffineSourceEnhancement;
+        engine.WholeSceneScaleHybridStrictAffineSourceEnhancement = false;
+        engine.NumSprites = 0;
+        const GLfloat red[] = {1, 0, 0, 1};
+        glBindFramebuffer(GL_FRAMEBUFFER, engine.OutputFB);
+        glDrawBuffer(GL_COLOR_ATTACHMENT0);
+        glDisable(GL_SCISSOR_TEST);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glClearBufferfv(GL_COLOR, 0, red);
+
+        using Failure = DeferredStrictAffinePromotionFailure;
+        const auto previousPath = WholeSceneRenderPath::FinalNativeUpscale;
+        engine.RecordWholeScenePresentation(previousPath, 0, 192, false, false, false, 0);
+        engine.PreparedPresentation.NativeExactFinalValid = true;
+        engine.WholeScenePlan.Valid = true;
+        engine.WholeScenePlan.SelectedPath = previousPath;
+        engine.WholeSceneTrace.DeferredScanlineStrictAffineEligible = true;
+        engine.WholeSceneRecipePreparation.Compositor.Evaluated = true;
+        engine.WholeSceneExecutionTrace.ObservedTransformMask = 9;
+        engine.StrictAffineOrderedAssessment.Assessed = true;
+        engine.StrictAffineVisibleBGMask = 1u << 3;
+        engine.StrictAffineTransformedBGMask = 1u << 2;
+        engine.StrictAffineIdentityEquivalentBGMask = 1u << 3;
+        engine.StrictAffineHighResolutionGeometryRequired = false;
+        engine.SemanticAffineOBJRoles.IdentityGrace[7] = 3;
+        engine.SemanticAffineOBJRoles.Mask[0] = 1u << 7;
+        engine.OrdinaryOBJBandProductsValid = true;
+        engine.OrdinaryOBJBandProducts.Bands.emplace_back();
+        engine.OrdinaryOBJOperandPlanHash = 29;
+        engine.WholeSceneDebugProducts.OverlayScaled = true;
+
+        for (const auto failure : {Failure::ResolvedOrdinaryOBJ, Failure::HistoricalSources})
+        {
+            GLRenderer2D::DeferredScanlineStrictAffinePlan deferred{};
+            deferred.RequiresResolvedOrdinaryOBJ = failure == Failure::ResolvedOrdinaryOBJ;
+            deferred.Assessment.HistoricalSourceUsed = failure == Failure::HistoricalSources;
+            // The missing historical epoch fails after the candidate resets
+            // the trace and advances affine OBJ continuity.
+            deferred.Assessment.HistoricalSourceEpochCount = 1;
+            deferred.AffineBGMask = 1u << 2;
+            deferred.HasAffineOBJ = true;
+            WholeSceneOutputPlan candidate{};
+            candidate.Valid = true;
+            candidate.SelectedPath = WholeSceneRenderPath::StrictAffineHighRes;
+            engine.PromoteDeferredScanlineStrictAffine(candidate, deferred);
+
+            Check(engine.WholeSceneTrace.DeferredPromotionFailure == failure &&
+                  engine.WholeSceneTrace.DeferredScanlineStrictAffineEligible,
+                  "deferred rejection is recorded separately from eligibility");
+            Check(engine.WholeScenePlan.Valid && engine.WholeScenePlan.SelectedPath == previousPath &&
+                  engine.PreparedPresentation.Path == previousPath &&
+                  engine.PreparedPresentation.YStart == 0 && engine.PreparedPresentation.YEnd == 192 &&
+                  engine.PreparedPresentation.NativeExactFinalValid &&
+                  engine.NativeProducts.State().LastPath == previousPath &&
+                  engine.NativeProducts.State().EpochValid,
+                  "failed deferred promotion keeps the presented plan and frame ledger");
+            Check(engine.WholeSceneRecipePreparation.Compositor.Evaluated &&
+                  engine.WholeSceneExecutionTrace.ObservedTransformMask == 9 &&
+                  engine.StrictAffineOrderedAssessment.Assessed &&
+                  engine.WholeSceneDebugProducts.OverlayScaled &&
+                  engine.OrdinaryOBJBandProductsValid &&
+                  engine.OrdinaryOBJBandProducts.Bands.size() == 1 &&
+                  engine.OrdinaryOBJOperandPlanHash == 29,
+                  "failed deferred promotion restores recipes and prepared product state");
+            Check(engine.StrictAffineVisibleBGMask == (1u << 3) &&
+                  engine.StrictAffineTransformedBGMask == (1u << 2) &&
+                  engine.StrictAffineIdentityEquivalentBGMask == (1u << 3) &&
+                  !engine.StrictAffineHasAffineOBJ &&
+                  !engine.StrictAffineHighResolutionGeometryRequired &&
+                  engine.SemanticAffineOBJRoles.IdentityGrace[7] == 3 &&
+                  engine.SemanticAffineOBJRoles.Mask[0] == (1u << 7),
+                  "failed deferred promotion preserves affine demand and role continuity");
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, engine.OutputFB);
+            glReadBuffer(GL_COLOR_ATTACHMENT0);
+            std::vector<u8> pixels(engine.ScreenW * engine.ScreenH * 4);
+            glReadPixels(0, 0, engine.ScreenW, engine.ScreenH, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+            for (size_t i = 0; i < pixels.size(); i += 4)
+                Check(pixels[i] == 255 && pixels[i + 1] == 0 && pixels[i + 2] == 0 && pixels[i + 3] == 255,
+                      "failed deferred promotion preserves presented pixels");
+        }
+
+        engine.WholeSceneScaleHybridStrictAffineSourceEnhancement = oldEnhancement;
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        renderer.Reset();
+        Check(glGetError() == GL_NO_ERROR, "deferred promotion rollback GL state");
+    }
+
+    static void FirstScanlineEligibility(GLRenderer& renderer)
+    {
+        using Eligibility = WholeSceneScaleEligibility;
+        auto& engine = static_cast<GLRenderer2D&>(*renderer.Rend2D_A);
+        auto& regs = engine.GPU2D;
+        for (bool initiallyBlank : {false, true})
+        {
+            renderer.Reset();
+            engine.GPU.ScreensEnabled = regs.Enabled = true;
+            engine.GPU.CaptureEnable = false;
+            regs.DispCnt = 1u << 16;
+            regs.LayerEnable = 0;
+            regs.OBJEnable = false;
+            regs.ForcedBlank = initiallyBlank;
+            engine.DrawSprites(0);
+            engine.DrawScanline(0);
+            const auto& frame = engine.NativeProducts.State();
+            const auto first = initiallyBlank ? Eligibility::ScreenUnavailable : Eligibility::Eligible;
+            Check(frame.EpochValid && frame.FrameEligibility == first,
+                  "first row owns the initial eligibility after reset");
+
+            regs.ForcedBlank = !initiallyBlank;
+            for (int y : {1, 2})
+            {
+                engine.DrawSprites(y);
+                engine.DrawScanline(y);
+            }
+            Check(frame.FrameEligibility == first && frame.LastEligibility != first &&
+                  (frame.EpochInvalidReason & WholeSceneNativeProductEpochInvalidEligibility) != 0 &&
+                  !engine.NativeProducts.CanFinalize(), "a real blanking transition invalidates the frame");
+        }
+        regs.ForcedBlank = false;
+        renderer.Reset();
+    }
+
+    using AffineInputs = std::array<std::vector<u32>, 2>;
+    static void AffineScanlineStepReference(GLRenderer& renderer, AffineInputs& standard)
+    {
+        auto& engine = static_cast<GLRenderer2D&>(*renderer.Rend2D_B);
+        auto& gpu = engine.GPU;
+        auto& regs = engine.GPU2D;
+        const auto savedMode = engine.WholeSceneScaleMode;
+        const bool savedRotation = engine.WholeSceneScaleHybridStrictAffineHighRes;
+        const u32 savedVCount = gpu.VCount;
+        renderer.Reset();
+        engine.SetWholeSceneScaleMode(RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale);
+        engine.SetWholeSceneScaleHybridStrictAffineHighRes(true);
+        gpu.ScreensEnabled = regs.Enabled = true;
+        gpu.CaptureEnable = false;
+        regs.ForcedBlank = false;
+        regs.DispCnt = (1u << 16) | (1u << 11) | 1u;
+        regs.LayerEnable = 1u << 3;
+        regs.OBJEnable = false;
+        regs.BlendCnt = 0;
+        regs.BGCnt[3] = (1u << 13) | 4u;
+        regs.BGRotA[1] = 256;
+        regs.BGRotB[1] = regs.BGRotC[1] = 0;
+        gpu.MapVRAM_CD(2, 0x84);
+        gpu.WritePalette<u16>(0x402, 0x001F);
+        gpu.WritePalette<u16>(0x404, 0x7C00);
+        for (u32 i = 0; i < 256; ++i)
+            gpu.WriteVRAM_BBG<u8>(i, 0);
+        for (u32 i = 0; i < 64; ++i)
+            gpu.WriteVRAM_BBG<u8>(0x4000 + i, 1 + ((i >> 3) & 1));
+
+        const auto render = [&](s16 registerStep, bool useObservedStep) {
+            regs.BGRotD[1] = registerStep;
+            regs.BGXRefInternal[1] = 0;
+            for (u32 y = 0; y < 192; ++y)
+            {
+                gpu.VCount = y;
+                regs.BGYRefInternal[1] = y * 128;
+                engine.DrawSprites(y);
+                engine.DrawScanline(y);
+            }
+            engine.VBlank();
+            const auto& observed = engine.ScanlineConfig.uScanline[0].BGOffset[3];
+            Check((observed[2] != 0) == (registerStep != 128), "record a changing affine scanline step");
+            if (!useObservedStep)
+                for (auto& row : engine.ScanlineConfig.uScanline)
+                    row.BGOffset[3][2] = row.BGOffset[3][3] = 0;
+
+            // Exclude the last row, where neither renderer has lookahead.
+            engine.RenderCompositorPass(engine.OutputFB, engine.OBJLayerTex,
+                engine.ScreenW, engine.ScreenH, 0, 191, engine.ScaleFactor,
+                1, false, false, false, 0, 0, false, false, 0, 0,
+                true, 0, false, false, true);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, engine.OutputFB);
+            glReadBuffer(GL_COLOR_ATTACHMENT0);
+            std::vector<u8> pixels(engine.ScreenW * 191 * engine.ScaleFactor * 4);
+            glReadPixels(0, 0, engine.ScreenW, 191 * engine.ScaleFactor, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+            return pixels;
+        };
+
+        const auto reference = render(128, true);
+        Check(reference == render(256, true), "affine presentation follows latched rows despite the guest PD register");
+        // Keep the draw and the latched-row check above. On Ubuntu ARM64
+        // llvmpipe the expanded-view negative control can produce identical pixels.
+        const bool distinct = reference != render(256, false);
+        const char* driver = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
+        if (WideMelon::Enabled() && qEnvironmentVariableIntValue("MELONDS_TEST_SKIP_WIDE_AFFINE_CONTROL") == 1 &&
+            driver && std::strstr(driver, "llvmpipe"))
+            std::printf("[GL lifetime] SKIP expanded affine negative control on llvmpipe (distinct=%d)\n", int(distinct));
+        else
+            Check(distinct, "affine scanline fixture exposes vertical sampling differences");
+
+        regs.DispCnt |= 3u << 13;
+        regs.Win1Coords[0] = 32;
+        regs.Win1Coords[1] = 224;
+        regs.Win0Coords[0] = 104;
+        regs.Win0Coords[1] = 152;
+        regs.WinCnt[0] = regs.WinCnt[2] = 0;
+        regs.WinCnt[1] = 0x28;
+        regs.BGRotD[1] = 256;
+        const auto drawWindowed = [&] {
+            for (u32 y = 0; y < 192; ++y)
+            {
+                gpu.VCount = y;
+                regs.Win1Active = y >= 32 && y < 160;
+                regs.Win0Active = y >= 64 && y < 128;
+                regs.BGYRefInternal[1] = y * 128 + 64;
+                engine.DrawSprites(y);
+                engine.DrawScanline(y);
+            }
+            engine.VBlank();
+        };
+        const auto readFilterInput = [&](bool filter) {
+            engine.RenderNativeExactFinal(0, 192, false, 0, 0, filter);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, engine.NativeExactFinalFB);
+            glReadBuffer(GL_COLOR_ATTACHMENT0);
+            std::vector<u32> pixels(256 * 192);
+            glReadPixels(0, 0, 256, 192, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+            return pixels;
+        };
+        drawWindowed();
+        const auto& row = engine.ScanlineConfig.uScanline;
+        Check(row[31].BGOffset[3][2] == 0 && (u32(row[32].BGOffset[3][2]) >> 30u) == 3u &&
+              row[63].BGOffset[3][2] == 0 && row[159].BGOffset[3][2] == 0,
+              "windowed affine sampling tags stable pairs and skips window transitions");
+        const auto exact = readFilterInput(false);
+        const auto filtered = readFilterInput(true);
+        Check(exact != filtered && exact == readFilterInput(false),
+              "windowed affine taps apply only to the selected filter input");
+        if (!WideMelon::Enabled())
+            standard = {exact, filtered};
+        else
+            Check(standard[0] == exact && standard[1] == filtered,
+                  "expanded margins preserve both native and filtered windowed affine inputs");
+        bool maskedPixelsExact = true;
+        for (u32 y = 0; y < 192; ++y) for (u32 x = 0; x < 256; ++x)
+            if (x < 32 || x >= 224 || y < 32 || y >= 160 ||
+                (x >= 104 && x < 152 && y >= 64 && y < 128))
+                maskedPixelsExact &= exact[y*256+x] == filtered[y*256+x];
+        Check(maskedPixelsExact, "both rectangular windows retain native layer ownership");
+
+        regs.BlendCnt = 0xc8;
+        regs.EVY = 8;
+        drawWindowed();
+        const auto effect = readFilterInput(false);
+        const auto filteredEffect = readFilterInput(true);
+        auto expectEffect = [](u32 pixel) {
+            const u32 color = ColorBrightnessDown(pixel >> 2, 8, 7);
+            return (pixel & 0xff000000u) | ((color & 0x003f3f3fu) << 2);
+        };
+        Check(effect != filteredEffect, "windowed affine taps affect the darkened background");
+        for (u32 y = 0; y < 192; ++y) for (u32 x = 0; x < 256; ++x)
+        {
+            const bool darken = x >= 32 && x < 224 && y >= 32 && y < 160 &&
+                !(x >= 104 && x < 152 && y >= 64 && y < 128);
+            const auto i = y*256+x;
+            Check(effect[i] == (darken ? expectEffect(exact[i]) : exact[i]) &&
+                  filteredEffect[i] == (darken ? expectEffect(filtered[i]) : filtered[i]),
+                  "windowed affine taps preserve the native brightness equation and effect permissions");
+        }
+
+        using Fragmentation = RendererSettings::WholeScene2DFragmentationFallback;
+        const auto savedFragmentation = engine.WholeSceneScaleFragmentationFallback;
+        const auto savedAlgorithm = engine.WholeSceneScaleAlgorithm;
+        const bool savedScaleRequested = engine.WholeSceneScaleRequested;
+        engine.SetWholeSceneScaleRequested(true);
+        engine.SetWholeSceneScaleAlgorithm(RendererSettings::GLScaleAlgorithm::Spline36);
+        const auto blendTimeline = [&](Fragmentation policy, bool alpha = false, bool paired = false) {
+            engine.SetWholeSceneScaleFragmentationFallback(policy);
+            engine.ResetWholeSceneUpdateTiming();
+            gpu.WritePalette<u16>(0x402, 0x001F);
+            if (alpha) gpu.WritePalette<u16>(0x400, 0);
+            for (u32 y = 0; y < 192; ++y)
+            {
+                gpu.VCount = y;
+                regs.Win1Active = y >= 32 && y < 160;
+                regs.Win0Active = y >= 64 && y < 128;
+                regs.BGYRefInternal[1] = y * 128 + 64;
+                if (alpha)
+                {
+                    regs.BlendCnt = y < 76 ? 0x2048 : 0x2148;
+                    regs.EVA = y < 44 ? 12 : 5;
+                    regs.EVB = y < 128 ? 4 : 11;
+                    regs.EVY = 0;
+                }
+                else
+                {
+                    regs.BlendCnt = y < 76 ? 0xc8 : 0x88;
+                    regs.EVY = y < 44 ? 0 : y < 128 ? 6 : 10;
+                }
+                if (y == 100)
+                {
+                    if (paired)
+                        gpu.WritePalette<u32>(0x400, 0x03E07C00);
+                    else
+                    {
+                        if (alpha) gpu.WritePalette<u16>(0x400, 0x7C00);
+                        gpu.WritePalette<u16>(0x402, 0x03E0);
+                    }
+                }
+                engine.DrawSprites(y);
+                engine.DrawScanline(y);
+            }
+            engine.VBlank();
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, engine.OutputFB);
+            glReadBuffer(GL_COLOR_ATTACHMENT0);
+            std::vector<u32> pixels(engine.ScreenW * engine.ScreenH);
+            glReadPixels(0, 0, engine.ScreenW, engine.ScreenH, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+            return pixels;
+        };
+        const auto split = blendTimeline(Fragmentation::CurrentForSevere);
+        const auto splitCount = engine.WholeSceneCurrentUpdateDebugTrace.PartialCompositeRangeCount;
+        const auto batched = blendTimeline(Fragmentation::Off);
+        const auto& trace = engine.WholeSceneCurrentUpdateDebugTrace;
+        Check(engine.WholeSceneBatchedBlend && splitCount > trace.PartialCompositeRangeCount,
+              "blend-only changes avoid split compositor draws");
+        Check(std::find(std::begin(trace.PartialCompositeEnd), std::end(trace.PartialCompositeEnd), 100) !=
+              std::end(trace.PartialCompositeEnd), "a palette change still flushes the pending blend rows");
+        Check(split == batched, "batching preserves the split image across window, blend and palette changes");
+
+        // No windows. Blend weights alone can stay in the scanline UBO.
+        // The target change and a word updating backdrop + ink must split.
+        const auto savedDisplay = regs.DispCnt;
+        const auto savedEVA = regs.EVA, savedEVB = regs.EVB;
+        regs.DispCnt &= ~(3u << 13);
+        const auto alphaSplit = blendTimeline(Fragmentation::CurrentForSevere, true);
+        const auto alphaBatch = blendTimeline(Fragmentation::Off, true, true);
+        Check(!trace.PartialCompositeRangeOverflow, "alpha boundary trace fits the recorded ranges");
+        const auto boundary = [&](int line) {
+            const auto end = std::begin(trace.PartialCompositeEnd) + trace.PartialCompositeRangeCount;
+            return std::find(std::begin(trace.PartialCompositeEnd), end, line) != end;
+        };
+        Check(engine.WholeSceneBatchedBlend && !boundary(44) && !boundary(128),
+              "unwindowed alpha coefficients batch without splitting");
+        Check(boundary(76) && boundary(100), "alpha target and paired palette writes flush pending rows");
+        Check(alphaBatch == alphaSplit, "batched alpha and paired writes match split draws and halfword writes");
+        regs.DispCnt = savedDisplay;
+        regs.EVA = savedEVA;
+        regs.EVB = savedEVB;
+        gpu.WritePalette<u16>(0x400, 0);
+        regs.BlendCnt = 0;
+        regs.BGXRefInternal[1] = 96;
+        regs.BGRotD[1] = 0;
+        gpu.WritePalette<u16>(0x402, 0x001F);
+        for (u32 i = 0; i < 64; ++i)
+            gpu.WriteVRAM_BBG<u8>(0x4000 + i, WindowedAffineEdge::TileRows[i % 16]);
+        drawWindowed();
+        const auto edgeExact = readFilterInput(false);
+        Check(WindowedAffineEdge::Check(edgeExact, readFilterInput(true)),
+              "windowed affine taps normalize visible colours and preserve native holes");
+
+        engine.SetWholeSceneScaleRequested(savedScaleRequested);
+        engine.SetWholeSceneScaleAlgorithm(savedAlgorithm);
+        engine.SetWholeSceneScaleFragmentationFallback(savedFragmentation);
+        engine.SetWholeSceneScaleMode(savedMode);
+        engine.SetWholeSceneScaleHybridStrictAffineHighRes(savedRotation);
+        gpu.VCount = savedVCount;
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        renderer.Reset();
+        Check(glGetError() == GL_NO_ERROR, "affine scanline fixture GL state");
+    }
+
+    static void FragmentationReference(GLRenderer& renderer)
+    {
+        using Policy = RendererSettings::WholeScene2DFragmentationFallback;
+        auto& engine = static_cast<GLRenderer2D&>(*renderer.Rend2D_A);
+        auto& gpu = engine.GPU;
+        auto& regs = engine.GPU2D;
+        const auto savedMode = engine.WholeSceneScaleMode;
+        const auto savedPolicy = engine.WholeSceneScaleFragmentationFallback;
+        const auto savedRequested = engine.WholeSceneScaleRequested;
+        for (const auto policy : {Policy::Off, Policy::AutoCurrentForBitmap, Policy::FinalNative, Policy::CurrentForSevere})
+        {
+            renderer.Reset();
+            engine.SetWholeSceneScaleMode(RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale);
+            engine.SetWholeSceneScaleFragmentationFallback(policy);
+            engine.WholeSceneScaleRequested = true;
+            gpu.ScreensEnabled = regs.Enabled = true;
+            gpu.CaptureEnable = false;
+            gpu.MasterBrightnessA = regs.ForcedBlank = 0;
+            regs.DispCnt = (1u << 16) | 0x405;
+            regs.LayerEnable = 4;
+            regs.OBJEnable = false;
+            regs.BlendCnt = 0;
+            regs.BGCnt[2] = (1 << 14) | (1 << 7) | 4;
+            regs.BGRotA[0] = regs.BGRotD[0] = 256;
+            regs.BGRotB[0] = regs.BGRotC[0] = 0;
+            int firstFinal = -1, firstCurrent = -1;
+            for (int y = 0; y < 72; ++y)
+            {
+                regs.EVY = y & 1;
+                regs.BGXRefInternal[0] = 0;
+                regs.BGYRefInternal[0] = y * 256;
+                engine.DrawSprites(y);
+                engine.DrawScanline(y);
+                if (firstFinal < 0 && engine.WholeSceneHybridFragmentationGuardTripped) firstFinal = y;
+                if (firstCurrent < 0 && engine.WholeSceneCurrentFragmentationGuardTripped) firstCurrent = y;
+            }
+            std::printf("Compute bitmap slowdown policy %d first final/current boundary %d/%d\n",int(policy),firstFinal,firstCurrent);
+            engine.VBlank();
+            const int wantFinal = policy==Policy::FinalNative || policy==Policy::CurrentForSevere ? 8 : -1;
+            const int wantCurrent = policy==Policy::AutoCurrentForBitmap ? 8 : policy==Policy::CurrentForSevere ? 64 : -1;
+            if (firstFinal != wantFinal || firstCurrent != wantCurrent)
+                throw std::runtime_error("Compute bitmap fragmentation thresholds changed");
+        }
+        renderer.Reset();
+        engine.SetWholeSceneScaleMode(savedMode);
+        engine.SetWholeSceneScaleFragmentationFallback(savedPolicy);
+        engine.WholeSceneScaleRequested = savedRequested;
+    }
+
     static void BitmapRowReference(GLRenderer& renderer, bool engineB)
     {
         auto& engine = static_cast<GLRenderer2D&>(*(engineB ? renderer.Rend2D_B : renderer.Rend2D_A));
@@ -297,6 +933,9 @@ struct GLRendererLifetimeTestAccess
                 }
                 regs.BGXRefInternal[0] = 0;
                 regs.BGYRefInternal[0] = stream ? y : y * 256;
+                // A new master brightness on the other engine can request
+                // a parent update at row zero, before any rows are pending.
+                renderer.NeedPartialRender = engineB && stream && y == 0;
                 engine.DrawSprites(y);
                 engine.DrawScanline(y);
             }
@@ -305,7 +944,7 @@ struct GLRendererLifetimeTestAccess
                 throw std::runtime_error("row stream not staged: engine " + std::to_string(engineB) +
                     " mode " + std::to_string(mode) + " type " + std::to_string(engine.LayerConfig.uBGConfig[2].Type) +
                     " source " + std::to_string(engine.BitmapRowSource(2, 0)) +
-                    " path " + std::to_string(static_cast<int>(engine.WholeSceneTrace.Path)));
+                    " path " + std::to_string(static_cast<int>(engine.PreparedPresentation.Path)));
             glBindFramebuffer(GL_READ_FRAMEBUFFER, engine.OutputFB);
             glReadBuffer(GL_COLOR_ATTACHMENT0);
             std::vector<u8> pixels(engine.ScreenW * engine.ScreenH * 4);
@@ -557,6 +1196,145 @@ struct GLRendererLifetimeTestAccess
         Check(glGetError() == GL_NO_ERROR, "capture sprite invalidation GL state");
         std::puts("[GL lifetime] capture invalidation: empty, active, pending, later OAM write passed");
     }
+    static void CheckpointFeedback(GLRenderer& renderer)
+    {
+        constexpr unsigned bank = 3;
+        constexpr u16 savedPixel = 0x9CE7;
+        auto* vram = reinterpret_cast<u16*>(renderer.GPU.VRAM[bank]);
+        const u16 previous = vram[0];
+        GLuint readFB;
+        glGenFramebuffers(1, &readFB);
+
+        const auto readRaster = [&]()
+        {
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, readFB);
+            glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, renderer.OutputTex3D, 0);
+            Check(glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "3D output readable");
+            u32 pixel = 0;
+            glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &pixel);
+            return pixel;
+        };
+        const auto checkFeedback = [&]()
+        {
+            renderer.AllocCapture(bank, 0, 3);
+            Check(renderer.CaptureOutput256Valid[bank], "capture VRAM available for blending");
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, renderer.CaptureOutput256FB[bank]);
+            u16 sourceB = 0;
+            glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_SHORT_1_5_5_5_REV, &sourceB);
+            Check(sourceB == savedPixel, "checkpoint preserves prior capture color and alpha");
+        };
+
+        auto& scene = renderer.GPU.GPU3D;
+        scene.RenderNumPolygons = 0;
+        scene.RenderClearAttr1 = 0x001F001F; // opaque red
+        scene.RenderClearAttr2 = 0x7FFF;
+        scene.RenderDispCnt = 0;
+        vram[0] = savedPixel;
+        renderer.PostSavestate(SavestateBoundary::Load);
+        int current = 0, count = 0;
+        while (renderer.NeedsShaderCompile()) renderer.ShaderCompileStep(current, count);
+        const u32 expected = readRaster();
+        Check((expected & 0xFF) != 0 && (expected & 0xFF00) == 0, "fixture renders red");
+        checkFeedback();
+
+        Savestate saved;
+        renderer.GPU.DoSavestate(&saved);
+        saved.Finish();
+        Check(!saved.Error && readRaster() == expected, "saving preserves the live raster");
+        checkFeedback();
+
+        scene.RenderClearAttr1 = 0x001F03E0; // opaque green on the abandoned timeline
+        scene.RenderFrameIdentical = false;
+        renderer.Start3DRendering();
+        Check(readRaster() != expected, "movement changes the live raster");
+        vram[0] = 0;
+        Savestate loaded(saved.Buffer(), saved.Length(), false);
+        renderer.GPU.DoSavestate(&loaded);
+        Check(!loaded.Error && readRaster() == expected, "load reconstructs the saved scene before capture");
+        checkFeedback();
+        // A completed full-size capture can carry detail between subpixels
+        // that cannot be recovered from a serialized RGB555 word.
+        auto& gpu = renderer.GPU;
+        gpu.MapVRAM_CD(bank, 0x80);
+        gpu.CaptureCnt = (1u << 31) | (3u << 20) | (bank << 16);
+        gpu.StartScanline(0);
+        gpu.NDS.CancelEvent(Event_LCD);
+        Check(!renderer.RetainCheckpointCapture(), "do not snapshot an incomplete capture");
+        gpu.VCount = 191;
+        gpu.StartScanline(192);
+        gpu.NDS.CancelEvent(Event_LCD);
+        const u32 detail[] = {0xFF001234, 0xFF785634};
+        const u32 changed[] = {0xFF000000, 0xFF000000};
+        const auto upload = [&](const u32* data) {
+            glBindTexture(GL_TEXTURE_2D_ARRAY, renderer.CaptureOutput256Tex);
+            glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, bank, 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, data);
+        };
+        upload(detail);
+        auto& exact = renderer.MainVRAMDisplayExactProductEvent[bank];
+        exact.Valid = true;
+        exact.Serial = renderer.HighResDisplayCapture256Event[bank].Serial = 7;
+        Check(renderer.RetainCheckpointCapture(), "retain completed feedback at enhanced resolution");
+        upload(changed);
+        renderer.PostSavestate(SavestateBoundary::Load);
+        Check(!exact.Valid, "load alone cannot authorize another save's display image");
+        const u16 guest = vram[0];
+        renderer.RestoreCheckpointCapture();
+        const auto verify = [&](GLuint fb) {
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, fb);
+            u32 pixels[2] {};
+            glReadPixels(0, 0, 2, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+            return pixels[0] == detail[0] && pixels[1] == detail[1];
+        };
+        Check(verify(renderer.CaptureOutput256FB[bank]), "restored enhanced feedback samples");
+        Check(exact.Valid && exact.Serial == 7 && verify(renderer.HighResDisplayCaptureFullFB[bank]),
+              "first restored LCD can use the same enhanced product");
+        Check(vram[0] == guest, "restoring presentation cannot write guest VRAM");
+        renderer.PostSavestate(SavestateBoundary::Load);
+        checkFeedback();
+        renderer.SetScaleFactor(1);
+        Check(!renderer.CheckpointCapture[bank], "changing scale retires retained capture");
+        vram[0] = previous;
+        glDeleteFramebuffers(1, &readFB);
+    }
+
+    static void RestoredCaptureBank(GLRenderer& renderer)
+    {
+        constexpr unsigned bank = 3, start = 2;
+        auto* vram = reinterpret_cast<u16*>(renderer.GPU.VRAM[bank]);
+        const std::vector<u16> previous(vram, vram + 256 * 256);
+        renderer.PostSavestate(SavestateBoundary::Load);
+        for (unsigned i = 0; i < previous.size(); ++i)
+            vram[i] = static_cast<u16>(i * 7919);
+        renderer.AllocCapture(bank, start, 0);
+        const auto checkImage = [&](GLuint fb, int width, unsigned offset)
+        {
+            const int scaled = width * renderer.ScaleFactor;
+            std::vector<u16> pixels(scaled * scaled);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, fb);
+            glReadPixels(0, 0, scaled, scaled, GL_RGBA, GL_UNSIGNED_SHORT_1_5_5_5_REV, pixels.data());
+            for (int y = 0; y < scaled; ++y)
+                for (int x = 0; x < scaled; ++x)
+                    Check(pixels[y * scaled + x] == vram[offset + y / renderer.ScaleFactor * width + x / renderer.ScaleFactor],
+                          "first capture preserves restored RGB555, alpha and offset");
+        };
+        checkImage(renderer.CaptureOutput256FB[bank], 256, 0);
+        checkImage(renderer.CaptureOutput128FB[(bank << 2) | start], 128, start * 0x4000);
+
+        // A narrow capture makes the wide texture unavailable. Once the GPU
+        // owns the bank, an invalid wide texture must not import the CPU mirror.
+        renderer.CaptureOutput256Valid[bank] = false;
+        renderer.AllocCapture(bank, 0, 3);
+        Check(!renderer.CaptureOutput256Valid[bank], "gameplay capture keeps stale-copy guard");
+        renderer.PostSavestate(SavestateBoundary::FailedLoad);
+        renderer.AllocCapture(bank, 0, 3);
+        Check(!renderer.CaptureOutput256Valid[bank], "failed state I/O does not grant capture ownership");
+        renderer.PostSavestate(SavestateBoundary::Load);
+        renderer.Reset();
+        renderer.AllocCapture(bank, 0, 3);
+        Check(!renderer.CaptureOutput256Valid[bank], "ordinary reset clears restore ownership");
+        std::copy(previous.begin(), previous.end(), vram);
+        std::puts("[GL lifetime] checkpoint wide and narrow captures, failure and gameplay protection passed");
+    }
     static void CaptureColorPrecision(GLRenderer& renderer)
     {
         std::vector<u8> input(256*192*4);
@@ -602,6 +1380,710 @@ struct GLRendererLifetimeTestAccess
         Check(glGetError()==GL_NO_ERROR,"capture precision shader GL state");
         std::puts("[GL lifetime] all 256 capture values: native RGB555 and enhanced precision preserved");
     }
+    static void Direct3DOverBitmap(GLRenderer& renderer)
+    {
+        renderer.Reset();
+        auto& engine = static_cast<GLRenderer2D&>(*renderer.Rend2D_A);
+        const auto oldAlgorithm = engine.WholeSceneScaleAlgorithm;
+        engine.WholeSceneScaleAlgorithm = RendererSettings::GLScaleAlgorithm::Spline36;
+        engine.UnitEnabled = true;
+        engine.ForcedBlank = false;
+        engine.DispCnt = (1u << 16) | 8;
+        engine.LayerEnable = 9;
+        engine.LayerConfig.uBGConfig[3].Type = 4;
+        engine.WholeScenePlan.Selector.OverlaySuppressedDirect3D = true;
+        engine.NativeProducts.Reset();
+        engine.RecordWholeSceneNativeProductChunk(0, 192, {});
+        for (auto& row : engine.ScanlineConfig.uScanline)
+        {
+            row = {};
+            row.Enable3D = true;
+            row.BGPrio[0] = 2;
+            row.BGPrio[1] = row.BGPrio[2] = 4;
+            row.BGPrio[3] = 3;
+            row.WinRegs = 0x3f;
+            row.BlendCnt = 0x2c41;
+            row.BlendEffect = 1;
+        }
+        Check(engine.CanCompositeDirect3DOverBitmap(), "single bitmap below translucent 3D");
+        auto& last = engine.ScanlineConfig.uScanline[191];
+        const auto reject = [&](u32& field, u32 value, const char* reason) {
+            const u32 saved = field;
+            field = value;
+            Check(!engine.CanCompositeDirect3DOverBitmap(), reason);
+            field = saved;
+        };
+        reject(last.BlendCoef[1], 16, "0/16 must retain the ordinary overlay");
+        reject(last.BlendCnt, 0x0c41, "transparent bitmap holes need a second-target backdrop");
+        reject(last.BlendCnt, 0x2441, "bitmap must be a second target");
+        reject(last.EnableOBJ, 1, "late sprite changes the stack");
+        reject(last.WinMask, 1, "windowed blending needs native ownership");
+        reject(last.BGPrio[3], 2, "ambiguous priority needs native ordering");
+        reject(last.BGPrio[2], 3, "another background changes the stack");
+        reject(last.BGMosaicEnable[0], 1, "mosaic changes 3D sampling");
+
+        // Two samples inside each native pixel disagree on material alpha.
+        // These exact results cannot be recovered from filtered native weights.
+        GLuint raster = 0;
+        glGenTextures(1, &raster);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, raster);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, engine.ScreenW, engine.ScreenH,
+                     0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        std::swap(raster, renderer.OutputTex3D);
+        const std::array<u32, 4> red = {0x000000F8, 0x080000F8, 0xA40000F8, 0xFF0000F8};
+        const std::array<int, 4> weights = {0, 2, 21, 32};
+        for (int shift : {16, 8})
+        {
+            const std::vector<u32> bg(256 * 192, 0xFF000000u | (248u << shift));
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, engine.NativeTopColorTex);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 192, GL_RGBA, GL_UNSIGNED_BYTE, bg.data());
+            glBindTexture(GL_TEXTURE_2D, renderer.OutputTex3D);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 4, 1, GL_RGBA, GL_UNSIGNED_BYTE, red.data());
+            engine.UploadCompositorScanlines(0, 192);
+            engine.RenderScreenWholeSceneFinalizeOverlayOperatorFullFrame(false, 0, 192);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, engine.OutputFB);
+            glReadBuffer(GL_COLOR_ATTACHMENT0);
+            std::array<u32, 4> pixels {};
+            glReadPixels(0, 0, 4, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+            for (size_t i = 0; i < pixels.size(); ++i)
+            {
+                const auto channel = [](int weight) -> u32 { return ((62 * weight + 16) / 32) * 4; };
+                const u32 expected = 0xFF000000u | channel(weights[i]) | (channel(32 - weights[i]) << shift);
+                Check(pixels[i] == expected, "per-sample 3D alpha over the current filtered bitmap");
+            }
+        }
+        std::swap(raster, renderer.OutputTex3D);
+        glDeleteTextures(1, &raster);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        engine.RecordWholeSceneNativeProductChunk(0, 1, {});
+        Check(!engine.CanCompositeDirect3DOverBitmap(), "split frames need their original native products");
+        engine.WholeSceneScaleAlgorithm = oldAlgorithm;
+        renderer.Reset();
+        Check(glGetError() == GL_NO_ERROR, "direct 3D over bitmap GL state");
+    }
+
+    static void HybridFallback3DCoverage(GLRenderer& renderer)
+    {
+        renderer.Reset();
+        auto& engine = static_cast<GLRenderer2D&>(*renderer.Rend2D_A);
+        const bool oldSplit = engine.WholeSceneScaleFinalUpscale3DSplitSemantics;
+        const bool oldSharpen = engine.WholeSceneScaleFinalUpscale3DSharpenSplitCoverage;
+        engine.WholeSceneScaleFinalUpscale3DSplitSemantics = true;
+        engine.WholeSceneScaleFinalUpscale3DSharpenSplitCoverage = false;
+        auto& row = engine.ScanlineConfig.uScanline[0];
+        row.Enable3D = true;
+        row.BGPrio[0] = 0;
+        row.BGOffset[0][0] = 1;
+        row.BlendCnt = row.BlendEffect = 0;
+        row.BlendCoef[0] = row.BlendCoef[1] = row.BlendCoef[2] = 0;
+
+        const auto put = [](GLuint texture, const std::array<u32,4>& pixels) {
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, texture);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 4, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+        };
+        constexpr u32 blue = 0xFFF00000u, red = 0xFF0000F0u, half = 0xFF780078u;
+        put(engine.NativeTopColorTex, {blue,blue,blue,blue});
+        put(engine.NativeSecondColorTex, {0,0,0,0});
+        // Backdrop at each pixel. The last pixel's window excludes Direct3D.
+        put(engine.NativeMetaTex, {0x03000020,0x03000020,0x03000020,0x02000020});
+        put(engine.NativeDirect3DCompositorTex, {red,red,red,red});
+        put(engine.NativeDirect3DTex, {0xFF000000,0,0x80000000,0xFF000000});
+
+        const auto read = [&](GLuint coverage) {
+            engine.RenderNativeResolvedExactFinalToTexture(engine.NativeOutputTex,
+                engine.NativeDirect3DCompositorTex, coverage);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, engine.NativeExactFinalFB);
+            glFramebufferTexture(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, engine.NativeOutputTex, 0);
+            glReadBuffer(GL_COLOR_ATTACHMENT0);
+            std::array<u32,4> pixels {};
+            glReadPixels(0, 0, 4, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+            glFramebufferTexture(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, engine.NativeExactFinalTex, 0);
+            return pixels;
+        };
+        Check(read(engine.NativeDirect3DTex) == std::array<u32,4>{blue,half,red,blue},
+              "Hybrid fallback preserves scrolled split coverage and window ownership");
+        Check(read(0) == std::array<u32,4>{red,red,red,blue},
+              "Hybrid metadata resolve without visual coverage retains the original material result");
+        engine.WholeSceneScaleFinalUpscale3DSplitSemantics = oldSplit;
+        engine.WholeSceneScaleFinalUpscale3DSharpenSplitCoverage = oldSharpen;
+        renderer.Reset();
+    }
+
+    static void HybridLCDColourPrecision(GLRenderer& renderer)
+    {
+        renderer.Reset();
+        const bool screens = renderer.GPU.ScreensEnabled;
+        renderer.GPU.ScreensEnabled = true;
+        renderer.DispCntA = renderer.DispCntB = 1u << 16;
+        renderer.MasterBrightnessA = renderer.MasterBrightnessB = 0;
+        std::fill(std::begin(renderer.FinalPassConfig.uScreenSwap),
+                  std::end(renderer.FinalPassConfig.uScreenSwap), 0);
+
+        GLuint texture;
+        glGenTextures(1, &texture);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, texture);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        std::array<std::array<u8, 4>, 64> input{};
+        for (int code = 0; code < 64; ++code)
+            input[code] = {u8(code * 4 + 1), u8((63 - code) * 4 + 2), u8(((code + 32) % 64) * 4 + 3), 255};
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, input.size(), 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, input.data());
+
+        for (unsigned movieMask = 0; movieMask < 4; ++movieMask)
+        {
+            // A detected bitmap movie may supply RGB888 independently on either LCD.
+            renderer.MoviePlanes[0].bitmapColor = (movieMask & 1) != 0;
+            renderer.MoviePlanes[1].bitmapColor = (movieMask & 2) != 0;
+            for (auto purpose : {WholeSceneFinalPassPurpose::ScaledPresentation, WholeSceneFinalPassPurpose::NativeFallback})
+            {
+                renderer.RenderFinalPassToFramebuffer(0, 192, renderer.FPOutputFB[0], renderer.ScreenW,
+                    renderer.ScreenH, renderer.ScaleFactor, texture, texture, purpose);
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, renderer.FPOutputFB[0]);
+                for (int lcd = 0; lcd < 2; ++lcd)
+                {
+                    glReadBuffer(GL_COLOR_ATTACHMENT0 + lcd);
+                    std::vector<std::array<u8, 4>> row(renderer.ScreenW);
+                    glReadPixels(0, 1, renderer.ScreenW, 1, GL_RGBA, GL_UNSIGNED_BYTE, row.data());
+                    // With screen swap clear, engine B drives the top LCD.
+                    const bool movie = (movieMask & (lcd == 0 ? 2u : 1u)) != 0;
+                    const bool enhanced = movie && purpose == WholeSceneFinalPassPurpose::ScaledPresentation;
+                    for (size_t code = 0; code < input.size(); ++code)
+                    {
+                        const auto& actual = row[(2 * code + 1) * row.size() / (2 * input.size())];
+                        auto expected = input[code];
+                        if (!enhanced)
+                        {
+                            for (int channel = 0; channel < 3; ++channel)
+                            {
+                                const int rgb6 = expected[channel] >> 2;
+                                expected[channel] = (rgb6 << 2) | (rgb6 >> 4);
+                            }
+                        }
+                        Check(actual == expected, enhanced ? "movie LCD keeps the scaler's RGB8"
+                                                          : "LCD expands all RGB6 codes by replicating the high bits");
+                    }
+                }
+            }
+        }
+        renderer.MoviePlanes[0].bitmapColor = renderer.MoviePlanes[1].bitmapColor = false;
+        renderer.DispCntA = 2u << 16;
+        renderer.AuxUsageMask = 1;
+        for (int i = 0; i < 256 * 256; ++i)
+            renderer.AuxInputBuffer[0][i] = (i & 31) * 0x421;
+        for (auto purpose : {WholeSceneFinalPassPurpose::ScaledPresentation,
+                             WholeSceneFinalPassPurpose::NativeFallback,
+                             WholeSceneFinalPassPurpose::PhysicalNativeInput})
+        {
+            renderer.RenderFinalPassToFramebuffer(0, 192, renderer.FPOutputFB[0], renderer.ScreenW,
+                renderer.ScreenH, renderer.ScaleFactor, texture, texture, purpose);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, renderer.FPOutputFB[0]);
+            glReadBuffer(GL_COLOR_ATTACHMENT1);
+            std::vector<std::array<u8, 4>> row(renderer.ScreenW);
+            glReadPixels(0, 1, renderer.ScreenW, 1, GL_RGBA, GL_UNSIGNED_BYTE, row.data());
+            for (int x = 0; x < renderer.ScreenW; ++x)
+            {
+                const int rgb6 = ((x / renderer.ScaleFactor) & 31) << 1;
+                const int expected = (rgb6 << 2) | (rgb6 >> 4);
+                Check(row[x][0] == expected && row[x][1] == expected && row[x][2] == expected,
+                      "raw VRAM recovers all RGB555 codes before LCD expansion");
+            }
+        }
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+        glDeleteTextures(1, &texture);
+        renderer.GPU.ScreensEnabled = screens;
+        renderer.Reset();
+        std::puts("[GL lifetime] all RGB6 codes and movie RGB888 passthrough checked on both LCDs");
+    }
+    static void CaptureBitmapLiveSprites(GLRenderer& renderer)
+    {
+        auto& gpu = renderer.GPU;
+        auto& engine = static_cast<GLRenderer2D&>(*renderer.Rend2D_A);
+        auto& regs = gpu.GPU2D_A;
+        gpu.Reset();
+        renderer.Reset();
+        RendererSettings settings{};
+        settings.ScaleFactor = 2;
+        settings.WholeScene2D.Enabled = true;
+        settings.WholeScene2D.Mode = RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale;
+        renderer.SetRenderSettings(settings);
+        engine.SetWholeSceneScaleCaptureBacked(true);
+        gpu.ScreensEnabled = regs.Enabled = true;
+        gpu.ScreenSwap = false;
+        std::fill(std::begin(renderer.FinalPassConfig.uScreenSwap),
+                  std::end(renderer.FinalPassConfig.uScreenSwap), 0);
+
+        // Capture a clean BG0 scene on A before the UI exists. Map it back
+        // as BG2 at a nonzero bank boundary with a live affine sprite.
+        gpu.MapVRAM_AB(0, 0x80);
+        gpu.CaptureCnt = 0x80300010u;
+        gpu.StartScanline(0);
+        gpu.NDS.CancelEvent(Event_LCD);
+        gpu.VCount = 191;
+        gpu.StartScanline(192);
+        gpu.NDS.CancelEvent(Event_LCD);
+        renderer.AllocCapture(0, 0, 3);
+        renderer.CaptureCnt = 0x80300010u;
+        renderer.DispCntA = engine.DispCnt = (1u << 16) | (1u << 8) | 8u | 5u;
+        engine.LayerEnable = 1;
+        engine.LayerConfig.uBGConfig[0].Type = 6;
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, engine.OutputFB);
+        glDrawBuffer(GL_COLOR_ATTACHMENT0);
+        glDisable(GL_SCISSOR_TEST);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        const GLfloat red[] = {1, 0, 0, 1};
+        glClearBufferfv(GL_COLOR, 0, red);
+        renderer.DoCapture(0, 192);
+        Check(renderer.ActiveCaptureBackgroundEpoch[1].Valid, "full capture retains a separate underlay");
+        // Make the clean underlay distinct from both the completed frame
+        // and the black backdrop. This fixture has no live 3D renderer.
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, renderer.ActiveCaptureBackgroundEpochFB[1]);
+        const GLfloat blue[] = {0, 0, 1, 1};
+        glClearBufferfv(GL_COLOR, 0, blue);
+        // The other LCD has its own intervening capture. The BG still
+        // points at the earlier bank and its matching display event.
+        std::fill(std::begin(renderer.FinalPassConfig.uScreenSwap),
+                  std::end(renderer.FinalPassConfig.uScreenSwap), 1);
+        renderer.AllocCapture(3, 0, 3);
+        renderer.CaptureCnt = 0x80330010u;
+        renderer.DoCapture(0, 192);
+        std::fill(std::begin(renderer.FinalPassConfig.uScreenSwap),
+                  std::end(renderer.FinalPassConfig.uScreenSwap), 0);
+        gpu.MapVRAM_AB(0, 0x89);
+        gpu.MapVRAM_AB(1, 0x82);
+        regs.ForcedBlank = false;
+        regs.DispCnt = (1u << 16) | (1u << 12) | (1u << 10) | 5u;
+        regs.LayerEnable = 20;
+        regs.OBJEnable = true;
+        regs.BlendCnt = 0;
+        regs.BGCnt[2] = 0x4887;
+        regs.BGRotA[0] = regs.BGRotD[0] = 256;
+        regs.BGRotB[0] = regs.BGRotC[0] = 0;
+        regs.BGXRefInternal[0] = 0;
+        for (int i = 0; i < 128; ++i) gpu.WriteOAM<u16>(8*i, 0x200);
+        gpu.WriteOAM<u16>(0, 0x100 | 40);
+        gpu.WriteOAM<u16>(4, 0);
+        gpu.WriteOAM<u16>(6, 0);
+        gpu.WriteOAM<u16>(14, 256);
+        gpu.WriteOAM<u16>(22, u16(-256));
+        gpu.WriteOAM<u16>(30, 0);
+        gpu.WritePalette<u16>(0x202, 0x03e0);
+        for (int i = 0; i < 32; ++i) gpu.WriteVRAM_AOBJ<u8>(i, 0x11);
+
+        const auto frame = [&](int x, bool enhance) {
+            engine.SetWholeSceneScaleCaptureBacked(enhance);
+            gpu.WriteOAM<u16>(2, x);
+            for (int y = 0; y < 192; ++y)
+            {
+                gpu.VCount = y;
+                regs.BGYRefInternal[0] = y * 256;
+                engine.DrawSprites(y);
+                engine.DrawScanline(y);
+            }
+            engine.VBlank();
+            const auto sample = [&](int px) {
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, engine.OutputFB);
+                glReadBuffer(GL_COLOR_ATTACHMENT0);
+                u8 pixel[4]{};
+                glReadPixels((px + 4) * 2, 44 * 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+                return std::array<u8,3>{pixel[0],pixel[1],pixel[2]};
+            };
+            if (enhance)
+            {
+                Check(engine.WholeScenePlan.SelectedPath == WholeSceneRenderPath::CaptureBackedHandoff &&
+                      engine.WholeSceneTrace.CaptureRenderAction == WholeSceneCaptureRenderAction::CompositeCurrentOverlay,
+                      "fresh capture with a live sprite must reconstruct the overlay");
+            }
+            else
+                Check(engine.WholeScenePlan.SelectedPath == WholeSceneRenderPath::NativeExactFloor,
+                      "disabled capture enhancement exercises native fallback");
+            const auto ui = sample(x);
+            const auto bg = sample(x == 40 ? 80 : 40);
+            const bool brighten = (regs.BlendCnt & 0xc0u) == 0x80u && regs.EVY;
+            const bool darken = (regs.BlendCnt & 0xc0u) == 0xc0u && regs.EVY;
+            const auto matches = [&](const auto& color, int channel, u32 target) {
+                const bool selected = (regs.BlendCnt & target) != 0;
+                for (int k=0; k<3; ++k)
+                {
+                    const int expected = k==channel ? (selected && darken ? 128 : 252) :
+                        (selected && brighten ? 128 : 0);
+                    if (std::abs(int(color[k])-expected)>6) return false;
+                }
+                return true;
+            };
+            if (enhance && (!matches(ui,1,16u) || !matches(bg,2,4u)))
+                std::fprintf(stderr,"GL capture effect %04x UI %d,%d,%d BG %d,%d,%d\n",
+                    regs.BlendCnt,ui[0],ui[1],ui[2],bg[0],bg[1],bg[2]);
+            Check(matches(ui,1,16u) && (enhance ? matches(bg,2,4u) : bg[1]<50),
+                  "fresh sprite and retained background have independent effects");
+        };
+        frame(40, true);
+        Check(engine.CanOverlayLiveCaptureSprites(0), "aligned full-screen bitmap admits foreground sprites");
+        auto& row = engine.ScanlineConfig.uScanline[44];
+        row.BGOffset[2][0] = 256;
+        Check(!engine.CanOverlayLiveCaptureSprites(0), "one shifted row rejects direct background reuse");
+        row.BGOffset[2][0] = 0;
+        row.BlendCnt = 0x90;
+        row.BlendCoef[2] = 8;
+        Check(engine.CanOverlayLiveCaptureSprites(0), "sprite brightness can use overlay endpoints");
+        row.BlendCnt = 0x0450;
+        row.BlendCoef[0] = row.BlendCoef[1] = 8;
+        Check(!engine.CanOverlayLiveCaptureSprites(0), "active OBJ over BG alpha retains ordinary composition");
+        row.BlendCnt = 0x2044;
+        Check(!engine.CanOverlayLiveCaptureSprites(0), "BG over backdrop is a possible blend");
+        row.BlendCoef[0] = row.BlendCoef[1] = row.BlendCoef[2] = 0;
+        row.BlendCnt = 0;
+        auto& sprite = engine.SpriteConfig.uOAM[0];
+        sprite.Mosaic = 1;
+        Check(engine.CanOverlayLiveCaptureSprites(0), "one-pixel mosaic does not change the UI");
+        row.MosaicSize[3] = 1;
+        Check(!engine.CanOverlayLiveCaptureSprites(0), "one row of vertical mosaic requires composition");
+        row.MosaicSize[3] = 0;
+        sprite.Mosaic = 0;
+        const u32 priority = sprite.BGPrio;
+        sprite.BGPrio = 2;
+        row.BGPrio[2] = 1;
+        Check(!engine.CanOverlayLiveCaptureSprites(0), "sprites behind the bitmap cannot become foreground");
+        sprite.BGPrio = priority;
+        row.BGPrio[2] = 3;
+        frame(80, true);
+        frame(40, false);
+        frame(80, false);
+        frame(40, true);
+        regs.BlendCnt = 0x94;
+        regs.EVY = 0;
+        frame(80, true);
+        regs.EVY = 8;
+        for (u32 control : {0x84u,0x90u,0x94u,0xc4u,0xd0u,0xd4u})
+        {
+            regs.BlendCnt = control;
+            frame(80, true);
+        }
+        regs.EVA = regs.EVB = 8;
+        for (u32 control : {0x1044u,0x0250u,0x0441u})
+        {
+            regs.BlendCnt = control;
+            frame(40, true);
+        }
+        regs.BlendCnt = 0x0450;
+        regs.EVA = 16;
+        regs.EVB = 0;
+        frame(80, true);
+        Check(glGetError() == GL_NO_ERROR, "live capture sprite GL state");
+    }
+
+    static void CaptureBackedPartialFrame(GLRenderer& renderer)
+    {
+        constexpr u32 bank = 0;
+        constexpr int firstStart = 37, firstEnd = 81;
+        constexpr int secondStart = 112, secondEnd = 159;
+        auto& engine = static_cast<GLRenderer2D&>(*renderer.Rend2D_A);
+        auto& gpu = renderer.GPU;
+        const bool oldScreens = gpu.ScreensEnabled;
+        const bool oldCaptureEnabled = gpu.CaptureEnable;
+        const bool oldSwap = gpu.ScreenSwap;
+        const auto oldMode = engine.WholeSceneScaleMode;
+        const bool oldScaleRequested = engine.WholeSceneScaleRequested;
+        const bool oldCaptureBacked = engine.WholeSceneScaleCaptureBacked;
+        renderer.Reset();
+
+        gpu.ScreensEnabled = true;
+        gpu.CaptureEnable = false;
+        gpu.ScreenSwap = false;
+        std::fill(std::begin(renderer.FinalPassConfig.uScreenSwap),
+                  std::end(renderer.FinalPassConfig.uScreenSwap), 0);
+        engine.SetWholeSceneScaleMode(RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale);
+        engine.SetWholeSceneScaleRequested(true);
+        engine.SetWholeSceneScaleCaptureBacked(true);
+        engine.UnitEnabled = true;
+        engine.ForcedBlank = false;
+        engine.OBJEnable = false;
+        engine.NumSprites = 0;
+        engine.BlendCnt = 0;
+
+        // Seed a deterministic Engine A source with visibly different rows,
+        // then use the real capture and event-publication path. Publish
+        // the GPU's page ownership as well as the GL capture product.
+        const auto oldMapping = gpu.VRAMCNT[bank];
+        const auto oldVCount = gpu.VCount;
+        const auto oldControl = gpu.CaptureCnt;
+        gpu.MapVRAM_AB(bank, 0x80);
+        gpu.CaptureCnt = 0x80300010u;
+        gpu.StartScanline(0);
+        gpu.NDS.CancelEvent(Event_LCD);
+        gpu.VCount = 191;
+        gpu.StartScanline(192);
+        gpu.NDS.CancelEvent(Event_LCD);
+        // Leave LCDC before the auxiliary-input controls below. Otherwise
+        // they read the retained capture as feedback instead of the upload.
+        gpu.MapVRAM_AB(bank, 0x81);
+        renderer.AllocCapture(bank, 0, 3);
+        renderer.CaptureCnt = 0x80300010u;
+        renderer.DispCntA = engine.DispCnt = (1u << 16) | (1u << 8) | (1u << 3);
+        engine.LayerEnable = 1;
+        engine.LayerConfig.uBGConfig[0].Type = 6;
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, engine.OutputFB);
+        glDrawBuffer(GL_COLOR_ATTACHMENT0);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        const GLfloat red[] = {1, 0, 0, 1};
+        const GLfloat green[] = {0, 1, 0, 1};
+        const GLfloat blue[] = {0, 0, 1, 1};
+        glDisable(GL_SCISSOR_TEST);
+        glClearBufferfv(GL_COLOR, 0, red);
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(0, 57 * engine.ScaleFactor, engine.ScreenW, 76 * engine.ScaleFactor);
+        glClearBufferfv(GL_COLOR, 0, green);
+        glDisable(GL_SCISSOR_TEST);
+        // Mode 3 must upload B exactly as mode 2 does. Seed the actual
+        // auxiliary input rather than relying on a texture left by a test.
+        const u32 direct = renderer.CaptureCnt;
+        for (u32 mode : {3u, 2u})
+        {
+            const u16 b = mode == 3 ? 0xfc00 : 0x83e0;
+            std::fill_n(renderer.AuxInputBuffer[0], 256 * 256, b);
+            renderer.CaptureCnt = (direct & ~31u) | (mode << 29) | 0x0808;
+            renderer.DoCapture(0, 192);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, renderer.CaptureOutput256FB[bank]);
+            glReadBuffer(GL_COLOR_ATTACHMENT0);
+            u8 pixel[4]{};
+            glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+            Check(pixel[0] == 128 && pixel[mode == 3 ? 2 : 1] == 128 && pixel[3] == 255,
+                  "both blend modes combine A with the current VRAM input");
+        }
+        renderer.CaptureCnt = direct;
+        renderer.DoCapture(0, 192);
+
+        const auto& event = renderer.HighResDisplayCapture256Event[bank];
+        const u64 eventSerial = event.Serial;
+        const GLuint product = renderer.HighResDisplayCaptureFullTex[bank];
+        Check(event.Valid && eventSerial && product &&
+              event.RejectReason == GLRenderer::HighResCaptureRejectReason::None &&
+              event.SourceKind == GLRenderer::HighResCaptureSourceKind::CleanEngineA2DOutput &&
+              (event.ProductMask & GLRenderer::HighResCaptureProductFullEquivalent),
+              "capture-band fixture publishes a full Engine A product");
+
+        const auto read = [&](GLuint texture) {
+            std::vector<u8> pixels(engine.ScreenW * engine.ScreenH * 4);
+            glBindTexture(GL_TEXTURE_2D, texture);
+            glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+            return pixels;
+        };
+        const auto captured = read(product);
+        const auto rowSize = static_cast<size_t>(engine.ScreenW) * 4;
+        Check(captured[0] > captured[1] &&
+              captured[60 * engine.ScaleFactor * rowSize + 1] >
+                  captured[60 * engine.ScaleFactor * rowSize],
+              "captured source contains distinct row markers");
+
+        // Replay the renderer's cached BG2 state for two disjoint bands. The
+        // untouched blue rows detect overdraw, and the stripe detects Y shifts.
+        engine.DispCnt = (1u << 16) | (1u << 10) | 5;
+        engine.LayerEnable = 1u << 2;
+        engine.LayerConfig.uBGConfig[0].Type = 0;
+        engine.BGCnt[2] = 0x4084;
+        auto& bitmap = engine.LayerConfig.uBGConfig[2];
+        bitmap.Type = 8;
+        bitmap.TileOffset = bank;
+        bitmap.MapOffset = 0;
+        bitmap.Size[0] = bitmap.Size[1] = 256;
+        engine.ScanlineConfig = {};
+        for (int y = 0; y < 192; ++y)
+        {
+            if ((y < firstStart || y >= firstEnd) && (y < secondStart || y >= secondEnd))
+                continue;
+            auto& row = engine.ScanlineConfig.uScanline[y];
+            for (auto& priority : row.BGPrio) priority = ~0u;
+            row.BGPrio[2] = 0;
+            row.BGRotscale[0][0] = row.BGRotscale[0][3] = 256;
+            row.BGOffset[2][1] = y * 256;
+        }
+        Check(!engine.CanUseCaptureBitmap(bank, false), "two identity bands do not prove the full screen");
+        auto& lastX = engine.ScanlineConfig.uScanline[firstEnd-1].BGOffset[2][0];
+        lastX = 128;
+        Check(!engine.CanUseCaptureBitmap(bank, false, firstStart, firstEnd),
+              "a fractional shift on the final row rules out a direct band copy");
+        lastX = 0;
+        engine.WholeSceneScaleState = engine.ClassifyWholeSceneScalePath();
+        Check(engine.WholeSceneScaleState == WholeSceneScaleEligibility::CaptureBackedBG,
+              "captured BG is eligible for Source-A replacement");
+
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, engine.OutputFB);
+        glDrawBuffer(GL_COLOR_ATTACHMENT0);
+        glClearBufferfv(GL_COLOR, 0, blue);
+        auto expected = read(engine.OutputTex);
+        const auto replayBand = [&](int start, int end) {
+            engine.RenderScreen(start, end);
+            const auto& trace = engine.WholeSceneTrace;
+            Check(engine.WholeScenePlan.ExecutionKind == WholeSceneOutputExecutionKind::CaptureBackedPlan &&
+                  engine.WholeScenePlan.ExecutionYStart == start &&
+                  engine.WholeScenePlan.ExecutionYEnd == end &&
+                  engine.PreparedPresentation.Path == WholeSceneRenderPath::SourceACaptureReplacement &&
+                  engine.PreparedPresentation.YStart == start && engine.PreparedPresentation.YEnd == end &&
+                  trace.CaptureProductKind == WholeSceneCaptureProductKind::FullCaptureProduct &&
+                  trace.CaptureProductUseAccepted &&
+                  trace.SourceAChosenProductCaptureEventSerial == eventSerial &&
+                  trace.SourceAChosenProductCaptureBank == bank,
+                  "partial band must consume the accepted capture event");
+            const auto first = start * engine.ScaleFactor * rowSize;
+            const auto last = end * engine.ScaleFactor * rowSize;
+            std::copy(captured.begin() + first, captured.begin() + last, expected.begin() + first);
+            Check(read(engine.OutputTex) == expected, "capture-backed rendering changes exactly the requested rows");
+        };
+        replayBand(firstStart, firstEnd);
+        replayBand(secondStart, secondEnd);
+
+        // The old area test accepted duplicate tiles with a missing cell.
+        // OAM encodes the bottom row of this grid with signed Y = -128.
+        const auto oldSprites = engine.SpriteConfig;
+        const auto oldLayers = engine.LayerEnable;
+        engine.LayerEnable = 16;
+        engine.OBJEnable = true;
+        engine.NumSprites = 12;
+        for (int i = 0; i < 12; ++i)
+        {
+            const int x = (3 - i % 4) * 64, y = i / 4 * 64;
+            auto& s = engine.SpriteConfig.uOAM[i];
+            s = {};
+            s.Type = 4;
+            s.OBJMode = 3;
+            s.PalOffset = 16;
+            s.Rotscale = ~0u;
+            s.TileOffset = y*512 + x*2;
+            s.TileStride = bank;
+            s.Position[0] = x;
+            s.Position[1] = s8(y);
+            s.Size[0] = s.Size[1] = s.BoundSize[0] = s.BoundSize[1] = 64;
+        }
+        const auto proof = [&]() { return engine.BuildVisibleOBJCaptureDebug(); };
+        Check(proof().FullScreen, "reversed 4x3 bitmap OBJ grid is an identity LCD");
+        auto& tile = engine.SpriteConfig.uOAM[9];
+        const auto original = tile;
+        tile = engine.SpriteConfig.uOAM[10];
+        Check(!proof().FullScreen && !proof().FullWidthTopStrip, "duplicate tile leaves a hole");
+        tile = original;
+        tile.TileOffset ^= 16;
+        Check(!proof().FullScreen, "misaddressed OBJ is not an LCD copy");
+        tile = original;
+        tile.PalOffset = 8;
+        Check(!proof().FullScreen, "translucent bitmap needs real composition");
+        engine.NumSprites = 8;
+        Check(!proof().FullScreen && proof().FullWidthTopStrip, "exact 256x128 strip keeps its own route");
+        engine.SpriteConfig = oldSprites;
+        engine.LayerEnable = oldLayers;
+        engine.OBJEnable = false;
+        engine.NumSprites = 0;
+        renderer.AllocCapture(bank, 0, 3);
+        Check(engine.ChooseWholeSceneCaptureBackedPlan(firstStart, firstEnd).Kind ==
+                  WholeSceneCaptureBackedPlanKind::None,
+              "a new capture allocation removes the old event from partial-band selection");
+
+        gpu.MapVRAM_AB(bank, oldMapping);
+        gpu.VCount = oldVCount;
+        gpu.CaptureCnt = oldControl;
+        renderer.Reset();
+        engine.SetWholeSceneScaleMode(oldMode);
+        engine.SetWholeSceneScaleRequested(oldScaleRequested);
+        engine.SetWholeSceneScaleCaptureBacked(oldCaptureBacked);
+        gpu.ScreensEnabled = oldScreens;
+        gpu.CaptureEnable = oldCaptureEnabled;
+        gpu.ScreenSwap = oldSwap;
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        Check(glGetError() == GL_NO_ERROR, "capture-backed partial-frame GL state");
+    }
+
+    static void CaptureReadbackReuse(GLRenderer& renderer)
+    {
+        constexpr u32 bank = 0;
+        auto& gpu = renderer.GPU;
+        auto* vram = gpu.VRAM[bank];
+        const std::vector<u8> original(vram, vram + 0x20000);
+        const auto originalDirty = gpu.VRAMDirty[bank];
+        const GLfloat red[] = {1, 0, 0, 1};
+        const GLfloat blue[] = {0, 0, 1, 1};
+        auto fill = [&](GLuint fb, const GLfloat* color) {
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb);
+            glDrawBuffer(GL_COLOR_ATTACHMENT0);
+            glDisable(GL_SCISSOR_TEST);
+            glDisable(GL_BLEND);
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            glClearBufferfv(GL_COLOR, 0, color);
+        };
+
+        // Exercise the separate 128-wide texture and a wrapped 256-wide capture.
+        for (u32 len : {0u, 2u})
+        {
+            constexpr u32 start = 3;
+            const GLuint fb = len == 0 ? renderer.CaptureOutput128FB[start] : renderer.CaptureOutput256FB[bank];
+            renderer.AllocCapture(bank, start, len);
+            fill(fb, red);
+            const size_t reads = CaptureReadbacks;
+            renderer.SyncVRAMCapture(bank, start, len, true, false);
+            Check(CaptureReadbacks > reads && gpu.VRAMDirty[bank][start * 64], "initial capture readback reaches native VRAM");
+            const size_t afterRead = CaptureReadbacks;
+            const size_t draws = DrawArraysCalls;
+            const std::vector<u8> expected(vram, vram + 0x20000);
+            gpu.VRAMDirty[bank][start * 64] = false;
+            renderer.WideFeedbackSerial[bank] = 7;
+            renderer.LastDisplayCapture256Debug[bank].Valid = true;
+            renderer.SyncVRAMCapture(bank, start, len, true, true, CaptureSync::BeforeWrite);
+            Check(CaptureReadbacks == afterRead && DrawArraysCalls == draws, "completed pre-write sync skips the transfer and downscale");
+            Check(std::memcmp(vram, expected.data(), expected.size()) == 0 && gpu.VRAMDirty[bank][start * 64],
+                  "reused readback preserves native bytes and dirty tracking");
+            Check(renderer.WideFeedbackSerial[bank] == 0 && !renderer.LastDisplayCapture256Debug[bank].Valid,
+                  "reused readback still invalidates capture metadata");
+
+            // A read issued while capture is in progress cannot prove coherence.
+            renderer.SyncVRAMCapture(bank, start, len, false, false);
+            fill(fb, blue);
+            // Simulate scanout rows staged before a write invalidates the capture.
+            // A wrapped capture also owns row zero; a 128-wide capture at block 3 does not.
+            const u32 row = 4;
+            const s8 allocation = (bank << 2) | start;
+            const s16 offset = start * 64;
+            constexpr u16 stale = 0x1234;
+            auto* aux = renderer.AuxInputBuffer[0];
+            for (u32 y : {row, row + 1, row + 2, 0u})
+                aux[y * 256] = stale;
+            renderer.DisplayCaptureRows[row] = {offset, allocation, true};
+            renderer.DisplayCaptureRows[row + 1] = {offset, s8(allocation + 4), true}; // same offset, another bank
+            renderer.DisplayCaptureRows[row + 2] = {};          // guest pixels already sampled
+            renderer.DisplayCaptureRows[0] = {0, allocation, true};
+            const size_t partialReads = CaptureReadbacks;
+            renderer.SyncVRAMCapture(bank, start, len, true, true, CaptureSync::BeforeWrite);
+            Check(CaptureReadbacks > partialReads && std::memcmp(vram, expected.data(), expected.size()) != 0,
+                  "a partial readback cannot stand in for a completed capture");
+            Check(aux[row * 256] != stale && std::memcmp(aux + row * 256, vram + (row + offset) * 512, 512) == 0 &&
+                  !renderer.DisplayCaptureRows[row].pending, "refresh the pending scanline from the native readback");
+            Check(aux[(row + 1) * 256] == stale && aux[(row + 2) * 256] == stale,
+                  "preserve other-bank and raw scanout samples");
+            Check(len == 0 ? aux[0] == stale : (aux[0] != stale && std::memcmp(aux, vram, 512) == 0),
+                  "repair only rows within the capture's wrapped bank range");
+        }
+
+        renderer.DisplayCaptureRows[4] = {188, 3, true};
+        renderer.DisplayCaptureRows[0] = {0, 0, true};
+        renderer.CaptureCnt = 3u << 18;
+        renderer.DoCapture(0, 128);
+        Check(!renderer.DisplayCaptureRows[4].pending && renderer.DisplayCaptureRows[0].pending,
+              "128-wide capture writes retire scanout samples at their DS bank offset");
+        renderer.SyncVRAMCapture(bank, 0, 0, true, false);
+        renderer.CaptureCnt = 0;
+        renderer.DoCapture(0, 128);
+        const size_t beforeWrite = CaptureReadbacks;
+        renderer.SyncVRAMCapture(bank, 0, 0, true, true, CaptureSync::BeforeWrite);
+        Check(CaptureReadbacks == beforeWrite + 1, "a later capture draw invalidates an earlier readback");
+        std::memcpy(vram, original.data(), original.size());
+        gpu.VRAMDirty[bank] = originalDirty;
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        renderer.Reset();
+        Check(glGetError() == GL_NO_ERROR, "capture readback reuse GL state");
+    }
+
     static void CopiedCaptureStorage(GLRenderer& renderer)
     {
         renderer.ClearCopiedCaptures();
@@ -753,11 +2235,15 @@ struct GLRendererLifetimeTestAccess
         const GLfloat scenery[]={20.f/255,40.f/255,60.f/255,1};
         const GLfloat native[]={220.f/255,80.f/255,100.f/255,1};
         const GLenum outputs[]={GL_COLOR_ATTACHMENT0,GL_COLOR_ATTACHMENT1};
-        for(int mode=0;mode<3;++mode)
+        for(int mode=0;mode<5;++mode)
         {
-            WideMelon::ExpandNarrowBorders=mode!=2;
+            WideMelon::ExpandNarrowBorders=mode<2;
+            const u8 width=mode==0?2:mode==3?1:mode==4?7:0;
             for(int y=0;y<192;++y) for(int screen=0;screen<2;++screen)
-                renderer.WideNarrowBorderRows[y][screen]=mode==1?0:(y/(screen?11:7))%4;
+            {
+                const int sides=(y/(screen?11:7))%4;
+                renderer.WideHorizontalRepair[y][screen]={u8((sides&1)?width:0),u8((sides&2)?width:0)};
+            }
             for(int x=0;x<256;++x) for(int screen=0;screen<2;++screen)
                 renderer.WideNarrowBorderColumns[x][screen]=mode==1?0:(x/(screen?17:13))%4;
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER,renderer.WideOutputFB[renderer.BackBuffer]);
@@ -781,10 +2267,10 @@ struct GLRendererLifetimeTestAccess
                 {
                     const int nx=(x-left)/scale,ny=(y-top)/scale;
                     const bool inside=x>=left&&x<left+256*scale&&y>=top&&y<top+192*scale;
-                    const u8 rows=inside?renderer.WideNarrowBorderRows[ny][screen]:0;
+                    const u8 rows=inside?(ny/(screen?11:7))%4:0;
                     const u8 cols=inside?renderer.WideNarrowBorderColumns[nx][screen]:0;
-                    const bool border=mode!=2&&inside&&((nx<2&&(rows&1))||(nx>=254&&(rows&2))||
-                        (ny<2&&(cols&1))||(ny>=190&&(cols&2)));
+                    const bool border=inside&&((nx<width&&(rows&1))||(nx>=256-width&&(rows&2))||
+                        (mode<2&&((ny<2&&(cols&1))||(ny>=190&&(cols&2)))));
                     const std::array<u8,4> expected=inside&&!border?std::array<u8,4>{220,80,100,255}:
                         std::array<u8,4>{20,40,60,255};
                     Check(std::memcmp(pixels.data()+(y*w+x)*4,expected.data(),4)==0,
@@ -831,20 +2317,20 @@ struct GLRendererLifetimeTestAccess
         // allocation. Forced reconstruction must still reproduce current art.
         glActiveTexture(GL_TEXTURE0);
         for (int index = 0; index < 2; ++index)
-            for (int i = 0; i <= engine.ReconstructionScratchEntries; ++i)
+            for (int i = 0; i <= engine.Scratch.ReconstructionScratchEntries; ++i)
             {
-                Check(engine.EnsureCuNNyWorkTexture(index,13+i,17), "scratch eviction before reconstruction");
+                Check(engine.Scratch.EnsureWorkTexture(index,13+i,17), "scratch eviction before reconstruction");
                 std::vector<float> poison((13+i)*17*4,1.0f);
                 glTexSubImage2D(GL_TEXTURE_2D,0,0,0,13+i,17,GL_RGBA,GL_FLOAT,poison.data());
             }
-        for (int i = 0; i <= engine.ReconstructionScratchEntries; ++i)
+        for (int i = 0; i <= engine.Scratch.ReconstructionScratchEntries; ++i)
         {
             const int w = 13+i, h = 17;
-            Check(engine.EnsureStrictAffineCuNNy2xTexture(w*2,h*2) &&
-                  engine.EnsureReconstructionAlphaTextures(w,h,4), "result/alpha eviction before reconstruction");
+            Check(engine.Scratch.EnsureResultTexture(w*2,h*2) &&
+                  engine.Scratch.EnsureAlphaTextures(w,h,4), "result/alpha eviction before reconstruction");
             for (int role = 0; role < 4; ++role)
             {
-                const GLuint texture = role == 0 ? engine.StrictAffineCuNNy2xTex : engine.ReconstructionAlphaWorkTex[role-1];
+                const GLuint texture = role == 0 ? engine.Scratch.ResultTexture() : engine.Scratch.AlphaTexture(role-1);
                 const int scale = role == 0 ? 2 : role == 1 ? 1 : 4;
                 std::vector<float> poison(w*h*scale*scale*4,1.0f);
                 glBindTexture(GL_TEXTURE_2D,texture);
@@ -885,10 +2371,10 @@ struct GLRendererLifetimeTestAccess
         auto& engine = static_cast<GLRenderer2D&>(*(engineB ? renderer.Rend2D_B : renderer.Rend2D_A));
         const auto acquire = [&](int w, int h) {
             glActiveTexture(GL_TEXTURE0);
-            Check(engine.EnsureStrictAffineCuNNy2xTexture(w*2,h*2) &&
-                  engine.EnsureReconstructionAlphaTextures(w,h,4), "result/alpha scratch allocation");
-            std::array<GLuint,4> names{engine.StrictAffineCuNNy2xTex,
-                engine.ReconstructionAlphaWorkTex[0],engine.ReconstructionAlphaWorkTex[1],engine.ReconstructionAlphaWorkTex[2]};
+            Check(engine.Scratch.EnsureResultTexture(w*2,h*2) &&
+                  engine.Scratch.EnsureAlphaTextures(w,h,4), "result/alpha scratch allocation");
+            std::array<GLuint,4> names{engine.Scratch.ResultTexture(),
+                engine.Scratch.AlphaTexture(0),engine.Scratch.AlphaTexture(1),engine.Scratch.AlphaTexture(2)};
             for (int role = 0; role < 4; ++role)
             {
                 glBindTexture(GL_TEXTURE_2D,names[role]);
@@ -909,52 +2395,52 @@ struct GLRendererLifetimeTestAccess
                 Check(acquire(sizes[i][0],sizes[i][1]) == warm[i], "warm result and alpha texture names persist");
         Check(Textures.Created == created && TextureStorageCalls == storage,
               "alternating sprite/background sizes perform no warm result/alpha allocation");
-        Check(engine.EnsureStrictAffineCuNNy2xTexture(8,8), "result input allocation");
-        const auto input = engine.StrictAffineCuNNy2xTex;
+        Check(engine.Scratch.EnsureResultTexture(8,8), "result input allocation");
+        const auto input = engine.Scratch.ResultTexture();
         std::array<float,8*8*4> pattern{}, actual{};
         for (size_t i = 0; i < pattern.size(); ++i) pattern[i] = float(i%16)/16;
         glTexSubImage2D(GL_TEXTURE_2D,0,0,0,8,8,GL_RGBA,GL_FLOAT,pattern.data());
         for (int i = 0; i < 6; ++i)
-            Check(engine.EnsureReconstructionAlphaTextures(13+i,17,4), "alpha eviction pressure");
+            Check(engine.Scratch.EnsureAlphaTextures(13+i,17,4), "alpha eviction pressure");
         glBindTexture(GL_TEXTURE_2D,input);
         glGetTexImage(GL_TEXTURE_2D,0,GL_RGBA,GL_FLOAT,actual.data());
         Check(actual == pattern, "alpha allocation cannot evict a live RGB input");
-        for (auto* set : {&engine.CuNNyResultScratch,&engine.AlphaScratch[0],&engine.AlphaScratch[1],&engine.AlphaScratch[2]})
+        for (auto* set : {&engine.Scratch.CuNNyResultScratch,&engine.Scratch.AlphaScratch[0],&engine.Scratch.AlphaScratch[1],&engine.Scratch.AlphaScratch[2]})
         {
             u64 bytes = 0; int count = 0;
             for (auto& entry : set->Entries) { bytes += entry.Bytes(); count += entry.Texture != 0; }
-            Check(bytes <= engine.ReconstructionResultBudget && count <= engine.ReconstructionScratchEntries,
+            Check(bytes <= engine.Scratch.ReconstructionResultBudget && count <= engine.Scratch.ReconstructionScratchEntries,
                   "each result/alpha role obeys retention limits");
         }
-        Check(engine.EnsureStrictAffineCuNNy2xTexture(1024,1025), "oversized result working texture");
-        const auto large = engine.StrictAffineCuNNy2xTex;
+        Check(engine.Scratch.EnsureResultTexture(1024,1025), "oversized result working texture");
+        const auto large = engine.Scratch.ResultTexture();
         const auto largeStorage = TextureStorageCalls;
-        Check(engine.EnsureStrictAffineCuNNy2xTexture(1024,1025) && engine.StrictAffineCuNNy2xTex == large &&
+        Check(engine.Scratch.EnsureResultTexture(1024,1025) && engine.Scratch.ResultTexture() == large &&
               TextureStorageCalls == largeStorage, "oversized result reused");
-        for (auto& entry : engine.CuNNyResultScratch.Entries) Check(!entry.Texture, "oversized result drops retained small entries");
-        Check(engine.EnsureStrictAffineCuNNy2xTexture(8,8) && !engine.CuNNyResultScratch.Large.Texture,
+        for (auto& entry : engine.Scratch.CuNNyResultScratch.Entries) Check(!entry.Texture, "oversized result drops retained small entries");
+        Check(engine.Scratch.EnsureResultTexture(8,8) && !engine.Scratch.CuNNyResultScratch.Large.Texture,
               "return to ordinary dimensions releases oversized result");
-        const auto normal = engine.StrictAffineCuNNy2xTex;
+        const auto normal = engine.Scratch.ResultTexture();
         engine.ResolvedOrdinaryOBJValid = engine.ResolvedOrdinaryOBJArtworkChecked = true;
         engine.Reset();
         Check(!engine.ResolvedOrdinaryOBJValid && !engine.ResolvedOrdinaryOBJArtworkChecked,
               "reset invalidates ordinary output and dependency signature");
         engine.SetScaleFactor(3); engine.SetScaleFactor(2);
-        Check(engine.EnsureStrictAffineCuNNy2xTexture(8,8) && engine.StrictAffineCuNNy2xTex == normal,
+        Check(engine.Scratch.EnsureResultTexture(8,8) && engine.Scratch.ResultTexture() == normal,
               "dimension-keyed result storage survives reset and scale changes");
         const auto beforeInvalid = Textures.Created;
         GLint maximum = 0; glGetIntegerv(GL_MAX_TEXTURE_SIZE,&maximum);
-        Check(!engine.EnsureReconstructionAlphaTextures(0,8,4) &&
-              !engine.EnsureReconstructionAlphaTextures(8,8,3) &&
-              !engine.EnsureReconstructionAlphaTextures(maximum,8,4) &&
-              !engine.EnsureStrictAffineCuNNy2xTexture(maximum+1,8), "invalid result/alpha sizes rejected");
+        Check(!engine.Scratch.EnsureAlphaTextures(0,8,4) &&
+              !engine.Scratch.EnsureAlphaTextures(8,8,3) &&
+              !engine.Scratch.EnsureAlphaTextures(maximum,8,4) &&
+              !engine.Scratch.EnsureResultTexture(maximum+1,8), "invalid result/alpha sizes rejected");
         Check(Textures.Created == beforeInvalid, "invalid result/alpha requests allocate nothing");
         const auto live = Textures.Live.size();
         FailScratchAllocation = true;
-        const bool ok = engine.EnsureReconstructionAlphaTextures(63,61,4);
+        const bool ok = engine.Scratch.EnsureAlphaTextures(63,61,4);
         FailScratchAllocation = false;
         Check(!ok && Textures.Live.size() <= live, "failed alpha allocation releases its name");
-        Check(engine.EnsureReconstructionAlphaTextures(63,61,4), "alpha recovers after storage allocation failure");
+        Check(engine.Scratch.EnsureAlphaTextures(63,61,4), "alpha recovers after storage allocation failure");
         Check(glGetError() == GL_NO_ERROR, "result/alpha scratch GL operations");
         std::printf("[GL lifetime] bounded result/alpha scratch engine %c passed\n",engineB?'B':'A');
     }
@@ -1045,6 +2531,26 @@ struct GLRendererLifetimeTestAccess
             bool visible = false;
             for (size_t p = 3; p < size_t(engine.ScreenW*engine.ScreenH*4); p += 4) visible |= original[p] != 0;
             Check(visible, "ordinary surface fixture contains visible reconstructed artwork");
+            // The affine sprite begins at x=40. Its padded replacement
+            // region reaches the ordinary sprite at x=20..35, even though
+            // their native bounds do not overlap.
+            engine.WholeSceneTrace = {};
+            Check(!engine.PrepareLocalizedOrdinaryOBJ(40,0,56,16,model),
+                  "a distant ordinary layer must not launch a localized merge");
+            Check(engine.PrepareLocalizedOrdinaryOBJ(28,0,68,28,model) &&
+                  engine.WholeSceneTrace.StrictAffineResolvedOBJOrdinaryProductReused,
+                  "the patch margin must preserve the filtered ordinary layer");
+            engine.SpriteBandCount = 1;
+            Check(!engine.PrepareLocalizedOrdinaryOBJ(28,0,68,28,model),
+                  "a historical sprite band cannot be replaced by live OAM");
+            engine.SpriteBandCount = 0;
+            engine.SpriteConfig.uOAM[1].Position[1] = u32(-8);
+            upload(false);
+            Check(engine.PrepareLocalizedOrdinaryOBJ(28,0,68,6,model),
+                  "a wrapped ordinary sprite reaches the top of the patch");
+            engine.SpriteConfig.uOAM[1].Position[1] = 0;
+            upload(false);
+            prepare(false);
             upload(); prepare(true);
             engine.UploadedOBJVRAM[40000] ^= 255;
             engine.UploadedOBJVRAM[8192] ^= 255; // affine-only sprite
@@ -1094,12 +2600,12 @@ struct GLRendererLifetimeTestAccess
         auto& engine = static_cast<GLRenderer2D&>(*(engineB ? renderer.Rend2D_B : renderer.Rend2D_A));
         glActiveTexture(GL_TEXTURE0);
         const auto acquire = [&](int index, int w, int h) {
-            Check(engine.EnsureCuNNyWorkTexture(index,w,h), "scratch allocation");
+            Check(engine.Scratch.EnsureWorkTexture(index,w,h), "scratch allocation");
             GLint actualW = 0, actualH = 0;
             glGetTexLevelParameteriv(GL_TEXTURE_2D,0,GL_TEXTURE_WIDTH,&actualW);
             glGetTexLevelParameteriv(GL_TEXTURE_2D,0,GL_TEXTURE_HEIGHT,&actualH);
             Check(actualW == w && actualH == h, "scratch preserves exact sampling dimensions");
-            return engine.CuNNyWorkTex[index];
+            return engine.Scratch.WorkTexture(index);
         };
         // Animal Crossing: two CuNNy textures, then four NNEDI3 sizes. Once
         // warm, the whole sequence must allocate nothing and reuse every name.
@@ -1120,12 +2626,12 @@ struct GLRendererLifetimeTestAccess
         for (size_t i = 0; i < pattern.size(); ++i) pattern[i] = float(i%16)/16;
         glTexSubImage2D(GL_TEXTURE_2D,0,0,0,8,8,GL_RGBA,GL_FLOAT,pattern.data());
         const auto bounded = [&] {
-            for (auto& index : engine.CuNNyScratch)
+            for (auto& index : engine.Scratch.CuNNyScratch)
             {
                 u64 bytes = 0; int count = 0;
                 for (auto& entry : index) { bytes += entry.Bytes(); count += entry.Texture != 0; }
-                Check(bytes <= engine.ReconstructionScratchBudget, "retained scratch byte limit");
-                Check(count <= engine.ReconstructionScratchEntries, "retained scratch entry limit");
+                Check(bytes <= engine.Scratch.ReconstructionScratchBudget, "retained scratch byte limit");
+                Check(count <= engine.Scratch.ReconstructionScratchEntries, "retained scratch entry limit");
             }
             Check(glIsTexture(input), "output eviction preserves other ping-pong input");
         };
@@ -1141,12 +2647,12 @@ struct GLRendererLifetimeTestAccess
 
         const GLuint large = acquire(0,2048,1025);
         Check(acquire(0,2048,1025) == large, "oversized working allocation reused");
-        for (auto& entry : engine.CuNNyScratch[0])
+        for (auto& entry : engine.Scratch.CuNNyScratch[0])
             Check(!entry.Texture, "oversized request releases ordinary pool for its index");
         bounded();
         acquire(0,2048,1026); bounded();
         acquire(0,8,8);
-        Check(!engine.CuNNyLargeScratch[0].Texture, "oversized scratch released at ordinary sizes");
+        Check(!engine.Scratch.CuNNyLargeScratch[0].Texture, "oversized scratch released at ordinary sizes");
         glBindTexture(GL_TEXTURE_2D,input);
         glGetTexImage(GL_TEXTURE_2D,0,GL_RGBA,GL_FLOAT,read.data());
         Check(read == pattern, "eviction preserves input texels");
@@ -1155,16 +2661,16 @@ struct GLRendererLifetimeTestAccess
         Check(acquire(1,8,8) == input, "reset and scale changes retain dimension-keyed scratch");
 
         const auto beforeInvalid = Textures.Created;
-        Check(!engine.EnsureCuNNyWorkTexture(-1,8,8) &&
-              !engine.EnsureCuNNyWorkTexture(2,8,8) &&
-              !engine.EnsureCuNNyWorkTexture(0,0,8) &&
-              !engine.EnsureCuNNyWorkTexture(0,8,-1), "invalid scratch requests rejected");
+        Check(!engine.Scratch.EnsureWorkTexture(-1,8,8) &&
+              !engine.Scratch.EnsureWorkTexture(2,8,8) &&
+              !engine.Scratch.EnsureWorkTexture(0,0,8) &&
+              !engine.Scratch.EnsureWorkTexture(0,8,-1), "invalid scratch requests rejected");
         GLint maximum = 0; glGetIntegerv(GL_MAX_TEXTURE_SIZE,&maximum);
-        Check(!engine.EnsureCuNNyWorkTexture(0,maximum+1,8), "unsupported scratch dimensions rejected");
+        Check(!engine.Scratch.EnsureWorkTexture(0,maximum+1,8), "unsupported scratch dimensions rejected");
         Check(Textures.Created == beforeInvalid, "invalid requests do not allocate");
         const auto live = Textures.Live.size();
         FailScratchAllocation = true;
-        const bool allocated = engine.EnsureCuNNyWorkTexture(0,63,61);
+        const bool allocated = engine.Scratch.EnsureWorkTexture(0,63,61);
         FailScratchAllocation = false;
         Check(!allocated && Textures.Live.size() == live, "failed scratch allocation releases its name");
         acquire(0,63,61);
@@ -1262,7 +2768,43 @@ struct GLRendererLifetimeTestAccess
                     vram[8193 + (y*(type <= 1 ? 32 : 2)+x)*2] = 0xF0;
             for (u32 i = 0; i < 256*65; ++i) engine.UploadedBGPalette[i] = i*71;
             engine.BGArtworkCache[2].Reset();
-            upload(); prepare(enhancement); forced(enhancement);
+            upload();
+            if (type == 2)
+            {
+                const auto savedPlan = engine.WholeScenePlan;
+                const auto savedBrightness = renderer.MasterBrightnessB;
+                const auto savedLine = renderer.LastLine;
+                engine.SetWholeSceneDebugViewsActive(false);
+                renderer.LastLine = 0;
+                engine.WholeScenePlan.YStart = 0;
+                engine.WholeScenePlan.YEnd = 192;
+                renderer.MasterBrightnessB = 0x8010;
+                engine.EnhancedBGLayerSourceGeneration[2] = ~0ull;
+                engine.WholeSceneTrace = {};
+                const auto ready = engine.PrepareStrictAffineEnhancedBGSources(
+                    enhancement,model,0,true,0,4,4);
+                Check(ready == (engineB ? 0u : 4u) &&
+                      engine.WholeSceneTrace.StrictAffineEnhancedBGNeuralDispatches == (engineB ? 0u : 1u),
+                      "full black defers only the sub LCD artwork miss");
+                if (engineB)
+                {
+                    renderer.MasterBrightnessB = 0x800f;
+                    prepare(enhancement);
+                    Check(engine.WholeSceneTrace.StrictAffineEnhancedBGNeuralDispatches == 1,
+                          "first visible fade step rebuilds immediately");
+                    renderer.MasterBrightnessB = 0x8010;
+                    renderer.LastLine = 96;
+                    engine.EnhancedBGLayerSourceGeneration[2] = ~0ull;
+                    prepare(enhancement);
+                    Check(engine.WholeSceneTrace.StrictAffineEnhancedBGNeuralDispatches == 1,
+                          "partial frame keeps the source for visible rows");
+                }
+                renderer.LastLine = savedLine;
+                renderer.MasterBrightnessB = savedBrightness;
+                engine.WholeScenePlan = savedPlan;
+                engine.SetWholeSceneDebugViewsActive(true);
+            }
+            prepare(enhancement); forced(enhancement);
             if (type <= 1)
             {
                 engine.WholeSceneTrace.StrictAffineCandidateValid = true;
@@ -1370,6 +2912,7 @@ struct GLRendererLifetimeTestAccess
     {
         auto& engine = static_cast<GLRenderer2D&>(*(engineB ? renderer.Rend2D_B : renderer.Rend2D_A));
         engine.WholeSceneScaleRequested = true;
+        engine.WholeSceneScaleMode = RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale;
         engine.WholeSceneScaleHybridStrictAffineHighRes = true;
         engine.WholeSceneScaleAlgorithm = algorithm;
         engine.AffineAlpha = RendererSettings::ResolveAffineAlphaReconstruction(
@@ -1386,7 +2929,29 @@ struct GLRendererLifetimeTestAccess
         engine.UploadedOBJVRAM.resize((engine.SpriteConfig.uVRAMMask+1)*1024);
         engine.SpriteConfig.uRotscale[0][0] = engine.SpriteConfig.uRotscale[0][3] = 256;
         engine.SpriteConfig.uRotscale[0][1] = engine.SpriteConfig.uRotscale[0][2] = 0;
-        const auto upload = [&] {
+        {
+            // A padded icon in a double-size OAM box sits just above an
+            // unrelated panel. Palette zero is transparent even if nonblack.
+            auto& icon = engine.SpriteConfig.uOAM[0];
+            icon = {};
+            icon.Size[0] = icon.Size[1] = 8;
+            icon.BoundSize[0] = icon.BoundSize[1] = 16;
+            icon.Position[0] = -5;
+            icon.Position[1] = 5;
+            engine.SpriteConfig.uOAM[1].Rotscale = ~0u;
+            auto& pixels = engine.SpriteArtworkPixels[0];
+            pixels.assign(64, 0x7fffu);
+            pixels[2*8+1] = pixels[5*8+6] = 0x10000u;
+            LocalizedOBJFootprint bounds;
+            Check(engine.BoundAlignedSpriteArtwork(bounds) && bounds.Left==0 && bounds.Right==6 &&
+                  bounds.Top==11 && bounds.Bottom==15, "affine patch must exclude transparent sprite padding");
+            engine.SpriteConfig.uRotscale[0][1] = 1;
+            Check(!engine.BoundAlignedSpriteArtwork(bounds), "transformed icons need the full patch");
+            engine.SpriteConfig.uRotscale[0][1] = 0;
+            pixels.clear();
+            Check(!engine.BoundAlignedSpriteArtwork(bounds), "missing artwork must not authorize a tight patch");
+        }
+        const auto upload = [&](bool verifyArtwork = true) {
             ++engine.SpriteSourceGeneration;
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, engine.VRAMTex_OBJ);
@@ -1399,6 +2964,7 @@ struct GLRendererLifetimeTestAccess
             glBindBuffer(GL_UNIFORM_BUFFER,engine.SpriteConfigUBO);
             glBufferSubData(GL_UNIFORM_BUFFER,0,sizeof(engine.SpriteConfig),&engine.SpriteConfig);
             engine.PrerenderSprites();
+            if (!verifyArtwork) return;
             glBindFramebuffer(GL_READ_FRAMEBUFFER,engine.SpriteFB);
             glReadBuffer(GL_COLOR_ATTACHMENT0);
             for (int slot = 0; slot < 2; ++slot)
@@ -1582,13 +3148,35 @@ struct GLRendererLifetimeTestAccess
             }
             upload(); // verifies every native pixel against SpritePreShader
         }
-        const auto beforeDisabled = engine.BuildEnhancedOBJSourceKey(0,enhancement);
-        engine.WholeSceneScaleRequested = false;
-        engine.UpdateSpriteArtworkGenerations();
-        Check(engine.SpriteArtworkPixels[0].empty() &&
-              !(engine.BuildEnhancedOBJSourceKey(0,enhancement) == beforeDisabled),
-              "disabled artwork enhancement skips pixel comparison and fails closed for old cache entries");
-        engine.WholeSceneScaleRequested = true;
+        const auto oldGeneration = engine.SpriteArtworkGeneration[0];
+        const auto oldPixel = engine.SpriteArtworkPixels[0][0];
+        RendererSettings::WholeScene2DScaleSettings settings{};
+        settings.Enabled = true;
+        settings.Algorithm = algorithm;
+        settings.HybridStrictAffineHighRes = true;
+        settings.HybridStrictAffineSourceEnhancement = true;
+        settings.Mode = RendererSettings::WholeScene2DScaleMode::FinalNativeUpscale;
+        engine.SetRenderSettings(engine.ScaleFactor, settings);
+        engine.UploadedOBJVRAM[engine.SpriteConfig.uOAM[0].TileOffset] ^= 1;
+        upload(false);
+        Check(engine.SpriteArtworkGeneration[0] == oldGeneration && engine.SpriteArtworkPixels[0][0] == oldPixel,
+              "postprocessing skips changed artwork even with improved rotation enabled");
+        settings.Mode = RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale;
+        settings.HybridStrictAffineHighRes = false;
+        engine.SetRenderSettings(engine.ScaleFactor, settings);
+        engine.PrerenderSprites();
+        Check(engine.SpriteArtworkGeneration[0] == oldGeneration,
+              "Hybrid with improved rotation off skips changed artwork");
+        settings.HybridStrictAffineHighRes = true;
+        engine.SetRenderSettings(engine.ScaleFactor, settings);
+        Check(engine.SpriteArtworkGeneration[0] > oldGeneration && engine.SpriteArtworkPixels[0][0] == (oldPixel ^ 1),
+              "enabling improved rotation refreshes changed artwork before another guest redraw");
+        const auto refreshed = engine.SpriteArtworkGeneration[0];
+        settings.Enabled = false;
+        engine.SetRenderSettings(engine.ScaleFactor, settings);
+        settings.Enabled = true;
+        engine.SetRenderSettings(engine.ScaleFactor, settings);
+        Check(engine.SpriteArtworkGeneration[0] == refreshed, "unchanged artwork survives the settings round trip");
     }
     static void HistoricalBGPreparation(GLRenderer& renderer, bool engineB,
                                         RendererSettings::GLScaleAlgorithm algorithm)
@@ -1657,7 +3245,7 @@ struct GLRendererLifetimeTestAccess
                     enhancement,model,0,false,0,4,4) == 4, "prepare a reusable enhanced source");
             const auto oldEnhancedGeneration = engine.EnhancedBGLayerSourceGeneration[2];
             engine.PreserveDeferredStrictAffineHistoricalSourceEpoch(64,4,0,0,4,0);
-            const auto& epoch = engine.DeferredStrictAffineHistoricalSourceEpochs[0];
+            auto& epoch = engine.DeferredStrictAffineHistoricalSourceEpochs[0];
             Check(epoch.Valid && epoch.NativeBGMask == 4 && epoch.YEnd == 64,
                   "historical native source/provenance survives early enhancement rejection");
             Check(epoch.EnhancedBGMask == (scenario == 5 || scenario == 8 ? 4u : 0u),
@@ -1669,7 +3257,7 @@ struct GLRendererLifetimeTestAccess
             if (scenario == 6)
             {
                 Check(engine.PrepareDeferredStrictAffineHistoricalEnhancedBGs(
-                    4,enhancement,model),
+                    0, 0, epoch.EnhancedBGMask, 4, enhancement, model),
                     "selected historical source is reconstructed on demand");
                 Check(epoch.EnhancedBGMask == 4 &&
                       engine.EnhancedBGLayerSourceGeneration[2] == oldEnhancedGeneration,
@@ -1685,12 +3273,13 @@ struct GLRendererLifetimeTestAccess
                 else Check(pixels == referenceEnhanced,
                     "late reconstruction uses frozen red pixels, not the new blue source, with exact cached-image parity");
             }
-            glBindFramebuffer(GL_READ_FRAMEBUFFER,engine.DeferredStrictAffineHistoricalBGLayerFB[0][2]);
             for (int attachment = 0; attachment < 2; ++attachment)
             {
                 std::array<unsigned char,16*16*4> pixels{};
-                glReadBuffer(GL_COLOR_ATTACHMENT0+attachment);
-                glReadPixels(0,0,16,16,GL_RGBA,GL_UNSIGNED_BYTE,pixels.data());
+                glBindTexture(GL_TEXTURE_2D, attachment == 0
+                    ? engine.DeferredStrictAffineHistoricalBGLayerTex[0][2]
+                    : engine.DeferredStrictAffineHistoricalBGLayerMetaTex[0][2]);
+                glGetTexImage(GL_TEXTURE_2D,0,GL_RGBA,GL_UNSIGNED_BYTE,pixels.data());
                 for (int p = 0; p < 16*16; ++p)
                     Check(pixels[p*4] == (attachment ? 0 : 255) &&
                           pixels[p*4+1] == (attachment ? 255 : 0) &&
@@ -1698,6 +3287,165 @@ struct GLRendererLifetimeTestAccess
                           "historical colors and ownership metadata remain frozen after a source mutation");
             }
         }
+
+        // Reuse a slot after a height-only and a width-only change. The two
+        // attachments have different contents, including nontrivial alpha.
+        for (auto size : {std::pair{16,8}, std::pair{8,8}, std::pair{8,16}, std::pair{16,16}})
+        {
+            const auto [width,height] = size;
+            const GLfloat meta[] = {0,1,1,0};
+            fill(blue,meta);
+            Check(engine.CopyHistoricalBGLayer(0,2,width,height), "resize native BG snapshot");
+            fill(red,green);
+            for (int i=0;i<2;++i)
+            {
+                glBindTexture(GL_TEXTURE_2D, i == 0
+                    ? engine.DeferredStrictAffineHistoricalBGLayerTex[0][2]
+                    : engine.DeferredStrictAffineHistoricalBGLayerMetaTex[0][2]);
+                GLint w=0,h=0;
+                glGetTexLevelParameteriv(GL_TEXTURE_2D,0,GL_TEXTURE_WIDTH,&w);
+                glGetTexLevelParameteriv(GL_TEXTURE_2D,0,GL_TEXTURE_HEIGHT,&h);
+                Check(w==width && h==height, "both historical attachments follow the source dimensions");
+                if (w!=width || h!=height) continue;
+                std::array<unsigned char,16*16*4> pixels{};
+                glGetTexImage(GL_TEXTURE_2D,0,GL_RGBA,GL_UNSIGNED_BYTE,pixels.data());
+                for (int p=0;p<width*height;++p)
+                    Check(pixels[p*4]==0 && pixels[p*4+1]==(i ? 255 : 0) &&
+                          pixels[p*4+2]==255 && pixels[p*4+3]==(i ? 0 : 255),
+                          "resized snapshots keep color and transparent metadata separate");
+            }
+        }
+        Check(glGetError()==GL_NO_ERROR, "direct historical background copies");
+
+        // Adjacent bands have different colors, but all use the same scaled
+        // texture slot. Revisiting a band must use its own frozen native copy.
+        engine.ResetWholeSceneNativeProductTracking();
+        engine.WholeSceneCurrentUpdateDebugTrace = {};
+        bg.Type = 0;
+        constexpr int limit = DeferredScanlineStrictAffineInputs::MaxHistoricalSourceEpochs;
+        for (int i = 0; i < limit; ++i)
+        {
+            fill(i % 2 == 0 ? red : blue, green);
+            ++engine.BGLayerSourceGeneration[2];
+            ++engine.BGLayerArtworkGeneration[2];
+            engine.PreserveDeferredStrictAffineHistoricalSourceEpoch(i + 1, 4, 0, 4, 0, 0);
+        }
+        Check(engine.DeferredStrictAffineHistoricalSourceEpochCount == limit,
+              "small tile backgrounds retain the entire sequence of scanline bands");
+        const int scratchSlot = engine.CachedHistoricalEpochs;
+        for (int i : {limit - 2, limit - 1, limit - 2})
+        {
+            u32 enhancedMask = 0;
+            Check(engine.PrepareDeferredStrictAffineHistoricalEnhancedBGs(
+                      i, scratchSlot, enhancedMask, 4, enhancement, model) && enhancedMask == 4,
+                  "reconstruct each band from its own native version");
+            std::array<unsigned char,32*32*4> pixels{};
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, engine.DeferredStrictAffineHistoricalEnhancedBGLayerFB[scratchSlot][2]);
+            glReadBuffer(GL_COLOR_ATTACHMENT0);
+            glReadPixels(0, 0, 32, 32, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+            Check((pixels == referenceEnhanced) == (i % 2 == 0),
+                  "the shared texture follows the selected background version");
+        }
+        engine.PreserveDeferredStrictAffineHistoricalSourceEpoch(limit + 1, 4, 0, 4, 0, 0);
+        Check(engine.DeferredStrictAffineHistoricalSourceEpochOverflow,
+              "an additional band beyond capacity rejects the frame");
+    }
+    static void HistoricalTextStrips(GLRenderer& renderer, bool engineB)
+    {
+        auto& engine = static_cast<GLRenderer2D&>(*(engineB ? renderer.Rend2D_B : renderer.Rend2D_A));
+        using Algorithm = RendererSettings::GLScaleAlgorithm;
+        using Batch = GLRenderer2D::HistoricalTextBatch;
+        constexpr auto art = StrictAffineSourceEnhancementDecision::ArtCNNCachedAffineSources;
+        const int model = RendererSettings::GetGLArtCNNModelIndex(Algorithm::ArtCNN);
+        engine.SetScaleFactor(4);
+        engine.ResetWholeSceneNativeProductTracking();
+        engine.WholeSceneScaleAlgorithm = Algorithm::ArtCNN;
+        engine.AffineAlpha = RendererSettings::ResolveAffineAlphaReconstruction(
+            RendererSettings::AffineAlphaReconstruction::Automatic, Algorithm::ArtCNN);
+        auto& bg = engine.LayerConfig.uBGConfig[1];
+        bg.Type = 0; bg.Clamp = 0; bg.Size[0] = bg.Size[1] = 256;
+        auto& epochs = engine.DeferredStrictAffineHistoricalSourceEpochs;
+        engine.DeferredStrictAffineHistoricalSourceEpochCount = 3;
+        epochs[0].NativeBGMask = epochs[0].EnhancedBGMask = 2;
+        epochs[0].YEnd = 70;
+
+        // Two dissimilar adjacent versions use the same scrolled row. Each
+        // needs its own native neighbouring alpha and metadata as well as RGB.
+        constexpr int src = 93;
+        for (int i = 0; i < 2; ++i)
+        {
+            auto& epoch = epochs[i + 1];
+            epoch.YStart = 70 + i;
+            epoch.YEnd = 71 + i;
+            epoch.NativeBGMask = 2;
+            auto& row = engine.ScanlineConfig.uScanline[70 + i];
+            row.BGOffset[1][1] = src + 256;
+            row.BGMosaicEnable[1] = 0;
+            Check(engine.CopyHistoricalBGLayer(i + 1, 1, 256, 256), "allocate historical text inputs");
+            std::vector<u8> pixels(256 * 256 * 4);
+            for (int n = 0; n < 256 * 256; ++n)
+            {
+                pixels[4*n + i] = 255;
+                pixels[4*n + 2] = u8(n);
+                pixels[4*n + 3] = ((n / 256 + i) & 1) ? 255 : 0;
+            }
+            glBindTexture(GL_TEXTURE_2D, engine.DeferredStrictAffineHistoricalBGLayerTex[i + 1][1]);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 256, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+            std::fill(pixels.begin(), pixels.end(), u8(81 + i));
+            glBindTexture(GL_TEXTURE_2D, engine.DeferredStrictAffineHistoricalBGLayerMetaTex[i + 1][1]);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 256, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+        }
+        auto rejects = [&] {
+            Batch test;
+            return !engine.PrepareHistoricalTextBatch(2, model, test);
+        };
+        auto& last = engine.ScanlineConfig.uScanline[71];
+        last.BGMosaicEnable[1] = 1;
+        Check(rejects(), "mosaic leaves a single row on the original path");
+        last.BGMosaicEnable[1] = 0;
+        last.BGOffset[1][1] = 2;
+        Check(rejects(), "never pack an incomplete filter neighbourhood");
+        last.BGOffset[1][1] = src + 256;
+        epochs[2].NativeBGMask = 3;
+        Check(rejects(), "unrelated changed layers cannot be replaced by live textures");
+        epochs[2].NativeBGMask = 2;
+        Batch batch;
+        Check(engine.PrepareHistoricalTextBatch(2, model, batch) && batch.First == 1 &&
+              batch.Layer == 1 && batch.Count == 2, "combine two cold versions after a cached prefix");
+        const int slot = engine.CachedHistoricalEpochs;
+        auto readRow = [&](int y) {
+            std::vector<u16> pixels(1024 * 4 * 4);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, engine.DeferredStrictAffineHistoricalEnhancedBGLayerFB[slot][1]);
+            glReadBuffer(GL_COLOR_ATTACHMENT0);
+            glReadPixels(0, y * 4, 1024, 4, GL_RGBA, GL_HALF_FLOAT, pixels.data());
+            return pixels;
+        };
+        const auto a = readRow(Batch::Strip / 2);
+        const auto b = readRow(Batch::Strip + Batch::Strip / 2);
+        Check(a != b, "different frozen versions survive packing");
+        std::vector<u8> meta(256 * 256 * 4);
+        glBindTexture(GL_TEXTURE_2D, engine.HistoricalTextStripTex[1]);
+        glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, meta.data());
+        for (int i = 0; i < 2; ++i)
+        {
+            const auto start = meta.begin() + i * Batch::Strip * 256 * 4;
+            Check(std::all_of(start, start + Batch::Strip * 256 * 4,
+                [i](u8 value) { return value == 81 + i; }), "the whole strip has its own ownership metadata");
+            u32 mask = 0;
+            Check(engine.PrepareDeferredStrictAffineHistoricalEnhancedBGs(i + 1, slot, mask, 2, art, model) &&
+                  readRow(src) == (i ? b : a), "packed ArtCNN output matches the full map at half-float precision");
+        }
+        Check(last.BGOffset[1][1] == src + 256 && !epochs[1].EnhancedBGMask && !epochs[2].EnhancedBGMask,
+              "packing never publishes a partial map or changes the emulated scroll");
+        Check(engine.ScreenWork.Ensure(256, 192), "allocate independent screen workspace");
+        const auto allocations = TextureStorageCalls;
+        Batch next;
+        Check(engine.PrepareHistoricalTextBatch(2, model, next) &&
+              engine.ScreenWork.Ensure(256, 192) && TextureStorageCalls == allocations,
+              "alternating screen and historical artwork retains both workspaces");
+        Check(glGetError() == GL_NO_ERROR, "historical text strip GL operations");
+        engine.ResetWholeSceneNativeProductTracking();
+        engine.SetScaleFactor(2);
     }
     static void TightBGUploads(GLRenderer& renderer, bool engineB)
     {
@@ -1746,6 +3494,250 @@ struct GLRendererLifetimeTestAccess
         Check(glGetError() == GL_NO_ERROR, "tight BG upload GL state");
     }
 
+    static void DeferredTextWrites(GLRenderer& renderer, bool engineB, RendererSettings::GLScaleAlgorithm algorithm)
+    {
+        renderer.Reset();
+        auto& engine = static_cast<GLRenderer2D&>(*(engineB ? renderer.Rend2D_B : renderer.Rend2D_A));
+        auto& gpu = engine.GPU;
+        auto& regs = engine.GPU2D;
+        engine.WholeSceneScaleRequested = true;
+        engine.WholeSceneScaleMode = RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale;
+        engine.WholeSceneScaleAlgorithm = algorithm;
+        engine.AffineAlpha = RendererSettings::ResolveAffineAlphaReconstruction(
+            RendererSettings::AffineAlphaReconstruction::Automatic, algorithm);
+        const int margin = TextBGFilterMargin(algorithm, engine.AffineAlpha, CachedArtworkSourceScale(engine.ScaleFactor));
+        engine.WholeSceneScaleHybridStrictAffineHighRes = true;
+        engine.WholeSceneScaleHybridStrictAffineTopTextBG = true;
+        engine.WholeSceneScaleHybridStrictAffineMaskedOBJMLAA = false;
+        renderer.NeedPartialRender = false;
+        gpu.ScreensEnabled = regs.Enabled = true;
+        gpu.CaptureEnable = false;
+        gpu.PaletteDirty = 0;
+        regs.ForcedBlank = 0;
+        regs.DispCnt = (1u<<16) | (1u<<8);
+        regs.LayerEnable = 1;
+        regs.BGCnt[0] = 4; // Map at zero, 4-bit tiles at 0x4000.
+        regs.BGXPos[0] = regs.BGYPos[0] = 0;
+        const u32 bank = engineB ? 2 : 0;
+        if (engineB) gpu.MapVRAM_CD(2,0x84);
+        else gpu.MapVRAM_AB(0,0x81);
+        std::memset(gpu.VRAM[bank],0,128*1024);
+        gpu.VRAM[bank][15*64] = 1; // Tile 1 first appears at source row 120.
+        gpu.VRAMDirty[bank].SetRange(0,256);
+        const auto line = [&](u32 y) {
+            gpu.VCount = y;
+            engine.UpdateAndRender(y);
+        };
+        line(0);
+        constexpr u32 address = 0x4020;
+        const auto& mirror = engine.BGVRAMUploadCache.UploadedBytes();
+        const auto write = [&](u8 value) {
+            gpu.VRAM[bank][address] = value;
+            gpu.VRAMDirty[bank][address/512] = true;
+        };
+        write(0x11);
+        line(1);
+        Check(engine.JoinedTextBGRows && engine.PendingTextBGWrites && mirror[address]==0, "off-band tile must not replace the live upload");
+        write(0);
+        line(2);
+        Check(!engine.PendingTextBGWrites && mirror[address]==0, "restored tile cancels pending upload");
+        write(0x22);
+        line(3);
+        regs.BGYPos[0] = 120 - margin - 5;
+        line(4);
+        Check(engine.PendingTextBGWrites && mirror[address]==0, "pending tile remains outside the filter");
+        line(5);
+        Check(!engine.PendingTextBGWrites && mirror[address]==0x22, "scroll into range without another write");
+        write(0x33);
+        line(6);
+        Check(!engine.PendingTextBGWrites && mirror[address]==0x33, "in-band writes stay immediate");
+        // Joining BG rows must not promote the last sprite table over
+        // earlier bands. Unchanged OAM retains the full-frame route.
+        engine.OBJEnable = true;
+        engine.LayerEnable |= 16;
+        engine.WholeSceneFullFrameFinalizerUnsafeFrame = false;
+        engine.StrictAffineHighResolutionGeometryRequired = false;
+        const auto reason = [&] {
+            return engine.BuildWholeSceneScaleCandidateInputs(0, 192, {}, 0).StrictAffineBlockReason;
+        };
+        engine.SpriteBandCount = 1;
+        engine.SpriteBands[0].End = 60;
+        Check(reason() == StrictAffineHighResBlockReason::IncompleteRange, "joined rows preserve sprite bands");
+        engine.SpriteBandCount = 0;
+        Check(reason() != StrictAffineHighResBlockReason::IncompleteRange, "unchanged sprites keep full-frame eligibility");
+        line(0);
+        Check(!engine.JoinedTextBGRows, "joined text state is frame local");
+        Check(glGetError()==GL_NO_ERROR, "deferred text upload GL state");
+    }
+
+    static void ExtendedBitmapVRAMRanges(GLRenderer& renderer, bool engineB)
+    {
+        auto& engine = static_cast<GLRenderer2D&>(*(engineB ? renderer.Rend2D_B : renderer.Rend2D_A));
+        auto& regs = engine.GPU2D;
+        const u32 savedDispCnt = regs.DispCnt;
+        const u16 savedBG3Cnt = regs.BGCnt[3];
+        regs.DispCnt = (1u << 16) | (1u << 11) | 3;
+        constexpr u32 indexedBytes[] = {0x4000, 0x10000, 0x20000, 0x40000};
+        for (unsigned size = 0; size < 4; ++size)
+        {
+            for (bool directColor : {false, true})
+            {
+                regs.BGCnt[3] = (size << 14) | (1u << 8) | (1u << 7) | (directColor ? 4 : 0);
+                engine.UpdateLayerConfig();
+                const auto& range = engine.BGVRAMRange[3];
+                Check(range[2] == 0x4000, "bitmap dirty range starts at the selected map base");
+                Check(range[3] == indexedBytes[size] * (directColor ? 2 : 1),
+                      "bitmap dirty range covers the full source in bytes");
+            }
+        }
+        regs.DispCnt = savedDispCnt;
+        regs.BGCnt[3] = savedBG3Cnt;
+        engine.UpdateLayerConfig();
+    }
+    static void TextureScalePrograms(bool compute)
+    {
+        using RGB = RendererSettings::GLScaleAlgorithm;
+        using TA = RendererSettings::TextureAlpha;
+        TexcacheOpenGLLoader loader(compute);
+        const std::vector<u32> pixels(16 * 16, 0xff00ffff);
+        const auto direct = [&](RGB rgb, TA alpha, size_t added) {
+            loader.SetScalingAlgorithm(rgb);
+            loader.SetAlpha(alpha);
+            const auto before = Programs.Created;
+            GLuint output = 0;
+            Check(loader.ProcessTextureGPUScaleToTexture(16, 16, 2, pixels.data(), output) && output,
+                  "direct RGBA scaling succeeds after a settings change");
+            Check(Programs.Created == before + added, "load only required RGB and alpha programs");
+        };
+        direct(RGB::Spline36, TA::Bilinear, 1);
+        direct(RGB::Spline36, TA::Spline36, 0);
+        direct(RGB::XBRZ, TA::Bilinear, 2);
+        direct(RGB::Spline36, TA::XBRZ, 1);
+        direct(RGB::Spline36, TA::Bilinear, 0);
+
+        const auto cache = [&](bool filtered, bool mips, size_t added) {
+            loader.SetFilterableSampling(filtered);
+            loader.SetFilterableMipAlphaHandling(mips);
+            const auto before = Programs.Created;
+            GLuint target = loader.GenerateTexture(32, 32, 1, 2);
+            Check(loader.ProcessTextureGPUScaleToCacheLayer(16, 16, 2, pixels.data(), outputFmt_RGB6A5,
+                      RGB6RepackPolicy::NativeRGB5Expansion, false, target, 0, nullptr, mips),
+                  "switch from direct presentation to the texture cache");
+            loader.DeleteTexture(target);
+            Check(Programs.Created == before + added, "load only the selected repack and mip programs");
+        };
+        cache(false, false, 1);
+        cache(true, false, 1);
+        cache(true, true, 1);
+        cache(false, false, 0);
+        if (GLAD_GL_VERSION_4_3)
+        {
+            direct(RGB::NNEDI3, TA::NNEDI3, 2);
+            direct(RGB::ArtCNN, TA::Bilinear, 11); // Two colour conversions, midpoint alpha, eight model passes.
+            direct(RGB::ArtCNNDN, TA::Bilinear, 8);
+            direct(RGB::ArtCNN, TA::Bilinear, 0);
+            direct(RGB::CuNNy4x32, TA::Bilinear, RendererSettings::GLCuNNyMaxConvPasses + 2);
+        }
+        direct(RGB::Spline36, TA::Bilinear, 0);
+        Check(glGetError() == GL_NO_ERROR, "scaler program transitions preserve GL state");
+    }
+
+    static void TextureScaleWorkspaces(bool compute)
+    {
+        TexcacheOpenGLLoader loader(compute), other(compute);
+        using Algorithm = RendererSettings::GLScaleAlgorithm;
+        loader.SetScalingAlgorithm(Algorithm::Spline36);
+        other.SetScalingAlgorithm(Algorithm::Spline36);
+        const auto scale = [](TexcacheOpenGLLoader& target, u32 size, u32 color) {
+            std::vector<u32> input(size * size, color), output;
+            Check(target.ProcessTextureGPUScale(size, size, 2, input.data(), output),
+                  "scale scratch contents");
+            Check(output.size() == size * size * 4 &&
+                  std::all_of(output.begin(), output.end(), [color](u32 c) { return c == color; }),
+                  "workspace did not replace the previous source");
+        };
+        loader.AdvanceWorkspaceFrame();
+        const auto& stats = loader.GetWorkspaceStats();
+        scale(loader, 16, 0xff0000ff);
+        Check(stats.Created == 2 && stats.ActiveBytes == 16 * 16 * 20,
+              "Spline36 with bilinear alpha allocates only source and destination");
+        scale(other, 16, 0xff00ff00);
+        scale(loader, 32, 0xffffffff);
+        scale(loader, 16, 0xffff0000);
+        Check(stats.Created == 4 && stats.Reused == 1 && stats.IdleBytes == 32 * 32 * 20,
+              "returning to an earlier size reuses its scratch");
+        // Simulate a refused allocation without actually exhausting driver memory.
+        static auto generate = glad_glGenTextures;
+        generate = glad_glGenTextures;
+        glad_glGenTextures = [](GLsizei, GLuint* name) {
+            glad_glGenTextures = generate;
+            *name = 0;
+        };
+        scale(loader, 64, 0xff00ff00);
+        Check(stats.Failed == 1 && stats.IdleBytes == 0 && stats.ActiveBytes == 64 * 64 * 20,
+              "failed allocation drops idle scratch and retries the current source");
+        scale(loader, 512, 0xffffffff);
+        scale(loader, 16, 0xffff0000);
+        Check(stats.IdleBytes <= 4 * 1024 * 1024 && stats.Released > 0,
+              "oversized active workspace bypasses idle retention");
+        for (int i = 0; i < 120; ++i) loader.AdvanceWorkspaceFrame();
+        Check(!stats.ActiveBytes && !stats.IdleBytes && other.GetWorkspaceStats().ActiveBytes,
+              "idle release is local to one texture cache");
+        scale(loader, 16, 0xff00ff00);
+        loader.ReleaseWorkspaces();
+        Check(!stats.ActiveBytes && !stats.IdleBytes && glGetError() == GL_NO_ERROR,
+              "workspace can be rebuilt after idle release and reset");
+    }
+
+    static void DeferredAffineWindowChanges(GLRenderer& renderer, bool engineB)
+    {
+        renderer.Reset();
+        auto& engine = static_cast<GLRenderer2D&>(*(engineB ? renderer.Rend2D_B : renderer.Rend2D_A));
+        auto& regs = engine.GPU2D;
+        renderer.NeedPartialRender = false;
+        engine.GPU.ScreensEnabled = regs.Enabled = true;
+        regs.ForcedBlank = 0;
+        regs.LayerEnable = 1;
+        int nextLine = 0;
+        const auto update = [&](int line, u32 windows) {
+            if (line == 0)
+            {
+                engine.LastLine = 0;
+                nextLine = 0;
+            }
+            for (; nextLine <= line; ++nextLine)
+            {
+                if (nextLine == line)
+                    regs.DispCnt = (1u << 16) | (1u << 8) | windows;
+                engine.GPU.VCount = nextLine;
+                engine.UpdateAndRender(nextLine);
+            }
+            Check(glGetError() == GL_NO_ERROR, "deferred affine window updates");
+        };
+        auto& trace = engine.WholeSceneCurrentUpdateDebugTrace;
+        update(0, 0x6000);
+        trace = {};
+        update(0, 0);
+        Check(trace.StateDirtyDispCntDiff == 0x6000 && trace.StateDirtyReasonMask != 0,
+              "initial window disable still invalidates the compositor");
+        Check(engine.HasSupportedDeferredStrictAffineRecordedState(),
+              "windows disabled before the first visible row permit immediate affine enhancement");
+        update(124, 0x6000);
+        update(125, 0);
+        Check(!engine.HasSupportedDeferredStrictAffineRecordedState(),
+              "a mid-frame window pulse invalidates even an initially window-free frame");
+
+        trace = {};
+        update(0, 0x2000);
+        Check(!engine.HasSupportedDeferredStrictAffineRecordedState(),
+              "turning on a window at line zero is still unsupported");
+        trace = {};
+        update(124, 0);
+        Check(!engine.HasSupportedDeferredStrictAffineRecordedState(),
+              "turning off a window after visible rows cannot enable whole-frame enhancement");
+        renderer.Reset();
+    }
+
     static void ExtendedBGPaletteSlots(GLRenderer& renderer, bool engineB)
     {
         auto& engine = static_cast<GLRenderer2D&>(*(engineB ? renderer.Rend2D_B : renderer.Rend2D_A));
@@ -1781,9 +3773,9 @@ struct GLRendererLifetimeTestAccess
     {
         auto& engine = static_cast<GLRenderer2D&>(*(engineB ? renderer.Rend2D_B : renderer.Rend2D_A));
         FailCompileAt = CompileCalls + 2;
-        bool ok = scaler == 0 ? engine.EnsureArtCNNComputePrograms()
-                : scaler == 1 ? engine.EnsureNNEDI3ComputePrograms()
-                              : engine.EnsureCuNNyPrograms();
+        bool ok = scaler == 0 ? engine.Parent.ReconstructionPrograms.EnsureArtCNNComputePrograms()
+                : scaler == 1 ? engine.Parent.ReconstructionPrograms.EnsureNNEDI3ComputePrograms()
+                              : engine.Parent.ReconstructionPrograms.EnsureCuNNyPrograms();
         FailCompileAt = 0;
         Check(!ok, "injected lazy scaler compilation failure");
     }
@@ -1792,14 +3784,20 @@ struct GLRendererLifetimeTestAccess
         auto& a = static_cast<GLRenderer2D&>(*renderer.Rend2D_A);
         auto& b = static_cast<GLRenderer2D&>(*renderer.Rend2D_B);
         Scalers(aFirst ? a : b);
+        const int compiled = CompileCalls;
         Scalers(aFirst ? b : a);
+        Check(CompileCalls == compiled, "the second 2D engine reuses the same scaler programs");
+        Check(renderer.ReconstructionPrograms.Spline36Row() && renderer.ReconstructionPrograms.Spline36Column(),
+              "both Spline36 passes are available");
+        Check(a.Spline36RowTexture && b.Spline36RowTexture && a.Spline36RowTexture != b.Spline36RowTexture,
+              "each 2D engine owns its Spline36 row texture");
     }
     static void Scalers(GLRenderer2D& engine)
     {
-        Check(engine.EnsureArtCNNComputePrograms(), "lazy ArtCNN compilation");
-        Check(engine.EnsureNNEDI3ComputePrograms(), "lazy NNEDI3 compilation");
-        Check(engine.EnsureCuNNyPrograms(), "lazy CuNNy compilation");
-        engine.EnsureReconstructionAlphaTextures(8, 8, 2);
+        Check(engine.Parent.ReconstructionPrograms.EnsureArtCNNComputePrograms(), "lazy ArtCNN compilation");
+        Check(engine.Parent.ReconstructionPrograms.EnsureNNEDI3ComputePrograms(), "lazy NNEDI3 compilation");
+        Check(engine.Parent.ReconstructionPrograms.EnsureCuNNyPrograms(), "lazy CuNNy compilation");
+        engine.Scratch.EnsureAlphaTextures(8, 8, 2);
         GLuint textures[2]{};
         glGenTextures(2, textures);
         for (GLuint texture : textures)
@@ -1811,7 +3809,7 @@ struct GLRendererLifetimeTestAccess
         }
         for (int algorithm = 0; algorithm < 6; ++algorithm)
         {
-            engine.SetWholeSceneScaleAlgorithm(RendererSettings::GetGLScaleAlgorithm(algorithm));
+            engine.SetWholeSceneScaleAlgorithm(RendererSettings::GetScaleAlgorithm(algorithm));
             engine.RenderNativeFinalUpscaleToTexture(textures[0], textures[1]);
         }
         glDeleteTextures(2, textures);
@@ -1819,7 +3817,149 @@ struct GLRendererLifetimeTestAccess
 };
 }
 
-int RunGLRendererLifetimeTests()
+static void TestColdTextureArrays(bool compute)
+{
+    using namespace melonDS;
+    auto nds = std::make_unique<NDS>();
+    nds->Reset();
+    auto& gpu = nds->GPU;
+    gpu.MapVRAM_AB(0, 0x83);
+    gpu.VRAMDirty[0][0] = true;
+    TexcacheOpenGL cache(gpu, TexcacheOpenGLLoader(compute), 1);
+    u8 dirty;
+    auto read = [&](u32 param, bool expectedHit) {
+        GLuint handle = 0;
+        u32 layer, *helper;
+        bool hit = false;
+        cache.GetTexture((7u << 26) | param, 0, handle, layer, helper, nullptr, nullptr, &hit);
+        Check(hit == expectedHit && glIsTexture(handle), "array lookup after memory pressure");
+        return handle;
+    };
+    cache.Update(dirty);
+    cache.BeginRenderFrame();
+    const auto cold = read(0, false);
+    const auto hot = read(1u << 20, false);
+    Check(hot == read((1u << 20) | 32u, false), "shared array test setup");
+    for (int i = 0; i < 240; ++i) cache.Update(dirty);
+    Check(glIsTexture(cold) && glIsTexture(hot), "skipped frames preserve all referenced arrays");
+    cache.BeginRenderFrame();
+    read(1u << 20, true);
+    for (int i = 0; i < 120; ++i) cache.Update(dirty);
+    Check(!glIsTexture(cold) && glIsTexture(hot), "only the wholly cold array can be released");
+    cache.BeginRenderFrame();
+    read((1u << 20) | 32u, true);
+    read(0, false);
+    cache.Reset();
+}
+
+static void TestDeferredDirectColorTexture()
+{
+    using namespace melonDS;
+    auto nds = std::make_unique<NDS>();
+    nds->Reset();
+    auto& gpu = nds->GPU;
+    gpu.MapVRAM_AB(0, 0x83);
+    for (u32 i = 0; i < 64; ++i)
+    {
+        const u16 pixel = 0x8000 | ((i * 719) & 0x7FFF);
+        std::memcpy(gpu.VRAM_A + i * 2, &pixel, sizeof(pixel));
+    }
+    gpu.VRAMDirty[0][0] = true;
+
+    TexcacheOpenGLLoader reader(true);
+    Texcache<TexcacheOpenGLLoader, GLuint> cache(gpu, reader);
+    RendererSettings::TextureScalingSettings settings;
+    settings.Enabled = true;
+    settings.Deferred = true;
+    cache.ApplyTextureSettings(2, {}, settings);
+
+    std::vector<u32> first, rewritten, enhanced;
+    for (u32 frame = 0; frame <= 19; ++frame)
+    {
+        if (frame == 9)
+        {
+            const u16 pixel = 0x001F;
+            std::memcpy(gpu.VRAM_A, &pixel, sizeof(pixel));
+            gpu.VRAMDirty[0][0] = true;
+        }
+        if (frame == 19)
+        {
+            settings.Deferred = false;
+            cache.ApplyTextureSettings(2, {}, settings);
+        }
+        u8 dirty;
+        cache.Update(dirty);
+        cache.BeginRenderFrame();
+        GLuint texture;
+        u32 layer, factor, *helper;
+        cache.GetTexture(7u << 26, frame, texture, layer, helper, nullptr, nullptr, nullptr, &factor);
+        Check(factor == (frame < 18 ? 1u : 2u), "direct-color rewrite must restart deferred promotion");
+        std::vector<u32> pixels;
+        Check(reader.ReadTextureLayerPreviewRGBA8(texture, layer, 8 * factor, 8 * factor,
+                  outputFmt_RGB6A5, pixels), "read direct-color cache layer");
+        if (frame == 0) first = pixels;
+        if (frame == 9) rewritten = pixels;
+        if (frame == 18) enhanced = pixels;
+        if (frame < 9) Check(pixels == first, "palette selection changed a pending direct-color texture");
+        else if (frame < 18) Check(pixels == rewritten && pixels != first, "stale direct-color fallback");
+        else if (frame == 19) Check(pixels == enhanced, "direct-color promotion differs from eager scaling");
+    }
+    cache.Reset();
+}
+
+// Use the textured clear image so a worker that sees empty texture mirrors
+// produces a different guest capture even when the saved polygon list is empty.
+static void TestSoftwareCheckpoint(bool threaded)
+{
+    using namespace melonDS;
+    auto nds = std::make_unique<NDS>();
+    nds->Reset();
+    auto& gpu = nds->GPU;
+    auto& renderer = gpu.GetRenderer();
+    RendererSettings settings{};
+    settings.Threaded = threaded;
+    renderer.SetRenderSettings(settings);
+    if (threaded) renderer.Finish3DRendering();
+
+    gpu.VCount = 0;
+    gpu.ScreensEnabled = true;
+    gpu.GPU3D.SetEnabled(true, true);
+    gpu.GPU3D.RenderDispCnt = 1u << 14;
+    gpu.MapVRAM_CD(3, 0x80);
+    gpu.CaptureCnt = (1u << 31) | (1u << 24) | (3u << 20) | (3u << 16);
+    gpu.CaptureEnable = true;
+
+    const auto renderColor = [&](u16 color)
+    {
+        gpu.MapVRAM_AB(0, 0x80);
+        gpu.WriteVRAM_LCDC<u16>(0x06800000, color);
+        gpu.MapVRAM_AB(0, 0x93); // texture slot 2, the clear-color bitmap
+        renderer.Start3DRendering();
+        renderer.Finish3DRendering();
+    };
+    const auto captured = [&]()
+    {
+        renderer.DrawScanline(0);
+        return gpu.ReadVRAM_LCDC<u16>(0x06860000);
+    };
+
+    renderColor(0x801F);
+    Check(captured() == 0x801F, "software fixture captures red");
+    Savestate saved;
+    gpu.DoSavestate(&saved);
+    saved.Finish();
+    renderer.Finish3DRendering();
+    Check(!saved.Error && captured() == 0x801F, "saving preserves software capture input");
+
+    renderColor(0x83E0);
+    Check(captured() == 0x83E0, "software fixture captures green on abandoned timeline");
+    Savestate loaded(saved.Buffer(), saved.Length(), false);
+    gpu.DoSavestate(&loaded);
+    renderer.Finish3DRendering();
+    Check(!loaded.Error && captured() == 0x801F, "first software capture uses restored textures");
+}
+
+int RunGLRendererLifetimeTests(bool checkpointOnly)
 {
     using namespace melonDS;
     try
@@ -1833,9 +3973,34 @@ int RunGLRendererLifetimeTests()
         Check(gladLoadGLLoader([](const char* name) -> void* {
             return reinterpret_cast<void*>(QOpenGLContext::currentContext()->getProcAddress(name));
         }), "load OpenGL entry points");
-        InstallHooks();
         WideMelon::Configure(256, 2, 192, false, false);
+        if (checkpointOnly)
+        {
+            TestSoftwareCheckpoint(false);
+            TestSoftwareCheckpoint(true);
+            for (bool compute : {false, true})
+            for (int width : {256, 342})
+            {
+                WideMelon::ApplyConfiguration({width, 192, WideMelon::Both});
+                auto nds = std::make_unique<NDS>();
+                nds->Reset();
+                nds->GPU.SetRenderer(std::make_unique<GLRenderer>(*nds, compute));
+                auto* renderer = dynamic_cast<GLRenderer*>(&nds->GPU.GetRenderer());
+                Check(renderer != nullptr, "initialize checkpoint renderer");
+                RendererSettings settings{};
+                settings.ScaleFactor = 2;
+                renderer->SetRenderSettings(settings);
+                GLRendererLifetimeTestAccess::CheckpointFeedback(*renderer);
+            }
+            std::puts("[checkpoint] Software, Classic and Compute raster and VRAM feedback passed");
+            return 0;
+        }
+        InstallHooks();
         TestShaderHelpers();
+        TestProgramBinaries();
+        TestDeferredDirectColorTexture();
+        TestColdTextureArrays(false);
+        TestColdTextureArrays(true);
         {
             // 0x8080 looks like an unsynced capture if the GPU flags are not
             // initialized. Construction must not sync through a null renderer.
@@ -1846,6 +4011,7 @@ int RunGLRendererLifetimeTests()
             ::operator delete(storage);
         }
         CheckReleased("GPU construction with nonzero capture-flag storage");
+        GLRendererLifetimeTestAccess::AffineInputs standardInputs[2];
         auto nds = std::make_unique<NDS>();
         nds->GPU.Reset();
         for (bool compute : {false, true})
@@ -1870,16 +4036,31 @@ int RunGLRendererLifetimeTests()
                 initCompiles = CompileCalls;
                 RendererSettings settings{};
                 settings.ScaleFactor = 2;
-                renderer.SetRenderSettings(settings);
+                // The direct presentation probes below exercise enhanced-only inputs.
+                GLRendererLifetimeTestAccess::CompositorSwitching(renderer, settings);
+                GLRendererLifetimeTestAccess::InactiveCaptureEligibility(renderer);
+                GLRendererLifetimeTestAccess::DeferredPromotionRollback(renderer);
                 GLRendererLifetimeTestAccess::CaptureProbeIsolation(renderer);
                 GLRendererLifetimeTestAccess::PostprocessingNativeArtwork(renderer, false);
                 GLRendererLifetimeTestAccess::PostprocessingNativeArtwork(renderer, true);
                 GLRendererLifetimeTestAccess::BitmapCoveragePriority(renderer);
                 GLRendererLifetimeTestAccess::CaptureSpriteInvalidation(renderer);
+                GLRendererLifetimeTestAccess::RestoredCaptureBank(renderer);
                 GLRendererLifetimeTestAccess::CaptureColorPrecision(renderer);
+                GLRendererLifetimeTestAccess::HybridLCDColourPrecision(renderer);
+                GLRendererLifetimeTestAccess::HybridFallback3DCoverage(renderer);
+                GLRendererLifetimeTestAccess::Direct3DOverBitmap(renderer);
+                GLRendererLifetimeTestAccess::CaptureReadbackReuse(renderer);
+                GLRendererLifetimeTestAccess::CaptureBackedPartialFrame(renderer);
                 GLRendererLifetimeTestAccess::CopiedCaptureStorage(renderer);
                 GLRendererLifetimeTestAccess::BitmapRowReference(renderer, false);
                 GLRendererLifetimeTestAccess::BitmapRowReference(renderer, true);
+                GLRendererLifetimeTestAccess::AffineScanlineStepReference(renderer, standardInputs[compute]);
+                if (compute)
+                {
+                    GLRendererLifetimeTestAccess::FirstScanlineEligibility(renderer);
+                    GLRendererLifetimeTestAccess::FragmentationReference(renderer);
+                }
                 if (!compute) GLRendererLifetimeTestAccess::UniformUploads(renderer);
                 GLRendererLifetimeTestAccess::ResultAlphaScratchStorage(renderer, false);
                 GLRendererLifetimeTestAccess::ResultAlphaScratchStorage(renderer, true);
@@ -1887,6 +4068,8 @@ int RunGLRendererLifetimeTests()
                 GLRendererLifetimeTestAccess::ReconstructionScratchStorage(renderer, true);
                 GLRendererLifetimeTestAccess::TightBGUploads(renderer, false);
                 GLRendererLifetimeTestAccess::TightBGUploads(renderer, true);
+                GLRendererLifetimeTestAccess::ExtendedBitmapVRAMRanges(renderer, false);
+                GLRendererLifetimeTestAccess::ExtendedBitmapVRAMRanges(renderer, true);
                 GLRendererLifetimeTestAccess::ExtendedBGPaletteSlots(renderer, false);
                 GLRendererLifetimeTestAccess::ExtendedBGPaletteSlots(renderer, true);
                 for (auto algorithm : {RendererSettings::GLScaleAlgorithm::CuNNy4x32,
@@ -1902,8 +4085,28 @@ int RunGLRendererLifetimeTests()
                     GLRendererLifetimeTestAccess::BackgroundArtworkCache(renderer, false, algorithm);
                     GLRendererLifetimeTestAccess::BackgroundArtworkCache(renderer, true, algorithm);
                 }
+                GLRendererLifetimeTestAccess::HistoricalTextStrips(renderer, false);
+                GLRendererLifetimeTestAccess::HistoricalTextStrips(renderer, true);
+                GLRendererLifetimeTestAccess::FilterHistoryChanges(renderer);
+                GLRendererLifetimeTestAccess::CaptureBitmapLiveSprites(renderer);
+                GLRendererLifetimeTestAccess::TextureScalePrograms(compute);
+                GLRendererLifetimeTestAccess::TextureScaleWorkspaces(compute);
+                GLRendererLifetimeTestAccess::DeferredAffineWindowChanges(renderer, false);
+                GLRendererLifetimeTestAccess::DeferredAffineWindowChanges(renderer, true);
+                for (int i = 0; i <= int(RendererSettings::GLScaleAlgorithm::CuNNy4x32); ++i)
+                {
+                    const auto algorithm = RendererSettings::GLScaleAlgorithm(i);
+                    GLRendererLifetimeTestAccess::DeferredTextWrites(renderer, false, algorithm);
+                    GLRendererLifetimeTestAccess::DeferredTextWrites(renderer, true, algorithm);
+                }
             }
             CheckReleased("normal initialization");
+            {
+                GLRenderer renderer(*nds, compute, false);
+                Check(renderer.Init(), "initialize with only the ordinary compositor");
+                GLRendererLifetimeTestAccess::RetryEnhancedCompositor(renderer);
+            }
+            CheckReleased("retry enhanced compositor after failed switch");
             nds->GPU.Reset();
             for (int failure : {1, 2, 8, 17, initCompiles - 1, initCompiles})
             {
@@ -1944,8 +4147,15 @@ int RunGLRendererLifetimeTests()
                 settings.WholeScene2D.Mode = RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale;
                 renderer->SetRenderSettings(settings);
                 int current = 0, count = 0;
+                // A failed link must discard the entire pending batch and
+                // retry all Compute shaders through the serial path once.
+                const bool retry = compute && cycle == 1 && melonDS::OpenGL::ParallelCompilerFunction();
+                const int before = CompileCalls;
+                if (retry) FailCompileAt = before + 2;
                 for (int i = 0; renderer->NeedsShaderCompile() && i < (cycle == 0 ? 3 : 100); ++i)
                     renderer->ShaderCompileStep(current, count);
+                FailCompileAt = 0;
+                if (retry) Check(count > 0 && CompileCalls - before >= 2 * count, "failed Compute batch retried");
                 if (cycle != 0) Check(!renderer->NeedsShaderCompile(), "Compute compilation completes");
                 GLRendererLifetimeTestAccess::BothScalers(*renderer, cycle % 2 != 0);
                 settings.ScaleFactor = 1;
@@ -1996,6 +4206,13 @@ int RunGLRendererLifetimeTests()
                 GLRendererLifetimeTestAccess::RectangularBorders(*renderer);
             if (WideMelon::Enabled())
                 GLRendererLifetimeTestAccess::CopiedWideCaptureStorage(*renderer);
+            if (config.Width == 342)
+            {
+                settings.WholeScene2D.Enabled = true;
+                renderer->SetRenderSettings(settings);
+                GLRendererLifetimeTestAccess::Direct3DOverBitmap(*renderer);
+                GLRendererLifetimeTestAccess::AffineScanlineStepReference(*renderer, standardInputs[compute]);
+            }
             nds.reset();
             CheckReleased("widescreen restart");
         }
