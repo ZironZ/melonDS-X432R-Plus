@@ -53,7 +53,7 @@ OpenGL Compute, or Vulkan.
 ## Getting Started
 
 1. Open Config -> Video settings.
-2. Select `Vulkan (Experimental)` or `OpenGL (Compute shader)`. If neither
+2. Select `OpenGL (Compute shader)` or `Vulkan (Experimental)`. If neither
    is available, use `OpenGL (Classic)`.
 3. Click `Recommended settings`.
 4. Try other upscaling algorithms and adjust `Internal resolution` to suit
