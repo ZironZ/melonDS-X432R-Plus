@@ -43,6 +43,11 @@ POLICY_TEST(TextureMipDepthPolicyMatchesGLAndAccountsForEveryRetainedLevel)
 
 POLICY_TEST(TextureMipChannelRoundingMatchesHalfwayBoundaries)
 {
+    // MinGW lroundf can round the float immediately below 0.5 up to 1.
+    // Widen exactly before calling the reference function and check that
+    // boundary independently of the runtime's rounding implementation.
+    CHECK_EQ(TextureMipRoundChannel(std::nextafter(0.5f, 0.0f)), 0u);
+    CHECK_EQ(TextureMipRoundChannel(0.5f), 1u);
     for (int halfSteps = 0; halfSteps <= 510; halfSteps++)
     {
         const float value = halfSteps * 0.5f;
@@ -51,7 +56,7 @@ POLICY_TEST(TextureMipChannelRoundingMatchesHalfwayBoundaries)
                              std::nextafter(value, std::numeric_limits<float>::infinity())})
         {
             if (sample >= 0.0f && sample <= 255.0f)
-                CHECK_EQ(TextureMipRoundChannel(sample), std::lround(sample));
+                CHECK_EQ(TextureMipRoundChannel(sample), std::lround(static_cast<double>(sample)));
         }
     }
     CHECK_EQ(TextureMipRoundChannel(-0.0f), 0u);
@@ -64,7 +69,7 @@ POLICY_TEST(TextureMipChannelRoundingMatchesFiniteFloatSamples)
     for (u32 value = 0; value <= 255 * 256; value++)
     {
         const float sample = value / 256.0f;
-        CHECK_EQ(TextureMipRoundChannel(sample), std::lround(sample));
+        CHECK_EQ(TextureMipRoundChannel(sample), std::lround(static_cast<double>(sample)));
     }
     u32 random = 0xBADC0DE;
     for (u32 i = 0; i < 65536; i++)
@@ -74,7 +79,7 @@ POLICY_TEST(TextureMipChannelRoundingMatchesFiniteFloatSamples)
         float sample;
         std::memcpy(&sample, &bits, sizeof(sample));
         if (std::isfinite(sample) && sample <= 255.0f)
-            CHECK_EQ(TextureMipRoundChannel(sample), std::lround(sample));
+            CHECK_EQ(TextureMipRoundChannel(sample), std::lround(static_cast<double>(sample)));
     }
 }
 

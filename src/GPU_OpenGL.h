@@ -42,7 +42,7 @@ class GLMoviePresentation;
 class GLRenderer : public Renderer
 {
 public:
-    GLRenderer(melonDS::NDS& nds, bool compute, bool enhancedCompositor = true);
+    GLRenderer(melonDS::NDS& nds, bool compute, bool enhancedCompositor = true, bool cnnHalf = false, bool cuNNyVectors = false);
     ~GLRenderer() override;
     bool Init() override;
     void Reset() override;
@@ -129,6 +129,7 @@ private:
     bool PrepareOpaqueMovie(GLRenderer2D& renderer);
     void NotifyCaptureBankMapping(u32 bank, u8 cnt) override;
     friend class GLRenderer2D;
+    friend class GLReconstructionScratch;
     friend class GLRenderer3D;
     friend class ComputeRenderer3D;
 
@@ -142,7 +143,19 @@ private:
     GLuint RectVtxBuffer {};
     GLuint RectVtxArray {};
 
+    // Capture and feedback always consume the original raster. Both GL
+    // producers can additionally supply an independently shaded LCD image.
     GLuint OutputTex3D {};
+    float SSAOStrength = 0.0f;
+    GLuint ShadedTex3D {};
+    GLuint ShadedWideTex3D {};
+    bool Shaded3DReady = false;
+    GLuint ShadedCompositeTex {};
+    bool ShadedCompositeReady = false;
+    GLuint Display3DTexture() const;
+    GLuint DisplayWide3DTexture() const;
+    void DrawShadedComposite(GLint wrapMode);
+    void ConfigureShaded3D(bool enabled, int scale);
     GLuint WideOutputTex3D = 0;
     GLuint WideShader = 0;
     GLuint WideVerticalShader = 0;
@@ -245,6 +258,10 @@ private:
     bool RestoreRasterAfterCompile = false;
     u64 PhysicalPresentationFrame;
     GLFinalFrameCapture RollingFinalCapture;
+    // Both 2D engines and their scratch textures use this renderer's context.
+    GLint MaxTextureSize();
+    GLint CachedMaxTextureSize = 0;
+    OpenGL::UniformLocations Uniforms;
     GLReconstructionPrograms ReconstructionPrograms;
 
     struct sCaptureConfig
@@ -499,6 +516,7 @@ private:
     GLuint CheckpointCapture[4] {};
     std::array<sHighResDisplayCaptureEvent, 4> CheckpointDisplay {};
     void ClearCheckpointCapture();
+    u32 CapturePagesReady = 0;
     bool CaptureOutput256Valid[4];
     void Clear3DOutput();
     std::array<bool, 4> CaptureBankSeedPending {};
@@ -565,9 +583,11 @@ private:
         bool pending = false; // CPU mirror still needs the captured words
         bool packed = false;
         bool acceptsScreenImage = false;
+        s8 displayBank = -1;
         bool SameTextureRows(const DisplayCaptureBinding& other) const
         {
-            return allocation == other.allocation && packed == other.packed && rowOffset == other.rowOffset;
+            return allocation == other.allocation && displayBank == other.displayBank &&
+                   packed == other.packed && rowOffset == other.rowOffset;
         }
     };
     std::array<DisplayCaptureBinding, 192> DisplayCaptureRows {};
@@ -613,6 +633,8 @@ private:
     } FinalVRAMDisplayRenderTrace;
 
     PresentationRouteGuard RouteGuard;
+    bool MainVRAMDisplayReplacementActiveThisFrame = false;
+    u32 MainVRAMDisplayResumeGuardBypassFrames = 0;
 
     enum class FinalCaptureSourceKind : u32
     {
@@ -636,6 +658,7 @@ private:
     bool IsEngineRoutedToFinalBottom(u32 engine, int ystart, int yend) const;
     bool IsMainVRAMDisplayFinalRouteForRange(int ystart, int yend) const;
     bool HasMainVRAMDisplayCaptureFinalRoute() const;
+    bool HasRecentMainVRAMDisplayCaptureReplacementBypass() const { return MainVRAMDisplayResumeGuardBypassFrames > 0; }
     static bool IsAcceptedMainVRAMDisplayFullProductSource(HighResCaptureSourceKind sourceKind);
     static void ResetFinalVRAMDisplayTrace(sFinalVRAMDisplayRenderTrace& trace, int displayBank);
     static void RecordFinalVRAMDisplayTraceEvent(sFinalVRAMDisplayRenderTrace& trace,

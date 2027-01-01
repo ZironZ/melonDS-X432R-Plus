@@ -69,6 +69,16 @@
          </property>
         </widget>
       </item>
+      <item row="4" column="1">
+       <widget class="QCheckBox" name="chkDynamicRateControl">
+        <property name="toolTip">
+         <string>Adjust the playback rate by up to ±0.5% to reduce crackling from small timing differences. Active at normal speed with Limit framerate on and Audio sync off.</string>
+        </property>
+        <property name="text">
+         <string>Dynamic audio rate control</string>
+        </property>
+       </widget>
+      </item>
       <item row="0" column="0">
        <widget class="QLabel" name="label_2">
         <property name="text">
@@ -251,6 +261,7 @@
   <tabstop>cbBitDepth</tabstop>
   <tabstop>slVolume</tabstop>
   <tabstop>chkSyncDSiVolume</tabstop>
+  <tabstop>chkDynamicRateControl</tabstop>
   <tabstop>rbMicNone</tabstop>
   <tabstop>rbMicExternal</tabstop>
   <tabstop>rbMicNoise</tabstop>

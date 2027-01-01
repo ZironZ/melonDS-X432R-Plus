@@ -19,6 +19,8 @@
 #include "GPU_OpenGL.h"
 #include "WideMelon.h"
 #include "WideTransitionPolicy.h"
+#include "ComputeCaptureTexture.h"
+#include "GLTextureAF.h"
 #include "WideTransitionMask.h"
 #include "GPU3D_Texture2DPolicy.h"
 #include "GPU3D_TextureBoundsPolicy.h"
@@ -37,6 +39,7 @@
 #include "OpenGLProgramBatch.h"
 
 #include "GPU3D_Compute_shaders.h"
+#include "SSAODepth.h"
 #include "GPU3D_ComputeGeometry.h"
 
 namespace melonDS
@@ -115,13 +118,17 @@ bool ComputeRenderer3D::CompileShader(GLuint& shader, const std::string& source,
     shaderSource += std::to_string(CoarseTileArea);
     shaderSource += "\n#define ClearCoarseBinMaskLocalSize ";
     shaderSource += std::to_string(ClearCoarseBinMaskLocalSize);
-    if (TextureFilter.Anisotropy > 1)
+    if (TextureFilter.Filtered())
     {
         shaderSource += "\n#define FILTERABLE_TEXTURE_CACHE";
-        shaderSource += "\n#define TEXTURE_ANISOTROPY ";
-        shaderSource += std::to_string(TextureFilter.Anisotropy);
     }
 
+    if (SSAO && (std::string_view(*defines.begin()) == "DepthBlend" ||
+                 std::string_view(*defines.begin()) == "FinalPass"))
+    {
+        shaderSource += "\n#define SSAODepth\n#define RasterScale " + std::to_string(ScaleFactor) + "\n";
+    }
+    shaderSource += TextureAF::ManualShader(ManualTaps);
     shaderSource += ComputeRendererShaders::Common;
     shaderSource += source;
 
@@ -247,6 +254,12 @@ void ComputeRenderer3D::ShaderCompileStep(int& current, int& count)
             }
             PendingPrograms.reset();
         }
+        // Parallel compilation only publishes linked programs after Finish().
+        if (ShaderStepIdx != 0)
+        {
+            for (int i = 0; i < 2; i++)
+                SetupCountULoc[i] = glGetUniformLocation(ShaderInterpXSpans[i], "SetupCount");
+        }
         return;
     default:
         __builtin_unreachable();
@@ -268,8 +281,7 @@ bool ComputeRenderer3D::Init()
     glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(SpanSetupY)*MaxYSpanSetups, nullptr, GL_DYNAMIC_DRAW);
     
     glGenBuffers(1, &RenderPolygonMemory);
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, RenderPolygonMemory);
-    glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(RenderPolygon)*2048, nullptr, GL_DYNAMIC_DRAW);
+
 
     glGenBuffers(1, &XSpanSetupMemory);
     glGenBuffers(1, &BinResultMemory);
@@ -412,8 +424,14 @@ void ComputeRenderer3D::SetRenderSettings(int scale, bool highResolutionCoordina
                                           const RendererSettings::TextureScalingSettings& textureScaling)
 {
     const bool initialized = Framebuffer != 0;
+    // Native edge setup uses the DS integer grid. Project onto that same
+    // grid even when subpixel coordinates are selected for upscaling.
+    highResolutionCoordinates = highResolutionCoordinates && scale > 1;
+    const bool ssaoChanged = SSAO != (Parent.ShadedTex3D != 0);
+    SSAO = Parent.ShadedTex3D != 0;
     const bool scaleChanged = scale != ScaleFactor;
-    const bool anisotropyChanged = textureFilter.Anisotropy != TextureFilter.Anisotropy;
+    const bool anisotropyChanged = textureFilter.Anisotropy != TextureFilter.Anisotropy ||
+        textureFilter.Implementation != TextureFilter.Implementation;
     const bool settingsChanged =
         highResolutionCoordinates != HiresCoordinates ||
         highPrecisionTextureCoordinates != HighPrecisionTextureCoordinates ||
@@ -421,26 +439,17 @@ void ComputeRenderer3D::SetRenderSettings(int scale, bool highResolutionCoordina
         textureFilter != TextureFilter ||
         textureScaling != TextureScaling;
 
-    if (initialized && !scaleChanged && !settingsChanged)
+    if (initialized && !scaleChanged && !settingsChanged && !ssaoChanged)
         return;
 
     Texcache.ApplyTextureSettings(scale, textureFilter, textureScaling);
 
-    auto updateTextureSamplers = [this, &textureFilter]()
-    {
-        const GLint samplerMinFilter = textureFilter.Anisotropy > 1 ? GL_LINEAR_MIPMAP_LINEAR : GL_NEAREST;
-        const GLint samplerMagFilter = textureFilter.Anisotropy > 1 ? GL_LINEAR : GL_NEAREST;
-        for (u32 i = 0; i < 9; i++)
-        {
-            glSamplerParameteri(Samplers[i], GL_TEXTURE_MIN_FILTER, samplerMinFilter);
-            glSamplerParameteri(Samplers[i], GL_TEXTURE_MAG_FILTER, samplerMagFilter);
-            glSamplerParameteri(Samplers[i + 9], GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-            glSamplerParameteri(Samplers[i + 9], GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        }
-    };
-
-    const bool rendererStorageChanged = !initialized || scaleChanged;
-    const bool shadersChanged = rendererStorageChanged || anisotropyChanged;
+    const bool rendererStorageChanged = !initialized || scaleChanged || ssaoChanged;
+    float driverLevel;
+    const int taps = OpenGL::SelectAF(textureFilter, true, driverLevel);
+    const bool shadersChanged = rendererStorageChanged || textureFilter.Filtered() != TextureFilter.Filtered() ||
+        ManualTaps != taps;
+    ManualTaps = taps;
 
     HiresCoordinates = highResolutionCoordinates;
     HighPrecisionTextureCoordinates = highPrecisionTextureCoordinates;
@@ -459,7 +468,7 @@ void ComputeRenderer3D::SetRenderSettings(int scale, bool highResolutionCoordina
     if (!rendererStorageChanged)
     {
         if (anisotropyChanged)
-            updateTextureSamplers();
+            OpenGL::ConfigureComputeSamplers(Samplers, textureFilter, ManualTaps != 0);
         return;
     }
 
@@ -483,7 +492,7 @@ void ComputeRenderer3D::SetRenderSettings(int scale, bool highResolutionCoordina
     TileLines = layout.TileLines();
     MaxWorkTiles = layout.MaxWorkTiles();
 
-    updateTextureSamplers();
+    OpenGL::ConfigureComputeSamplers(Samplers, textureFilter, ManualTaps != 0);
 
     for (int i = 0; i < tilememoryLayer_Num; i++)
     {
@@ -491,8 +500,13 @@ void ComputeRenderer3D::SetRenderSettings(int scale, bool highResolutionCoordina
         glBufferData(GL_SHADER_STORAGE_BUFFER, 4*TileSize*TileSize*MaxWorkTiles, nullptr, GL_DYNAMIC_DRAW);
     }
 
+    static_assert(sizeof(RenderPolygons) % 16 == 0);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, RenderPolygonMemory);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(RenderPolygons) +
+        (SSAO ? std::size(RenderPolygons) * sizeof(SSAODepthPlane) : 0), nullptr, GL_DYNAMIC_DRAW);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, FinalTileMemory);
-    glBufferData(GL_SHADER_STORAGE_BUFFER, 4*3*2*ScreenWidth*ScreenHeight, nullptr, GL_DYNAMIC_DRAW);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(u32) * (SSAO ? 7 : 6) * ScreenWidth * ScreenHeight,
+                 nullptr, GL_DYNAMIC_DRAW);
 
     int binResultSize = sizeof(RasterBinResultHeader)
         + TilesPerLine*TileLines*CoarseBinStride*4 // BinnedMaskCoarse
@@ -542,7 +556,8 @@ void ComputeRenderer3D::SetRenderSettings(int scale, bool highResolutionCoordina
 }
 
 
-void ComputeRenderer3D::SetupAttrs(SpanSetupY* span, Polygon* poly, int from, int to, const TextureSamplingBounds& texBounds)
+void ComputeRenderer3D::SetupAttrs(SpanSetupY* span, Polygon* poly, int from, int to, const TextureSamplingBounds& texBounds,
+                                   const std::array<s32, 2>& uvOffset)
 {
     span->Z0 = poly->FinalZ[from];
     span->W0 = poly->FinalW[from];
@@ -555,14 +570,15 @@ void ComputeRenderer3D::SetupAttrs(SpanSetupY* span, Polygon* poly, int from, in
     span->ColorG1 = poly->Vertices[to]->FinalColor[1];
     span->ColorB1 = poly->Vertices[to]->FinalColor[2];
     const bool remapTexCoords = TextureBoundsRemapCoordinates(texBounds);
-    span->TexcoordU0 = remapTexCoords ? AdjustTextureCoord(poly->Vertices[from]->TexCoords[0], texBounds.X0, texBounds.X1) : poly->Vertices[from]->TexCoords[0];
-    span->TexcoordV0 = remapTexCoords ? AdjustTextureCoord(poly->Vertices[from]->TexCoords[1], texBounds.Y0, texBounds.Y1) : poly->Vertices[from]->TexCoords[1];
-    span->TexcoordU1 = remapTexCoords ? AdjustTextureCoord(poly->Vertices[to]->TexCoords[0], texBounds.X0, texBounds.X1) : poly->Vertices[to]->TexCoords[0];
-    span->TexcoordV1 = remapTexCoords ? AdjustTextureCoord(poly->Vertices[to]->TexCoords[1], texBounds.Y0, texBounds.Y1) : poly->Vertices[to]->TexCoords[1];
+    span->TexcoordU0 = remapTexCoords ? AdjustTextureCoord(poly->Vertices[from]->TexCoords[0], texBounds.X0, texBounds.X1) : (poly->Vertices[from]->TexCoords[0] + uvOffset[0]);
+    span->TexcoordV0 = remapTexCoords ? AdjustTextureCoord(poly->Vertices[from]->TexCoords[1], texBounds.Y0, texBounds.Y1) : (poly->Vertices[from]->TexCoords[1] + uvOffset[1]);
+    span->TexcoordU1 = remapTexCoords ? AdjustTextureCoord(poly->Vertices[to]->TexCoords[0], texBounds.X0, texBounds.X1) : (poly->Vertices[to]->TexCoords[0] + uvOffset[0]);
+    span->TexcoordV1 = remapTexCoords ? AdjustTextureCoord(poly->Vertices[to]->TexCoords[1], texBounds.Y0, texBounds.Y1) : (poly->Vertices[to]->TexCoords[1] + uvOffset[1]);
 }
 
 void ComputeRenderer3D::SetupYSpanDummy(RenderPolygon* rp, SpanSetupY* span, Polygon* poly, int vertex, int side,
-                                        s32 positions[10][2], const TextureSamplingBounds& texBounds)
+                                        s32 positions[10][2], const TextureSamplingBounds& texBounds,
+                                        const std::array<s32, 2>& uvOffset)
 {
     s32 x0 = positions[vertex][0];
     if (side)
@@ -600,18 +616,19 @@ void ComputeRenderer3D::SetupYSpanDummy(RenderPolygon* rp, SpanSetupY* span, Pol
 
     span->IsDummy = true;
 
-    SetupAttrs(span, poly, vertex, vertex, texBounds);
+    SetupAttrs(span, poly, vertex, vertex, texBounds, uvOffset);
 }
 
 void ComputeRenderer3D::SetupYSpan(RenderPolygon* rp, SpanSetupY* span, Polygon* poly, int from, int to, int side,
-                                   s32 positions[10][2], const TextureSamplingBounds& texBounds)
+                                   s32 positions[10][2], const TextureSamplingBounds& texBounds,
+                                   const std::array<s32, 2>& uvOffset)
 {
     span->X0 = positions[from][0];
     span->X1 = positions[to][0];
     span->Y0 = positions[from][1];
     span->Y1 = positions[to][1];
 
-    SetupAttrs(span, poly, from, to, texBounds);
+    SetupAttrs(span, poly, from, to, texBounds, uvOffset);
 
     s32 minXY, maxXY;
     bool negative = false;
@@ -755,14 +772,13 @@ struct Variant
     u16 Width = 0, Height = 0;
     u8 BlendMode = 0;
     u32 TextureScaleFactor = 1;
-    int CaptureYOffset = -1;
     bool BinaryAlphaTexture = false;
     bool ReconstructedTexture = false;
 
     bool operator==(const Variant& other)
     {
         return Texture == other.Texture && Sampler == other.Sampler && BlendMode == other.BlendMode &&
-               CaptureYOffset == other.CaptureYOffset && BinaryAlphaTexture == other.BinaryAlphaTexture &&
+               BinaryAlphaTexture == other.BinaryAlphaTexture &&
                Width == other.Width && Height == other.Height &&
                TextureScaleFactor == other.TextureScaleFactor && ReconstructedTexture == other.ReconstructedTexture;
     }
@@ -787,8 +803,42 @@ void ComputeRenderer3D::RenderFrame()
     assert(!NeedsShaderCompile());
     LastRenderFrameSkipped = false;
 
+    ComputeCaptureMap captures;
+    for (u32 page=0; page<16; ++page)
+    {
+        const u32 banks = GPU.VRAMMap_Texture[page/4];
+        for (u32 bank=0; bank<4; ++bank)
+        {
+            const u32 physical = bank*4 + page%4;
+            if (!(banks & (1u<<bank)) || GPU.GetCaptureBlock_LCDC(physical<<15)<0) continue;
+            captures.Blocks[page] |= 1u<<physical;
+            const auto layout = GPU.GetCompletedCaptureLayout(bank,page%4);
+            if (!layout || banks!=(1u<<bank) || !(Parent.CapturePagesReady & (1u<<physical))) continue;
+            if (layout->Width()==128) captures.Packed |= 1u<<page;
+            else
+                captures.Full |= 1u<<page;
+        }
+    }
+    u32 capturePages[16];
+    for (u32 page=0; page<16; ++page) capturePages[page] = captures.Descriptor(page);
+    const auto captureFor = [&](u32 param) {
+        if (((param>>26)&7)!=7 || !(GPU3D.RenderDispCnt&1)) return ComputeCaptureRoute{};
+        return captures.Resolve((param&65535)*8, TextureWidth(param), TextureHeight(param));
+    };
+    // Publish mixed, overlapping and unaligned inputs before deriving cache dirtiness.
+    u32 publish = 0;
+    bool usesCapture = false;
+    for (u32 i=0; i<GPU3D.PresentationCount(); ++i)
+    {
+        const auto route = captureFor(GPU3D.PresentationPolygons()[i]->TexParam);
+        usesCapture |= route.Blocks!=0;
+        publish |= route.Publish;
+    }
+    for (u32 block=0; block<16; ++block)
+        if (publish & (1u<<block)) GPU.SyncVRAMCaptureBlockForRead(block);
+
     u8 clrBitmapDirty;
-    if (!Texcache.Update(clrBitmapDirty) && GPU3D.RenderFrameIdentical && Parent.Output3DSerial != 0)
+    if (!Texcache.Update(clrBitmapDirty) && !usesCapture && GPU3D.RenderFrameIdentical && Parent.Output3DSerial != 0)
     {
         LastRenderFrameSkipped = true;
         return;
@@ -811,10 +861,6 @@ void ComputeRenderer3D::RenderFrame()
         });
     const auto& framePolygons = transitionScene.Polygons;
     const u32 framePolygonCount = framePolygons.size();
-
-    // figure out which chunks of texture memory contain display captures
-    int captureinfo[16];
-    GPU.GetCaptureInfo_Texture(captureinfo);
 
     // if we're using a clear bitmap, set that up
     ClearBitmapDirty |= clrBitmapDirty;
@@ -875,7 +921,7 @@ void ComputeRenderer3D::RenderFrame()
     */
     u32 numVariants = 0, prevVariant, prevTexLayer;
     Variant variants[MaxVariants];
-    u32 capLastVariant[16] = {0};
+    u32 capLastVariant = 0;
 
     bool enableTextureMaps = GPU3D.RenderDispCnt & (1<<0);
     const TextureReconstructionPlan emptyReconstruction;
@@ -907,6 +953,13 @@ void ComputeRenderer3D::RenderFrame()
         AccumulateTextureFrameEdgeExtendCandidates(framePolygons.data(), framePolygonCount,
                                                    enableTextureMaps, edgeExtendCandidates, edgeExtendCandidateMap);
     }
+    SpriteUnusedRepeatTextureMap unusedRepeatMap;
+    if (TextureFilter.Filtered() && enableTextureMaps)
+    {
+        unusedRepeatMap.reserve(framePolygonCount);
+        for (u32 i = 0; i < framePolygonCount; ++i)
+            AccumulateSpriteUnusedRepeatPolygon(framePolygons[i], enableTextureMaps, unusedRepeatMap);
+    }
 
     auto useNativeTexture = [&](const Polygon* poly)
     {
@@ -922,7 +975,7 @@ void ComputeRenderer3D::RenderFrame()
 
         const u32 texWidth = TextureWidth(poly->TexParam);
         const u32 texHeight = TextureHeight(poly->TexParam);
-        if (TextureFilter.MipmapSubrectHandling && TextureFilter.Anisotropy > 1 && TextureFilter.MipmapAlphaHandling)
+        if (TextureFilter.MipmapSubrectHandling && TextureFilter.Filtered() && TextureFilter.MipmapAlphaHandling)
             BuildSafeTextureSamplingBounds(poly, texWidth, texHeight, bounds);
         if (!bounds.Valid && TextureScaling.EdgeExtendUnusedMargins && TextureScaling.Enabled && ScaleFactor > 1)
         {
@@ -944,7 +997,7 @@ void ComputeRenderer3D::RenderFrame()
                                                             TextureHeight(poly->TexParam), spriteUVInsetBounds);
         return (TextureFilter.Smart2DFiltering && spriteTexture) ||
                (TextureFilter.TranslucentTextureFilteringGuard &&
-                TextureFilter.Anisotropy > 1 &&
+                TextureFilter.Filtered() &&
                 textype == 6 &&
                 IsLargeTranslucentTextureDraw(poly));
     };
@@ -955,6 +1008,7 @@ void ComputeRenderer3D::RenderFrame()
         ? Parent.MovieAtlas() : MovieTextureAtlas{};
     u32 previousTextureParam = 0;
     bool previousNativeTexture = false, previousForceNearestTexture = false;
+    u8 previousUnusedRepeatClampMask = 0;
     TextureSamplingBounds previousSamplingBounds;
     for (int i = 0; i < framePolygonCount; i++)
     {
@@ -962,7 +1016,9 @@ void ComputeRenderer3D::RenderFrame()
         int groupIndex = reconstruction.Membership.empty() ? -1 : reconstruction.Membership[i];
         const auto movie = Parent.MovieTexturesEnabled && enableTextureMaps && !transitionScene.Masks.count(polygon)
             ? Parent.MoviePolygonTexture(*polygon) : GLRenderer::MovieTextureView{};
-        if (movie.texture || transitionScene.Masks.count(polygon)) groupIndex = -1;
+        const auto capture = captureFor(polygon->TexParam);
+        RenderPolygons[i].CaptureParam = capture.Enhanced && !movie.texture ? polygon->TexParam : 0;
+        if (capture.Blocks || movie.texture || transitionScene.Masks.count(polygon)) groupIndex = -1;
         if (groupIndex >= 0 && !reconstructedTextures[groupIndex]) groupIndex = -1;
         Polygon reconstructedPolygon;
         std::array<Vertex,4> reconstructedVertices;
@@ -973,10 +1029,10 @@ void ComputeRenderer3D::RenderFrame()
         }
         TextureSamplingBounds samplingBounds;
         u32 polygonTextype = (polygon->TexParam >> 26) & 0x7;
-        const bool nativeTexture = groupIndex < 0 && useNativeTexture(polygon);
+        const bool nativeTexture = capture.Blocks || (groupIndex < 0 && useNativeTexture(polygon));
         const auto transitionMask = transitionScene.Masks.find(polygon);
         const bool marginMask = transitionMask != transitionScene.Masks.end() && transitionMask->second.Margin;
-        if (groupIndex < 0 && !marginMask && !movie.texture)
+        if (!capture.Blocks && groupIndex < 0 && !marginMask && !movie.texture)
             buildSamplingBounds(polygon, nativeTexture, samplingBounds);
         const bool currentForceNearestTexture = groupIndex < 0 && shouldForceNearestTexture(polygon, nativeTexture, samplingBounds);
 
@@ -994,9 +1050,15 @@ void ComputeRenderer3D::RenderFrame()
 
         const u32 textureParam = atlas.key && !movie.texture && groupIndex < 0 && !nativeTexture &&
             !samplingBounds.Valid && transitionMask == transitionScene.Masks.end()
-            ? atlas.ArtworkParam(*polygon, TextureFilter.Anisotropy > 1 ? ScaleFactor : 0,
+            ? atlas.ArtworkParam(*polygon, TextureFilter.Filtered() ? ScaleFactor : 0,
                 RendererSettings::GetTextureFilterMipMinDimension(TextureFilter.MipDepth),
                 MovieTextureAtlas::Gradients::CoveredSpans, !WideMelon::Enabled()) : polygon->TexParam;
+        const u8 currentUnusedRepeatClampMask =
+            groupIndex < 0 && !movie.texture && TextureFilter.Filtered() && enableTextureMaps && polygonTextype &&
+            !currentForceNearestTexture && !nativeTexture && !TextureBoundsRemapCoordinates(samplingBounds) &&
+            textureParam == polygon->TexParam && transitionMask == transitionScene.Masks.end()
+            ? SpriteUnusedRepeatClampMask(polygon, TextureWidth(polygon->TexParam), TextureHeight(polygon->TexParam), unusedRepeatMap)
+            : 0;
         bool foundVariant = false;
         if (i > 0 && textureParam == previousTextureParam && movie.texture == previousMovie)
         {
@@ -1013,7 +1075,8 @@ void ComputeRenderer3D::RenderFrame()
                     previousGroup == groupIndex &&
                     nativeTexture == previousNativeTexture &&
                     samplingBounds == previousSamplingBounds &&
-                    currentForceNearestTexture == previousForceNearestTexture;
+                    currentForceNearestTexture == previousForceNearestTexture &&
+                    currentUnusedRepeatClampMask == previousUnusedRepeatClampMask;
             }
         }
         previousTextureParam = textureParam;
@@ -1022,6 +1085,7 @@ void ComputeRenderer3D::RenderFrame()
         previousNativeTexture = nativeTexture;
         previousSamplingBounds = samplingBounds;
         previousForceNearestTexture = currentForceNearestTexture;
+        previousUnusedRepeatClampMask = currentUnusedRepeatClampMask;
 
         if (!foundVariant)
         {
@@ -1039,35 +1103,11 @@ void ComputeRenderer3D::RenderFrame()
             bool forceNearestTexture = false;
             if (enableTextureMaps && textype)
             {
-                u32 texaddr = polygon->TexParam & 0xFFFF;
-                u32 texwidth = TextureWidth(polygon->TexParam);
-                u32 texheight = TextureHeight(polygon->TexParam);
-                int capblock = -1;
-                if ((textype == 7) && ((texwidth == 128) || (texwidth == 256)))
-                {
-                    // if this is a direct color texture, and the width is 128 or 256
-                    // then it might be a display capture
-                    u32 startaddr = texaddr << 3;
-                    u32 endaddr = startaddr + (texheight * texwidth * 2);
-
-                    startaddr >>= 15;
-                    endaddr = (endaddr + 0x7FFF) >> 15;
-
-                    for (u32 b = startaddr; b < endaddr; b++)
-                    {
-                        int blk = captureinfo[b];
-                        if (blk == -1) continue;
-
-                        capblock = blk;
-                    }
-                }
-
                 if (movie.texture) {
                     variant.Texture = movie.texture;
                     variant.Width = movie.width; variant.Height = movie.height;
                     variant.TextureScaleFactor = Parent.ScaleFactor;
                     variant.BinaryAlphaTexture = true;
-                    variant.CaptureYOffset = -1;
                     prevTexLayer = 0;
                     textureLastVariant = &movieVariant;
                 }
@@ -1079,26 +1119,15 @@ void ComputeRenderer3D::RenderFrame()
                     variant.TextureScaleFactor = ScaleFactor;
                     variant.ReconstructedTexture = true;
                     variant.BinaryAlphaTexture = !reconstruction.Groups[groupIndex].HasFractionalAlpha();
-                    variant.CaptureYOffset = -1;
                     prevTexLayer = 0;
                     textureLastVariant = &reconstructedVariants[groupIndex];
                 }
-                else if (capblock != -1)
+                else if (capture.Enhanced && !capture.NeedsNative)
                 {
-                    if (texwidth == 128)
-                    {
-                        variant.Texture = -1;
-                        variant.CaptureYOffset = (int)((texaddr >> 5) & 0x7F);
-                        prevTexLayer = capblock;
-                    }
-                    else
-                    {
-                        variant.Texture = -2;
-                        variant.CaptureYOffset = (int)((texaddr >> 6) & 0xFF);
-                        prevTexLayer = capblock >> 2;
-                    }
-
-                    textureLastVariant = &capLastVariant[capblock];
+                    variant.Texture = GLuint(-1);
+                    prevTexLayer = 0;
+                    textureLastVariant = &capLastVariant;
+                    forceNearestTexture = true;
                 }
                 else
                 {
@@ -1106,7 +1135,6 @@ void ComputeRenderer3D::RenderFrame()
                     Texcache.GetTexture(textureParam, polygon->TexPalette, variant.Texture, prevTexLayer, textureLastVariant,
                                         &variant.BinaryAlphaTexture, samplingBounds.Valid ? &samplingBounds : nullptr,
                                         nullptr, &variant.TextureScaleFactor, nativeTexture);
-                    variant.CaptureYOffset = -1;
                     if (TextureBoundsRemapCoordinates(samplingBounds))
                     {
                         variant.Width = samplingBounds.X1 - samplingBounds.X0;
@@ -1114,12 +1142,13 @@ void ComputeRenderer3D::RenderFrame()
                     }
                     if (!TextureBoundsRemapCoordinates(samplingBounds))
                     {
-                        forceNearestTexture = currentForceNearestTexture;
+                        forceNearestTexture = capture.Blocks || currentForceNearestTexture;
                     }
                 }
 
-                bool wrapS = (polygon->TexParam >> 16) & 1;
-                bool wrapT = (polygon->TexParam >> 17) & 1;
+                const u8 effectiveClamp = (!capture.Blocks && !forceNearestTexture) ? currentUnusedRepeatClampMask : 0;
+                bool wrapS = (((polygon->TexParam >> 16) & 1) & ~(effectiveClamp & 1)) != 0;
+                bool wrapT = (((polygon->TexParam >> 17) & 1) & ~((effectiveClamp >> 1) & 1)) != 0;
                 bool mirrorS = (polygon->TexParam >> 18) & 1;
                 bool mirrorT = (polygon->TexParam >> 19) & 1;
                 const u32 samplerBase = forceNearestTexture ? 9 : 0;
@@ -1172,9 +1201,7 @@ void ComputeRenderer3D::RenderFrame()
         RenderPolygons[i].TextureInsetU1 = 0.0f;
         RenderPolygons[i].TextureInsetV1 = 0.0f;
         if (groupIndex < 0 && TextureFilter.SpriteUVInset && enableTextureMaps && polygonTextype &&
-            !TextureBoundsRemapCoordinates(samplingBounds) &&
-            variants[prevVariant].Texture != static_cast<GLuint>(-1) &&
-            variants[prevVariant].Texture != static_cast<GLuint>(-2))
+            !TextureBoundsRemapCoordinates(samplingBounds) && !capture.Blocks)
         {
             TextureSpriteUVInsetBounds spriteUVInsetBounds;
             const u32 texWidth = TextureWidth(polygon->TexParam);
@@ -1186,6 +1213,13 @@ void ComputeRenderer3D::RenderFrame()
                 RenderPolygons[i].TextureInsetU1=inset[2];RenderPolygons[i].TextureInsetV1=inset[3];
             }
         }
+
+        const std::array<s32, 2> uvOffset =
+            TextureFilter.Filtered() && enableTextureMaps && polygonTextype && !currentForceNearestTexture &&
+            !polygon->IsShadowMask && !TextureBoundsRemapCoordinates(samplingBounds) &&
+            variants[prevVariant].Texture != static_cast<GLuint>(-1) &&
+            variants[prevVariant].Texture != static_cast<GLuint>(-2)
+            ? ConstantBoundaryTexcoordOffset(polygon) : std::array<s32, 2>{0, 0};
 
         s32 scaledPositions[10][2];
         s32 ytop = ScreenHeight, ybot = 0;
@@ -1232,10 +1266,10 @@ void ComputeRenderer3D::RenderFrame()
 
             assert(numYSpans < MaxYSpanSetups);
             u32 curSpanL = numYSpans;
-            SetupYSpanDummy(&RenderPolygons[i], &YSpanSetups[numYSpans++], polygon, vtop, 0, scaledPositions, samplingBounds);
+            SetupYSpanDummy(&RenderPolygons[i], &YSpanSetups[numYSpans++], polygon, vtop, 0, scaledPositions, samplingBounds, uvOffset);
             assert(numYSpans < MaxYSpanSetups);
             u32 curSpanR = numYSpans;
-            SetupYSpanDummy(&RenderPolygons[i], &YSpanSetups[numYSpans++], polygon, vbot, 1, scaledPositions, samplingBounds);
+            SetupYSpanDummy(&RenderPolygons[i], &YSpanSetups[numYSpans++], polygon, vbot, 1, scaledPositions, samplingBounds, uvOffset);
 
             YSpanIndices[numSetupIndices].PolyIdx = i;
             YSpanIndices[numSetupIndices].SpanIdxL = curSpanL;
@@ -1270,10 +1304,10 @@ void ComputeRenderer3D::RenderFrame()
 
             u32 curSpanL = numYSpans;
             assert(numYSpans < MaxYSpanSetups);
-            SetupYSpan(&RenderPolygons[i], &YSpanSetups[numYSpans++], polygon, curVL, nextVL, 0, scaledPositions, samplingBounds);
+            SetupYSpan(&RenderPolygons[i], &YSpanSetups[numYSpans++], polygon, curVL, nextVL, 0, scaledPositions, samplingBounds, uvOffset);
             u32 curSpanR = numYSpans;
             assert(numYSpans < MaxYSpanSetups);
-            SetupYSpan(&RenderPolygons[i], &YSpanSetups[numYSpans++], polygon, curVR, nextVR, 1, scaledPositions, samplingBounds);
+            SetupYSpan(&RenderPolygons[i], &YSpanSetups[numYSpans++], polygon, curVR, nextVR, 1, scaledPositions, samplingBounds, uvOffset);
 
             for (u32 y = ytop; y < ybot; y++)
             {
@@ -1299,7 +1333,7 @@ void ComputeRenderer3D::RenderFrame()
 
                     assert(numYSpans < MaxYSpanSetups);
                     curSpanL = numYSpans;
-                    SetupYSpan(&RenderPolygons[i], &YSpanSetups[numYSpans++], polygon, curVL, nextVL, 0, scaledPositions, samplingBounds);
+                    SetupYSpan(&RenderPolygons[i], &YSpanSetups[numYSpans++], polygon, curVL, nextVL, 0, scaledPositions, samplingBounds, uvOffset);
                 }
                 if (y >= scaledPositions[nextVR][1] && curVR != vbot)
                 {
@@ -1322,7 +1356,7 @@ void ComputeRenderer3D::RenderFrame()
 
                     assert(numYSpans < MaxYSpanSetups);
                     curSpanR = numYSpans;
-                    SetupYSpan(&RenderPolygons[i] ,&YSpanSetups[numYSpans++], polygon, curVR, nextVR, 1, scaledPositions, samplingBounds);
+                    SetupYSpan(&RenderPolygons[i] ,&YSpanSetups[numYSpans++], polygon, curVR, nextVR, 1, scaledPositions, samplingBounds, uvOffset);
                 }
 
                 YSpanIndices[numSetupIndices].PolyIdx = i;
@@ -1364,6 +1398,14 @@ void ComputeRenderer3D::RenderFrame()
 
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, RenderPolygonMemory);
         glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, framePolygonCount*sizeof(RenderPolygon), RenderPolygons);
+        if (SSAO)
+        {
+            SSAODepthPlane planes[sizeof(RenderPolygons) / sizeof(RenderPolygon)];
+            for (u32 i = 0; i < framePolygonCount; ++i)
+                planes[i] = FitSSAODepthPlane(*framePolygons[i], ScaleFactor, HiresCoordinates,
+                                              WideMelon::Width(), WideMelon::Height());
+            glBufferSubData(GL_SHADER_STORAGE_BUFFER, sizeof(RenderPolygons), framePolygonCount * sizeof(SSAODepthPlane), planes);
+        }
         // we haven't accessed image data yet, so we don't need to invalidate anything
     }
 
@@ -1454,7 +1496,7 @@ void ComputeRenderer3D::RenderFrame()
         // calculate x-spans
         glBindImageTexture(0, YSpanIndicesTexture, 0, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA16UI);
         glUseProgram(ShaderInterpXSpans[wbuffer]);
-        glUniform1ui(glGetUniformLocation(ShaderInterpXSpans[wbuffer], "SetupCount"), numSetupIndices);
+        glUniform1ui(SetupCountULoc[wbuffer], numSetupIndices);
         const int spanGroups = (numSetupIndices + 31) / 32;
         // 65535 groups per dimension are guaranteed by OpenGL 4.3. Tall,
         // heavily overlapping views can need more than one row of groups.
@@ -1481,6 +1523,8 @@ void ComputeRenderer3D::RenderFrame()
         glBindTexture(GL_TEXTURE_2D_ARRAY, Parent.CaptureOutput128Tex);
         glActiveTexture(GL_TEXTURE2);
         glBindTexture(GL_TEXTURE_2D_ARRAY, Parent.CaptureOutput256Tex);
+        glBindSampler(1, Samplers[9]);
+        glBindSampler(2, Samplers[9]);
 
         glActiveTexture(GL_TEXTURE0);
 
@@ -1513,7 +1557,7 @@ void ComputeRenderer3D::RenderFrame()
             };
 
             GLuint prevShader = 0;
-            s32 prevTexture = 0, prevSampler = 0;
+            GLuint prevTexture = 0, boundSampler = 0;
             for (int i = 0; i < numVariants; i++)
             {
                 GLuint shader = 0;
@@ -1525,37 +1569,24 @@ void ComputeRenderer3D::RenderFrame()
                 {
                     shader = shadersUseTexture[variants[i].BlendMode];
 
-                    GLuint texunit = 0;
-                    bool unitchange = false;
-                    if (variants[i].Texture != prevTexture)
+                    const GLuint texture = variants[i].Texture;
+                    if (texture != GLuint(-1) && texture != prevTexture)
                     {
-                        bool iscap = (variants[i].Texture == (GLuint)-1 || variants[i].Texture == (GLuint)-2);
-                        bool previscap = (prevTexture == (GLuint)-1 || prevTexture == (GLuint)-2);
-                        if (iscap)
-                        {
-                            unitchange = true;
-                            if (variants[i].Texture == (GLuint)-1)
-                                texunit = 1;
-                            else
-                                texunit = 2;
-                        }
-                        else if (previscap)
-                            unitchange = true;
-
-                        if (texunit == 0)
-                            glBindTexture(GL_TEXTURE_2D_ARRAY, variants[i].Texture);
-                        prevTexture = variants[i].Texture;
+                        glBindTexture(GL_TEXTURE_2D_ARRAY, texture);
+                        prevTexture = texture;
                     }
-                    if ((variants[i].Sampler != prevSampler) || unitchange)
+                    if (variants[i].Sampler != boundSampler)
                     {
-                        glBindSampler(texunit, variants[i].Sampler);
-                        prevSampler = variants[i].Sampler;
+                        glBindSampler(0, variants[i].Sampler);
+                        boundSampler = variants[i].Sampler;
                     }
                 }
                 assert(shader != 0);
                 if (shader != prevShader)
                 {
                     glUseProgram(shader);
+                    if (usesCapture && variants[i].Texture && variants[i].BlendMode != 4)
+                        glUniform4uiv(UniformIdxCapturePages, 4, capturePages);
                     prevShader = shader;
                 }
 
@@ -1564,19 +1595,9 @@ void ComputeRenderer3D::RenderFrame()
                 // Only assembled nearest-sampled sources use integer texel
                 // addresses. Native textures, captures and filtering retain
                 // their existing coordinate and sampler behavior.
-                if (TextureFilter.Anisotropy <= 1 && variants[i].Texture != 0 && variants[i].BlendMode != 4)
+                if (!TextureFilter.Filtered() && variants[i].Texture != 0 && variants[i].BlendMode != 4)
                     glUniform1i(UniformIdxReconstructionTexelScale,
                         variants[i].ReconstructedTexture ? variants[i].TextureScaleFactor : 0);
-                if (variants[i].CaptureYOffset != -1)
-                {
-                    if (variants[i].Width == 128)
-                        glUniform1i(UniformIdxTexIsCapture, 1);
-                    else
-                        glUniform1i(UniformIdxTexIsCapture, 2);
-                    glUniform1f(UniformIdxCaptureYOffset, (float)variants[i].CaptureYOffset / (float)variants[i].Height);
-                }
-                else
-                    glUniform1i(UniformIdxTexIsCapture, 0);
                 glUniform1i(UniformIdxBinaryAlphaTexture,
                             (TextureFilter.BinaryAlphaHandling && variants[i].BinaryAlphaTexture) ? 1 : 0);
                 glBindBuffer(GL_DISPATCH_INDIRECT_BUFFER, BinResultMemory);
@@ -1610,8 +1631,17 @@ void ComputeRenderer3D::RenderFrame()
         finalPassShader |= 0x1;
     
     glUseProgram(ShaderFinalPass[finalPassShader]);
+    if (SSAO)
+    {
+        if (WideMelon::Enabled())
+            glBindImageTexture(2, Parent.ShadedWideTex3D, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA8);
+        glBindImageTexture(WideMelon::Enabled() ? 3 : 1, Parent.ShadedTex3D, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA8);
+        glUniform1ui(0, wbuffer);
+        glUniform1f(1, Parent.SSAOStrength);
+    }
     glDispatchCompute(ScreenWidth/32, ScreenHeight, 1);
     glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
+    Parent.Shaded3DReady = SSAO;
 
     glBindSampler(0, 0);
     glBindSampler(1, 0);

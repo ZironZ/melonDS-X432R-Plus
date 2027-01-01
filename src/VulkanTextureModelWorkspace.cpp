@@ -9,10 +9,7 @@
 namespace melonDS {
 VulkanTextureModelWorkspace::~VulkanTextureModelWorkspace(){
     AlphaModel.reset();Model.reset();const auto device=Context.GetDevice();
-    if(Repack)vkDestroyPipeline(device,Repack,nullptr);
-    if(Layout)vkDestroyPipelineLayout(device,Layout,nullptr);
     if(Pool)vkDestroyDescriptorPool(device,Pool,nullptr);
-    if(SetLayout)vkDestroyDescriptorSetLayout(device,SetLayout,nullptr);
     Vulkan::DestroyBuffer(device,Input);Vulkan::DestroyBuffer(device,RGB);Vulkan::DestroyBuffer(device,Output);Vulkan::DestroyBuffer(device,Mask);
 }
 bool VulkanTextureModelWorkspace::Init(){
@@ -46,13 +43,9 @@ bool VulkanTextureModelWorkspace::Init(){
         AlphaModel=VulkanNativeReconstruction::Create(Context,Scale,alphaAlgorithm,alphaSource);
         if(!AlphaModel||!AlphaModel->Init({Input.Handle,0,Input.Size},0,{Mask.Handle,0,Mask.Size}))return false;
     }
+    static_assert(sizeof(Parameters) == Vulkan::Context::TextureRepackPushBytes);
     const auto device=Context.GetDevice();
-    VkDescriptorSetLayoutBinding bindings[4];for(u32 i=0;i<4;++i)bindings[i]={i,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
-    const VkDescriptorSetLayoutCreateInfo si{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,nullptr,0,4,bindings};
-    if(vkCreateDescriptorSetLayout(device,&si,nullptr,&SetLayout)!=VK_SUCCESS)return false;
-    const VkPushConstantRange constants{VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(Parameters)};
-    const VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,nullptr,0,1,&SetLayout,1,&constants};
-    if(vkCreatePipelineLayout(device,&li,nullptr,&Layout)!=VK_SUCCESS)return false;
+    if(!Context.GetTextureRepackLayouts(SetLayout,Layout))return false;
     const VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,4};
     const VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,nullptr,0,1,1,&ps};
     if(vkCreateDescriptorPool(device,&pi,nullptr,&Pool)!=VK_SUCCESS)return false;
@@ -64,9 +57,7 @@ bool VulkanTextureModelWorkspace::Init(){
     const VkDescriptorBufferInfo buffers[]{native,rgb,{Output.Handle,0,Output.Size},mask};VkWriteDescriptorSet writes[4];
     for(u32 i=0;i<4;++i)writes[i]={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,Set,i,0,1,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,nullptr,&buffers[i],nullptr};
     vkUpdateDescriptorSets(device,4,writes,0,nullptr);
-    const auto source = VulkanShaders::TextureModelAlphaRepack(splineRGB);
-    if (source.empty()) return false;
-    Repack = Vulkan::CreateComputePipeline(Context, Layout, source, "TextureModelAlphaRepack");
+    Repack = Context.GetTextureRepackPipeline(splineRGB);
     return Repack != VK_NULL_HANDLE;
 }
 void VulkanTextureModelWorkspace::Prepare(u32 width,u32 height,const u32* rgba,bool binaryAlpha,RendererSettings::TextureAlpha alpha,TextureScalerOutput output, bool preserveTransparentRGB){

@@ -193,7 +193,8 @@ if (ENABLE_VULKANRENDERER)
     # A cross build can run the generator through its CMake host emulator, or
     # use the same source factories through the runtime compiler.
     if (NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
-        add_executable(vulkan-shader-pack ../tools/vulkan-shader-pack.cpp VulkanShaderPrograms.cpp VulkanCuNNyShaders.cpp)
+        add_executable(vulkan-shader-pack ../tools/vulkan-shader-pack.cpp
+            VulkanShaderPrograms.cpp VulkanCuNNyShaders.cpp VulkanArtCNNShaders.cpp)
         target_include_directories(vulkan-shader-pack PRIVATE ${Vulkan_INCLUDE_DIRS} "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}")
         target_link_libraries(vulkan-shader-pack PRIVATE ${shaderc_target})
         pkg_check_modules(VulkanShaderZstd QUIET IMPORTED_TARGET libzstd)
@@ -306,9 +307,8 @@ if (ENABLE_JIT)
         dolphin/CommonFuncs.cpp)
     
     if (WIN32)
-        # Required for memory mapping-related functions introduced in Windows 8
-        target_compile_definitions(core PRIVATE -D_WIN32_WINNT=_WIN32_WINNT_WIN8)
-        target_link_libraries(core PRIVATE onecore)
+        # Fastmem virtual memory placeholder APIs are resolved dynamically from KernelBase.dll
+        # in ARMJIT_Memory.cpp so builds can also launch on Windows 7.
     endif()
 
     if (CMAKE_SYSTEM_NAME STREQUAL "OpenBSD")

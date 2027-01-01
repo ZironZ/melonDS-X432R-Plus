@@ -778,11 +778,8 @@ s32 Compiler::Comp_MemAccessBlock(int rn, BitSet16 regs, bool store, bool preinc
         SwapCodeRegion();
     }
 
-    if (!store && regs[15])
-    {
-        ARM64Reg mapped = MapReg(15);
-        Comp_JumpTo(mapped, Num == 0, usermode);
-    }
+    if (!store && regs[15] && !usermode)
+        Comp_JumpTo(MapReg(15), Num == 0, false);
 
     return regsCount * 4 * (decrement ? -1 : 1);
 }
@@ -812,6 +809,10 @@ void Compiler::A_Comp_LDM_STM()
         else
             SUB(rn, rn, -offset);
     }
+
+    // LDM with S and PC restores CPSR. Write back to the old register bank first.
+    if (load && usermode && regs[15])
+        Comp_JumpTo(MapReg(15), Num == 0, true);
 }
 
 void Compiler::T_Comp_PUSH_POP()

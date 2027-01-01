@@ -21,10 +21,8 @@ private:
     const Vulkan::Context& Context;
     u32 Width=0,Height=0;
     Vulkan::Buffer Prepared;
-    VkDescriptorSetLayout SetLayout=VK_NULL_HANDLE;
+    Vulkan::Context::ArtworkPipeline Program;
     VkDescriptorPool Pool=VK_NULL_HANDLE;
     VkDescriptorSet Set=VK_NULL_HANDLE;
-    VkPipelineLayout Layout=VK_NULL_HANDLE;
-    VkPipeline Pad=VK_NULL_HANDLE;
 };
 }

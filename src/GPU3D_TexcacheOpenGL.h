@@ -1,6 +1,7 @@
 #ifndef GPU3D_TEXCACHEOPENGL
 #define GPU3D_TEXCACHEOPENGL
 
+#include "GLReconstructionPrograms.h"
 #include "GPU3D_Texcache.h"
 #include "GPU3D_TextureScaleRegion.h"
 #include "OpenGLSupport.h"
@@ -44,6 +45,11 @@ public:
             return false;
         PreferredOutput = outputFmt;
         return true;
+    }
+    bool NeedsSingleLayerMips() const
+    {
+        // Classic uses mutable arrays, which cannot expose texture views.
+        return !IsCompute && FilterableSampling && (FilterableMipAlphaHandling || SourceMipScaling);
     }
     bool FilterableSamplingEnabled() const { return FilterableSampling; }
     bool SetFilterableSampling(bool enabled)
@@ -150,17 +156,40 @@ public:
                                             bool preserveTransparentRGB = false,
                                             const TextureSamplingBounds* edgeBounds = nullptr,
                                             bool* restrictedScale = nullptr);
+    struct SharedScalePrograms
+    {
+        GLuint Spline36 = 0;
+        GLuint RGBAToYUVA = 0;
+        GLuint ArtCNNYUVAToRGBA2x = 0;
+        GLuint AlphaReplace = 0;
+        GLuint MidpointAlpha = 0;
+        GLuint XBRZPreprocess = 0;
+        GLuint XBRZFreescale = 0;
+        GLReconstructionPrograms* Reconstruction = nullptr;
+    };
+
     bool ProcessTextureGPUScale(u32 width, u32 height, u32 scaleFactor, const u32* sourceRGBA, std::vector<u32>& outputRGBA);
+    void SetSharedScalePrograms(const SharedScalePrograms& shared);
     bool ReadTextureLayerPreviewRGBA8(GLuint sourceArrayTexture, u32 layer, u32 width, u32 height,
                                       int outputFmt, std::vector<u32>& outputRGBA);
 
 private:
+    OpenGL::UniformLocations Uniforms;
     int ArtCNNModelIndex() const;
     int CuNNyModelIndex() const;
     struct ScaleProgram
     {
         GLuint Id = 0;
+        bool Owned = true;
         bool Failed = false;
+        void Borrow(GLuint shared)
+        {
+            if (Id && Owned)
+                glDeleteProgram(Id);
+            Id = shared;
+            Owned = shared == 0;
+            Failed = false;
+        }
         bool Ensure(const char* name, const char* fragment, const char* secondSampler = nullptr);
     };
     bool EnsureScalePrograms();
@@ -196,7 +225,8 @@ private:
     void RenderAlphaAwareMipLevel(GLuint sourceTex, GLuint targetTex,
                                   int sourceWidth, int sourceHeight, int targetWidth, int targetHeight);
     bool ReadScaledTextureRGBA8(GLuint sourceTex, u32 width, u32 height, std::vector<u32>& outputRGBA);
-    void QueueMipmapGeneration(GLuint handle);
+    void QueueMipmapGeneration(GLuint handle, u32 layer);
+    void CancelMipmapGeneration(GLuint handle, u32 layer);
     void RenderArtCNNRepackToArrayLayer(GLuint sourceTex, GLuint targetArrayTexture, u32 targetLayer,
                                         u32 mipLevel, int width, int height, int outputFmt,
                                         RGB6RepackPolicy repackPolicy, bool binaryAlpha,
@@ -227,6 +257,7 @@ private:
     bool CuNNyProgramsFailed = false;
     bool NNEDI3ComputeProgramsReady = false;
     bool NNEDI3ComputeProgramsFailed = false;
+    GLReconstructionPrograms* SharedReconstruction = nullptr;
 
     GLuint FullscreenPassVBO = 0;
     GLuint FullscreenPassVAO = 0;
@@ -266,7 +297,7 @@ private:
     std::vector<ScaleWorkspace> Idle;
     WorkspaceStats ScratchStats;
     u64 ScratchFrame = 0;
-    std::vector<GLuint> PendingMipmapTextures;
+    std::vector<std::pair<GLuint,u32>> PendingMipmapTextures;
 
 };
 

@@ -38,7 +38,7 @@ void GLRenderer::BindWidePatterns(GLuint shader, const WidePatternRows& patterns
 {
     const bool enabled = std::any_of(patterns.begin()+ystart, patterns.begin()+yend,
         [](const auto& row) { return row.Policy[0] || row.Policy[1]; });
-    glUniform1i(glGetUniformLocation(shader, "uUsePatterns"), enabled);
+    glUniform1i(Uniforms.Get(shader, "uUsePatterns"), enabled);
     glBindBufferBase(GL_UNIFORM_BUFFER, 28, WidePatternUBO);
     if (enabled)
         glBufferSubData(GL_UNIFORM_BUFFER, ystart*sizeof(WidePatternRow),
@@ -168,13 +168,13 @@ void GLRenderer::StoreRectangularCapture(const sLastDisplayCaptureDebug& capture
     glDisable(GL_STENCIL_TEST);
     glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glUseProgram(WideRectangularShader);
-    glUniform1i(glGetUniformLocation(WideRectangularShader, "uOperation"), mode + 1);
-    glUniform1i(glGetUniformLocation(WideRectangularShader, "uRaw3D"), capture.SrcA != 0);
-    glUniform2i(glGetUniformLocation(WideRectangularShader, "uBlend"), capture.EVA, capture.EVB);
-    glUniform2i(glGetUniformLocation(WideRectangularShader, "uSize"), WideMelon::Width(), WideMelon::Height());
-    glUniform2i(glGetUniformLocation(WideRectangularShader, "uOverlap"), WideMelon::CaptureOverlap(), WideMelon::VerticalCaptureOverlap());
-    glUniform1i(glGetUniformLocation(WideRectangularShader, "InputA"), 0);
-    glUniform1i(glGetUniformLocation(WideRectangularShader, "InputB"), 1);
+    glUniform1i(Uniforms.Get(WideRectangularShader, "uOperation"), mode + 1);
+    glUniform1i(Uniforms.Get(WideRectangularShader, "uRaw3D"), capture.SrcA != 0);
+    glUniform2i(Uniforms.Get(WideRectangularShader, "uBlend"), capture.EVA, capture.EVB);
+    glUniform2i(Uniforms.Get(WideRectangularShader, "uSize"), WideMelon::Width(), WideMelon::Height());
+    glUniform2i(Uniforms.Get(WideRectangularShader, "uOverlap"), WideMelon::CaptureOverlap(), WideMelon::VerticalCaptureOverlap());
+    glUniform1i(Uniforms.Get(WideRectangularShader, "InputA"), 0);
+    glUniform1i(Uniforms.Get(WideRectangularShader, "InputB"), 1);
     glBindBuffer(GL_UNIFORM_BUFFER, WideWindowUBO);
     glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(windows), windows);
     glBindBufferBase(GL_UNIFORM_BUFFER, 29, WideWindowUBO);
@@ -217,7 +217,7 @@ void GLRenderer::RenderRectangularWings(int ystart, int yend)
         {
             if (engine == 0 && (disp & 0x108) == 0x108)
             {
-                textures[engine] = WideOutputTex3D;
+                textures[engine] = DisplayWide3DTexture();
                 modes[engine] = 1;
             }
             else
@@ -295,22 +295,22 @@ void GLRenderer::RenderRectangularWings(int ystart, int yend)
     glColorMaski(1, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glUseProgram(WideRectangularShader);
     BindWidePatterns(WideRectangularShader, patterns, ystart, yend);
-    glUniform1i(glGetUniformLocation(WideRectangularShader, "uOperation"), 0);
-    glUniform2i(glGetUniformLocation(WideRectangularShader, "uSize"), WideMelon::Width(), WideMelon::Height());
-    glUniform2i(glGetUniformLocation(WideRectangularShader, "uOverlap"), WideMelon::CaptureOverlap(), WideMelon::VerticalCaptureOverlap());
-    glUniform2iv(glGetUniformLocation(WideRectangularShader, "uModes"), 1, modes);
-    glUniform2i(glGetUniformLocation(WideRectangularShader, "uDisplays"), WideMelon::WidenDisplay(0), WideMelon::WidenDisplay(1));
+    glUniform1i(Uniforms.Get(WideRectangularShader, "uOperation"), 0);
+    glUniform2i(Uniforms.Get(WideRectangularShader, "uSize"), WideMelon::Width(), WideMelon::Height());
+    glUniform2i(Uniforms.Get(WideRectangularShader, "uOverlap"), WideMelon::CaptureOverlap(), WideMelon::VerticalCaptureOverlap());
+    glUniform2iv(Uniforms.Get(WideRectangularShader, "uModes"), 1, modes);
+    glUniform2i(Uniforms.Get(WideRectangularShader, "uDisplays"), WideMelon::WidenDisplay(0), WideMelon::WidenDisplay(1));
     for (int engine = 0; engine < 2; ++engine)
     {
         const auto& renderer = *static_cast<GLRenderer2D*>(engine ? Rend2D_B.get() : Rend2D_A.get());
         const auto presentation = WideDisplayPresentation(GPU.ScreensEnabled,
             renderer.GPU2D.Enabled, renderer.GPU2D.ForcedBlank, engine,
             engine ? DispCntB : DispCntA, engine ? MasterBrightnessB : MasterBrightnessA);
-        glUniform3iv(glGetUniformLocation(WideRectangularShader,
+        glUniform3iv(Uniforms.Get(WideRectangularShader,
             engine ? "uPresentation[1]" : "uPresentation[0]"), 1, presentation.data());
     }
-    glUniform1i(glGetUniformLocation(WideRectangularShader, "InputA"), 0);
-    glUniform1i(glGetUniformLocation(WideRectangularShader, "InputB"), 1);
+    glUniform1i(Uniforms.Get(WideRectangularShader, "InputA"), 0);
+    glUniform1i(Uniforms.Get(WideRectangularShader, "InputB"), 1);
     glBindBuffer(GL_UNIFORM_BUFFER, WideWindowUBO);
     glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(windows), windows);
     glBindBufferBase(GL_UNIFORM_BUFFER, 29, WideWindowUBO);
@@ -415,13 +415,13 @@ void GLRenderer::StoreVerticalCapture(const sLastDisplayCaptureDebug& capture,
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_STENCIL_TEST);
     glUseProgram(WideVerticalShader);
-    glUniform1i(glGetUniformLocation(WideVerticalShader, "uOperation"), mode + 1);
-    glUniform1i(glGetUniformLocation(WideVerticalShader, "uRaw3D"), capture.SrcA != 0);
-    glUniform2i(glGetUniformLocation(WideVerticalShader, "uBlend"), capture.EVA, capture.EVB);
-    glUniform1i(glGetUniformLocation(WideVerticalShader, "uHeight"), WideMelon::Height());
-    glUniform1i(glGetUniformLocation(WideVerticalShader, "uOverlap"), WideMelon::VerticalCaptureOverlap());
-    glUniform1i(glGetUniformLocation(WideVerticalShader, "InputA"), 0);
-    glUniform1i(glGetUniformLocation(WideVerticalShader, "InputB"), 1);
+    glUniform1i(Uniforms.Get(WideVerticalShader, "uOperation"), mode + 1);
+    glUniform1i(Uniforms.Get(WideVerticalShader, "uRaw3D"), capture.SrcA != 0);
+    glUniform2i(Uniforms.Get(WideVerticalShader, "uBlend"), capture.EVA, capture.EVB);
+    glUniform1i(Uniforms.Get(WideVerticalShader, "uHeight"), WideMelon::Height());
+    glUniform1i(Uniforms.Get(WideVerticalShader, "uOverlap"), WideMelon::VerticalCaptureOverlap());
+    glUniform1i(Uniforms.Get(WideVerticalShader, "InputA"), 0);
+    glUniform1i(Uniforms.Get(WideVerticalShader, "InputB"), 1);
     glBindBuffer(GL_UNIFORM_BUFFER, WideWindowUBO);
     glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(windows), windows);
     glBindBufferBase(GL_UNIFORM_BUFFER, 29, WideWindowUBO);
@@ -464,7 +464,7 @@ void GLRenderer::RenderVerticalWings(int ystart, int yend)
         {
             if (engine == 0 && (disp & 0x108) == 0x108)
             {
-                textures[engine] = WideOutputTex3D;
+                textures[engine] = DisplayWide3DTexture();
                 modes[engine] = 1;
             }
             else
@@ -523,22 +523,22 @@ void GLRenderer::RenderVerticalWings(int ystart, int yend)
     glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glColorMaski(1, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glUseProgram(WideVerticalShader);
-    glUniform1i(glGetUniformLocation(WideVerticalShader, "uOperation"), 0);
-    glUniform1i(glGetUniformLocation(WideVerticalShader, "uHeight"), WideMelon::Height());
-    glUniform1i(glGetUniformLocation(WideVerticalShader, "uOverlap"), WideMelon::VerticalCaptureOverlap());
-    glUniform2iv(glGetUniformLocation(WideVerticalShader, "uModes"), 1, modes);
-    glUniform2i(glGetUniformLocation(WideVerticalShader, "uDisplays"), WideMelon::WidenDisplay(0), WideMelon::WidenDisplay(1));
+    glUniform1i(Uniforms.Get(WideVerticalShader, "uOperation"), 0);
+    glUniform1i(Uniforms.Get(WideVerticalShader, "uHeight"), WideMelon::Height());
+    glUniform1i(Uniforms.Get(WideVerticalShader, "uOverlap"), WideMelon::VerticalCaptureOverlap());
+    glUniform2iv(Uniforms.Get(WideVerticalShader, "uModes"), 1, modes);
+    glUniform2i(Uniforms.Get(WideVerticalShader, "uDisplays"), WideMelon::WidenDisplay(0), WideMelon::WidenDisplay(1));
     for (int engine = 0; engine < 2; ++engine)
     {
         const auto& renderer = *static_cast<GLRenderer2D*>(engine ? Rend2D_B.get() : Rend2D_A.get());
         const auto presentation = WideDisplayPresentation(GPU.ScreensEnabled,
             renderer.GPU2D.Enabled, renderer.GPU2D.ForcedBlank, engine,
             engine ? DispCntB : DispCntA, engine ? MasterBrightnessB : MasterBrightnessA);
-        glUniform3iv(glGetUniformLocation(WideVerticalShader,
+        glUniform3iv(Uniforms.Get(WideVerticalShader,
             engine ? "uPresentation[1]" : "uPresentation[0]"), 1, presentation.data());
     }
-    glUniform1i(glGetUniformLocation(WideVerticalShader, "InputA"), 0);
-    glUniform1i(glGetUniformLocation(WideVerticalShader, "InputB"), 1);
+    glUniform1i(Uniforms.Get(WideVerticalShader, "InputA"), 0);
+    glUniform1i(Uniforms.Get(WideVerticalShader, "InputB"), 1);
     glBindBuffer(GL_UNIFORM_BUFFER, WideWindowUBO);
     glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(windows), windows);
     glBindBufferBase(GL_UNIFORM_BUFFER, 29, WideWindowUBO);
@@ -634,15 +634,15 @@ void GLRenderer::StoreWideFeedbackCapture(const sLastDisplayCaptureDebug& captur
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_STENCIL_TEST);
     glUseProgram(WideCaptureShader);
-    glUniform1i(glGetUniformLocation(WideCaptureShader, "uWidth"), WideMelon::Width());
-    glUniform1i(glGetUniformLocation(WideCaptureShader, "uOverlap"), WideMelon::CaptureOverlap());
-    glUniform1i(glGetUniformLocation(WideCaptureShader, "uFullWidth"), fullWidth);
-    glUniform1i(glGetUniformLocation(WideCaptureShader, "uSourceBFullWidth"), sourceBState.FullWidth);
-    glUniform2i(glGetUniformLocation(WideCaptureShader, "uCompose"), !capture.SrcA, sourceBState.NeedsComposition);
-    glUniform1i(glGetUniformLocation(WideCaptureShader, "uMode"), mode);
-    glUniform2i(glGetUniformLocation(WideCaptureShader, "uBlend"), capture.EVA, capture.EVB);
-    glUniform1i(glGetUniformLocation(WideCaptureShader, "InputA"), 0);
-    glUniform1i(glGetUniformLocation(WideCaptureShader, "InputB"), 1);
+    glUniform1i(Uniforms.Get(WideCaptureShader, "uWidth"), WideMelon::Width());
+    glUniform1i(Uniforms.Get(WideCaptureShader, "uOverlap"), WideMelon::CaptureOverlap());
+    glUniform1i(Uniforms.Get(WideCaptureShader, "uFullWidth"), fullWidth);
+    glUniform1i(Uniforms.Get(WideCaptureShader, "uSourceBFullWidth"), sourceBState.FullWidth);
+    glUniform2i(Uniforms.Get(WideCaptureShader, "uCompose"), !capture.SrcA, sourceBState.NeedsComposition);
+    glUniform1i(Uniforms.Get(WideCaptureShader, "uMode"), mode);
+    glUniform2i(Uniforms.Get(WideCaptureShader, "uBlend"), capture.EVA, capture.EVB);
+    glUniform1i(Uniforms.Get(WideCaptureShader, "InputA"), 0);
+    glUniform1i(Uniforms.Get(WideCaptureShader, "InputB"), 1);
     glBindBuffer(GL_UNIFORM_BUFFER, WideWindowUBO);
     glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(windows), windows);
     glBindBufferBase(GL_UNIFORM_BUFFER, 29, WideWindowUBO);
@@ -962,7 +962,7 @@ void GLRenderer::RenderWideWings(int ystart, int yend)
         else if (((dispCnt >> 16) & 3) != 1) continue;
         else if (engine == 0 && WideOutputTex3D && (dispCnt & 0x108) == 0x108)
         {
-            textures[engine] = WideOutputTex3D;
+            textures[engine] = DisplayWide3DTexture();
             modes[engine] = 1;
         }
         else
@@ -1028,9 +1028,9 @@ void GLRenderer::RenderWideWings(int ystart, int yend)
     glColorMaski(1, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glUseProgram(WideShader);
     BindWidePatterns(WideShader, patterns, ystart, yend);
-    glUniform2i(glGetUniformLocation(WideShader, "uWideDisplays"),
+    glUniform2i(Uniforms.Get(WideShader, "uWideDisplays"),
         WideMelon::WidenDisplay(0), WideMelon::WidenDisplay(1));
-    glUniform2iv(glGetUniformLocation(WideShader, "uWideModes"), 1, modes);
+    glUniform2iv(Uniforms.Get(WideShader, "uWideModes"), 1, modes);
     glBindBuffer(GL_UNIFORM_BUFFER, WideWindowUBO);
     glBufferSubData(GL_UNIFORM_BUFFER, ystart * sizeof(WideWindowRow),
                     (yend - ystart) * sizeof(WideWindowRow), windows + ystart);
@@ -1041,13 +1041,13 @@ void GLRenderer::RenderWideWings(int ystart, int yend)
         const auto presentation = WideDisplayPresentation(GPU.ScreensEnabled,
             renderer.GPU2D.Enabled, renderer.GPU2D.ForcedBlank, engine,
             engine ? DispCntB : DispCntA, engine ? MasterBrightnessB : MasterBrightnessA);
-        glUniform3iv(glGetUniformLocation(WideShader,
+        glUniform3iv(Uniforms.Get(WideShader,
             engine ? "uPresentation[1]" : "uPresentation[0]"), 1, presentation.data());
     }
-    glUniform1i(glGetUniformLocation(WideShader, "uWideWidth"), WideMelon::Width());
-    glUniform1i(glGetUniformLocation(WideShader, "uWideOverlap"), WideMelon::CaptureOverlap());
-    glUniform1i(glGetUniformLocation(WideShader, "WideInputA"), 0);
-    glUniform1i(glGetUniformLocation(WideShader, "WideInputB"), 1);
+    glUniform1i(Uniforms.Get(WideShader, "uWideWidth"), WideMelon::Width());
+    glUniform1i(Uniforms.Get(WideShader, "uWideOverlap"), WideMelon::CaptureOverlap());
+    glUniform1i(Uniforms.Get(WideShader, "WideInputA"), 0);
+    glUniform1i(Uniforms.Get(WideShader, "WideInputB"), 1);
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, textures[1]);
     glActiveTexture(GL_TEXTURE0);

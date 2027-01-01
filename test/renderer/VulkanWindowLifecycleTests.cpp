@@ -35,6 +35,7 @@ void Pump(int milliseconds)
     while (elapsed.elapsed() < milliseconds)
     {
         QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
         QThread::msleep(5);
     }
 }

@@ -9,6 +9,10 @@ namespace melonDS::VulkanShaders
 {
 std::string NeuralPass(bool vertical);
 std::string NeuralResolve();
+inline constexpr std::uint32_t PreserveFilteredColor = 1u << 24;
+std::string CaptureCrossfadeBlend();
+std::string ScanoutArtworkPatch();
+std::string PostprocessingMasterBrightness(int scale, bool expandShiftedRGB6);
 std::string CutsceneComposite();
 std::string Native3DResolve();
 std::string TextureModelAlphaRepack(bool splineRGB);

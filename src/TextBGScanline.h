@@ -49,6 +49,21 @@ constexpr int TextBGFilterMargin(RendererSettings::GLScaleAlgorithm algorithm,
     return 1 + std::max(rgb + CachedArtworkPaddingRadius(algorithm, true), mask);
 }
 
+// A packed reconstruction retains the full width of each map. Only the
+// centre row of each strip is consumed, so even the last filter tap must
+// stay in that strip. The output grid can differ from the cached scale.
+struct TextBGHistory
+{
+    static constexpr int Size = 256;
+    static constexpr int Strip = 32;
+    static constexpr int Half = Strip / 2;
+    static constexpr int Capacity = Size / Strip;
+
+    static constexpr bool Fits(int margin) { return margin > 0 && margin < Half; }
+    static constexpr bool Contains(int y) { return y >= Half && y < Size - Half; }
+    static constexpr int Centre(int index) { return index * Strip + Half; }
+};
+
 // Compare the full width so scrolling and horizontal filtering need no extra
 // proof. This only authorizes the current scanline, never an entire texture reuse.
 inline bool TextBGScanlineUnchanged(const TiledBGSourceLayout& layout, u32 sourceY,

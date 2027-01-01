@@ -97,7 +97,10 @@ public:
     u64 GetFilteredCaptureCount() const { return FilteredCaptureFrames; }
     u64 GetOrdinaryLayerReconstructionCount() const { return OrdinaryLayerFrames; }
     u64 CaptureDownloads = 0, LCDDownloads = 0;
+    u64 GetCaptureStageCount() const { return CaptureStages; }
+    u64 GetCaptureStageHits() const { return CaptureStageHits; }
 private:
+    void ResetScanout(bool resume);
     friend struct VulkanScanoutProbe;
     struct Inputs;
     using LCDRows = std::array<std::bitset<192>,2>;
@@ -107,28 +110,45 @@ private:
         bool Empty() const { return Left>=Right || Top>=Bottom; }
         void Include(int first,int end,int y);
         LCDRect Expand(int radius) const;
-        bool Intersects(const LCDRect& other) const;
+    };
+    struct ArtworkRegion : LCDRect
+    {
+        LocalizedArtworkCoverage Coverage;
+        void Include(unsigned slot,int first,int end,int y)
+        {
+            LCDRect::Include(first,end,y);
+            Coverage.Include(slot,first,end,y);
+        }
     };
     struct ArtworkFootprint
     {
-        LCDRect Transformed, Ordinary;
+        ArtworkRegion Transformed;
+        LCDRect Ordinary;
         std::bitset<192> ProvenRows;
         u32 Backdrop=0;
+        bool NeedsCompletedBase=false;
     };
     struct PresentationDemand
     {
         LCDRows Base;
         std::array<LCDRect,2> ArtworkPatch;
-        std::array<LCDRect,2> SpritePatch;
-        std::array<u32,2> SpriteCollar {4,4};
+        std::array<LocalizedArtworkCoverage::Padding,2> PatchPadding {};
+        std::array<const LocalizedArtworkCoverage*,2> PatchCoverage {};
         std::array<LCDRect,2> MarkerPatch;
-        u32 ForegroundPaneScreens = 0;
         u32 SuppressedArtwork = 0;
         u32 OverlayScreens = 0, OverlayEngines = 0, EndpointScreens = 0;
+
+        void SetPatch(u32 screen,LCDRect bounds,const LocalizedArtworkCoverage& coverage,
+                      LocalizedArtworkCoverage::Padding padding)
+        {
+            ArtworkPatch[screen]=bounds;
+            PatchPadding[screen]=padding;
+            PatchCoverage[screen]=coverage.NeedsMap() ? &coverage : nullptr;
+        }
     };
     struct SpriteFootprint
     {
-        LCDRect Bounds, Aligned;
+        ArtworkRegion Bounds, Aligned;
         bool Unaligned = false;
         std::bitset<192> ProvenRows;
         LocalizedOBJMarker Marker;
@@ -144,7 +164,10 @@ private:
     struct ForegroundPane
     {
         LCDRect Sprites;
-        std::array<std::bitset<256>,192> OpaqueRows {};
+        std::array<LCDRect,128> Bounds;
+        std::bitset<128> Rejected;
+        bool ExcludesNativeOBJ=false;
+        std::bitset<192> ProvenRows;
         bool Capture=false, IncompleteArtwork=false;
         LCDRect GetPatch() const;
     };
@@ -157,10 +180,11 @@ private:
     void RecordArtworkFootprint(u32 engine,u32 line,const std::array<u32,4>& sources);
     void RecordSpriteFootprint(u32 engine,u32 line);
     void RecordForegroundPane(u32 line);
-    bool EnsureSpritePatch();
+    bool EnsureArtworkPatch();
     void LatchSpriteArtwork(u32 engine, u32 line, int marker=-1, bool includeOrdinary=false, bool affineMaterials=false);
     u32 PrepareOrdinarySprites(u32& dirty);
     void Flush();
+    VkBufferCopy PlanCaptureReadback() const;
     void PreparePresentation();
     void PrepareScaledPresentation();
     u32 PlanFlatCaptureBrightnessRelease();
@@ -174,7 +198,7 @@ private:
     u32 PreviousCaptureOverlay(const LiveCapture& live, const PresentationDemand& demand) const;
     bool PresentHybrid(VkDescriptorBufferInfo input, const PresentationDemand& demand);
     bool PresentNativeStack(VkDescriptorBufferInfo input, const PresentationDemand& demand);
-    bool EnsureNativeStack(VkDescriptorBufferInfo output);
+    bool EnsureNativeStack(VkDescriptorBufferInfo output, bool pane=false);
     bool ReadNativeStackView(u32 screen, u32 field, bool upscaled, int& width, int& height, std::vector<u32>& rgba);
     bool BeginLayerPresentation(bool needsImage = true);
     bool SubmitLayerPresentation(VkDescriptorBufferInfo output, const PresentationDemand& demand, u32 retainedAlreadyCopied = 0);
@@ -217,6 +241,8 @@ private:
     std::unique_ptr<VulkanHybridCompositor> Hybrid;
     std::unique_ptr<VulkanNativeLayerUpscale> NativeStack;
     std::unique_ptr<VulkanNativeLayerResolve> NativeStackResolve;
+    std::unique_ptr<VulkanNativeLayerUpscale> PaneStack;
+    std::unique_ptr<VulkanNativeLayerResolve> PaneResolve;
     std::unique_ptr<VulkanScanoutCaptureOverlay> CaptureOverlay, EndpointOverlay;
     std::unique_ptr<VulkanScanoutFilteredCapture> FilteredCapture;
     std::unique_ptr<VulkanScanoutOrdinaryLayers> OrdinaryLayers;
@@ -301,6 +327,9 @@ private:
     bool RetainBitmapLCD = false;
     bool ReconstructAffineArtwork = false, ReconstructAffineCoverage = false;
     bool ReconstructTextArtwork = false;
+    u32 RotationTraceFrame = 0;
+    bool TraceRotation() const { return Context.GPUProfiling && ReconstructAffineArtwork && RotationTraceFrame%30==0; }
+    bool PatchFilterEligible() const;
     bool ReconstructConnectedArtwork = false;
     bool ReconstructOpaqueArtwork = false;
     VulkanScanoutProgram PresentationProgram {};
@@ -346,8 +375,8 @@ private:
     std::array<ArtworkFootprint,2> ArtworkFootprints {};
     std::array<SpriteFootprint,2> SpriteFootprints {};
     std::array<ForegroundPane,2> ForegroundPanes {};
-    std::unique_ptr<VulkanScanoutArtworkPatch> SpritePatchPass;
-    bool SpritePatchUnavailable=false;
+    std::unique_ptr<VulkanScanoutArtworkPatch> ArtworkPatchPass;
+    bool ArtworkPatchUnavailable=false;
     u32 ReconstructedArtworkScreens = 0;
     u32 ArtworkNeedsGeometryScreens = 0, RequiredArtworkScreens = 0;
     bool CaptureOverlayUnavailable = false, EndpointOverlayUnavailable = false;
@@ -384,6 +413,7 @@ private:
     // A sync, remap or load can leave future rows without a core capture flag.
     std::array<bool,4> TrackCaptureWrites {};
     std::array<bool,2> Ready {};
+    bool FrameRowsSubmitted = false;
     struct RetainedLCDCoverage
     {
         std::array<std::bitset<192>,2> Halves;
@@ -409,5 +439,11 @@ private:
     LCDRows OpaqueMovieRows {};
     u32 ObjectCount = 0;
     int First = -1, Last = -1, LastRasterY = -1;
+
+    // Keep optional readback state separate from the scanline data above.
+    // Per bank, bit zero records a readback on remap for the current allocation.
+    std::array<u8,4> RemapReadbacks {};
+    VkBufferCopy StagedCapture {};
+    u64 CaptureStages = 0, CaptureStageHits = 0;
 };
 }

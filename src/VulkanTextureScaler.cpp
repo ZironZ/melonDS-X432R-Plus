@@ -88,23 +88,27 @@ bool VulkanTextureScaler::Prepare(u32 width, u32 height, u32 scale, const u32* r
                 workWidth = std::max(width, Model->GetWidth());
                 workHeight = std::max(height, Model->GetHeight());
             }
-            const auto key = std::tuple{int(algorithm), scale, workWidth, workHeight,VulkanTextureModelWorkspace::AlphaClass(alpha),retainRGBA};
-            if (!FailedModels.count(key))
-            {
-                // Create before replacing: a rejected growth keeps the old
-                // workspace usable by smaller textures and cached products.
+            const auto allocate = [&](u32 w, u32 h) {
+                const auto key = std::tuple{int(algorithm), scale, w, h,
+                    VulkanTextureModelWorkspace::AlphaClass(alpha),retainRGBA};
+                if (FailedModels.count(key)) return false;
                 auto next = std::make_unique<VulkanTextureModelWorkspace>(Context,
-                    scale, algorithm, workWidth, workHeight,alpha,retainRGBA);
-                if (next->Init()) Model = std::move(next);
-                else
+                    scale, algorithm, w, h, alpha, retainRGBA);
+                if (!next->Init())
                 {
                     FailedModels.insert(key);
-                    Platform::Log(Platform::LogLevel::Warn,
-                        "Vulkan: cannot create %s texture workspace %ux%u at %ux (alpha %u); using Spline36 RGB/%s alpha for this source\n",
-                        VulkanNativeReconstruction::Name(algorithm), workWidth, workHeight, scale,u32(alpha),
-                        alpha==RendererSettings::TextureAlpha::Spline36?"Spline36":"bilinear");
+                    return false;
                 }
-            }
+                Model = std::move(next);
+                return true;
+            };
+            // A wide and a tall source can each fit even if their union cannot.
+            if (!allocate(workWidth,workHeight) &&
+                ((width==workWidth && height==workHeight) || !allocate(width,height)))
+                Platform::Log(Platform::LogLevel::Warn,
+                    "Vulkan: cannot create %s texture workspace %ux%u at %ux (alpha %u); using Spline36 RGB/%s alpha for this source\n",
+                    VulkanNativeReconstruction::Name(algorithm), width, height, scale,u32(alpha),
+                    alpha==RendererSettings::TextureAlpha::Spline36?"Spline36":"bilinear");
         }
         if (Model && Model->Covers(width, height, scale, algorithm,alpha,retainRGBA))
         {

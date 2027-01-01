@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include "OBJGeometry.h"
+#include "LocalizedArtworkCoverage.h"
 #include "TiledBGSourceLayout.h"
 
 namespace melonDS
@@ -17,15 +18,30 @@ inline u32 FindLocalizedTextUnderlay(u32 textMask, u32 priorities)
     return 4;
 }
 
-// A single text layer may be resolved over backdrop under one clamped
-// affine BG. The caller has proved the front layer's type, windows, OBJ
-// materials and effects. Other BGs could require a different underlay.
-inline u32 FindAffineTextUnderlay(u32 enabled, u32 plainText, u32 priorities, u32 front)
+// Keep individual RGB products for the lower planes. The ordered shader
+// still selects the first nontransparent texel at each sample. Only the
+// deepest plane may bake in backdrop, and only if no OBJ can lie behind it.
+struct AffineTextStack
 {
-    if (front>=4 || !(enabled&(1u<<front))) return 4;
+    u32 Layers=0, Opaque=4;
+};
+
+inline AffineTextStack PlanAffineTextStack(u32 enabled, u32 plainText, u32 priorities,
+                                           u32 front, u32 objPriorities)
+{
+    if (front>=4 || !(enabled&(1u<<front))) return {};
     const u32 lower=enabled&~(1u<<front);
-    if (!lower || (lower&(lower-1u)) || !(plainText&lower)) return 4;
-    return FindLocalizedTextUnderlay(lower,priorities);
+    if (!lower || (lower&plainText)!=lower) return {};
+    const auto key=[&](u32 bg){return (((priorities>>(2*bg))&3u)<<2)|bg;};
+    u32 bottom=front;
+    for (u32 bg=0;bg<4;++bg)
+        if (lower&(1u<<bg))
+        {
+            if (key(bg)<key(front)) return {};
+            if (key(bg)>key(bottom)) bottom=bg;
+        }
+    const bool behind=(objPriorities>>(1+(key(bottom)>>2)))!=0;
+    return {lower,behind ? 4u : bottom};
 }
 
 // Bound the local compositor by the rows each OAM version actually owned.
@@ -34,6 +50,7 @@ struct LocalizedOBJFootprint
 {
     int Left=256, Top=192, Right=0, Bottom=0;
     bool Ordinary=false;
+    LocalizedArtworkCoverage Coverage;
 
     bool Include(const u16* oam, int firstRow, int endRow)
     {
@@ -61,6 +78,7 @@ struct LocalizedOBJFootprint
                 clip(box.Width,s16(matrix[0]),s16(matrix[4]));
                 clip(box.Height,s16(matrix[8]),s16(matrix[12]));
                 if (first>=end) continue;
+                Coverage.Include(i,x+first,x+end,row);
                 Left=std::min(Left,x+first);
                 Right=std::max(Right,x+end);
                 Top=std::min(Top,row);

@@ -49,12 +49,15 @@ std::string Body(const char* glsl)
 
 }
 
-std::string Pass(u32 pass, u32 scale, bool denoise,bool artwork,bool preserveAlpha, bool textureRGBA8)
+std::string Pass(u32 pass, u32 scale, bool denoise,bool artwork,bool preserveAlpha, bool textureRGBA8, bool fp16)
 {
     const u32 inputScale = (pass >= 2 && pass <= 7) || pass >= 10 ? 2 : 1;
     const u32 outputScale = (pass >= 1 && pass <= 6) || (pass >= 8 && pass <= 10) ? 2 :
                             pass == 11 ? scale : 1;
     std::string source = "#version 450\n#define VULKAN_ARTCNN\n";
+    const bool halfMath = fp16 && pass >= 1 && pass <= 7;
+    if (halfMath)
+        source += "#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require\n";
     if (pass == 0 && textureRGBA8)
         source += "#define ARTCNN_TEXTURE_COLOR_CONVERSION\n";
     if (preserveAlpha && (pass == 11 || (pass == 10 && scale == 2))) source += "#define ARTCNN_PRESERVE_ALPHA\n";
@@ -131,7 +134,8 @@ void StoreFinal(ivec2 p, vec4 color)
         // The texture loader's convolution sums its taps before adding the
         // bias. Half-float stores make the order visible in later layers.
         source += "#define ARTCNN_BIAS_LAST textureRGBA8\n";
-        source += "#define V4 vec4\n#define M4 mat4\n#define F float\n";
+        source += halfMath ? "#define V4 f16vec4\n#define M4 f16mat4\n#define F float16_t\n"
+                           : "#define V4 vec4\n#define M4 mat4\n#define F float\n";
         source += "#define imageStore(image,p,color) StoreHalf(p,vec4(color))\n";
         for (const char* name : {"LUMA", "conv2d", "conv2d_1", "conv2d_2", "conv2d_3", "conv2d_4", "conv2d_5", "conv2d_6"})
         {

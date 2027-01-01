@@ -141,20 +141,6 @@ void SetUniform1fIfPresent(GLuint shader, const char* name, GLfloat value)
         glUniform1f(loc, value);
 }
 
-void SetUniform2iIfPresent(GLuint shader, const char* name, GLint x, GLint y)
-{
-    const GLint loc = glGetUniformLocation(shader, name);
-    if (loc >= 0)
-        glUniform2i(loc, x, y);
-}
-
-void SetUniform2fIfPresent(GLuint shader, const char* name, GLfloat x, GLfloat y)
-{
-    const GLint loc = glGetUniformLocation(shader, name);
-    if (loc >= 0)
-        glUniform2f(loc, x, y);
-}
-
 void SetUniform4fIfPresent(GLuint shader, const char* name, GLfloat x, GLfloat y, GLfloat z, GLfloat w)
 {
     const GLint loc = glGetUniformLocation(shader, name);
@@ -243,29 +229,6 @@ void SetArtCNNComputeProgramDefaults(GLuint shader)
         SetUniform1fIfPresent(shader, name, 1.0f);
 }
 
-void SetArtCNNSizeUniform(GLuint shader, const char* sizeName, const char* pointName, GLfloat width, GLfloat height)
-{
-    SetUniform2fIfPresent(shader, sizeName, width, height);
-    SetUniform2fIfPresent(shader, pointName, 1.0f / width, 1.0f / height);
-}
-
-void SetArtCNNComputeSizeUniforms(GLuint shader, int nativeWidth, int nativeHeight)
-{
-    const GLfloat width = (GLfloat)nativeWidth;
-    const GLfloat height = (GLfloat)nativeHeight;
-    const GLfloat width2x = width * 2.0f;
-    const GLfloat height2x = height * 2.0f;
-
-    SetArtCNNSizeUniform(shader, "LUMA_size", "LUMA_pt", width, height);
-    SetArtCNNSizeUniform(shader, "conv2d_size", "conv2d_pt", width2x, height2x);
-    SetArtCNNSizeUniform(shader, "conv2d_1_size", "conv2d_1_pt", width2x, height2x);
-    SetArtCNNSizeUniform(shader, "conv2d_2_size", "conv2d_2_pt", width2x, height2x);
-    SetArtCNNSizeUniform(shader, "conv2d_3_size", "conv2d_3_pt", width2x, height2x);
-    SetArtCNNSizeUniform(shader, "conv2d_4_size", "conv2d_4_pt", width2x, height2x);
-    SetArtCNNSizeUniform(shader, "conv2d_5_size", "conv2d_5_pt", width2x, height2x);
-    SetArtCNNSizeUniform(shader, "conv2d_6_size", "conv2d_6_pt", width, height);
-}
-
 void BindTextureUnit(int unit, GLuint texture)
 {
     glActiveTexture(GL_TEXTURE0 + unit);
@@ -323,12 +286,13 @@ GLuint TexcacheOpenGLLoader::GenerateTexture(u32 width, u32 height, u32 layers, 
 void TexcacheOpenGLLoader::UploadTexture(GLuint handle, u32 width, u32 height, u32 layer, const void* data)
 {
     UploadTextureLevel(handle, width, height, layer, 0, data);
-    QueueMipmapGeneration(handle);
+    QueueMipmapGeneration(handle, layer);
 }
 
 void TexcacheOpenGLLoader::UploadTextureLevel(GLuint handle, u32 width, u32 height, u32 layer, u32 level, const void* data)
 {
     glBindTexture(GL_TEXTURE_2D_ARRAY, handle);
+    if (level==0) CancelMipmapGeneration(handle,layer);
     glTexSubImage3D(GL_TEXTURE_2D_ARRAY,
         level, 0, 0, layer,
         width, height, 1,
@@ -339,18 +303,26 @@ void TexcacheOpenGLLoader::UploadTextureLevel(GLuint handle, u32 width, u32 heig
 void TexcacheOpenGLLoader::DeleteTexture(GLuint handle)
 {
     PendingMipmapTextures.erase(
-        std::remove(PendingMipmapTextures.begin(), PendingMipmapTextures.end(), handle),
+        std::remove_if(PendingMipmapTextures.begin(), PendingMipmapTextures.end(),
+            [handle](const auto& item){return item.first==handle;}),
         PendingMipmapTextures.end());
     glDeleteTextures(1, &handle);
 }
 
-void TexcacheOpenGLLoader::QueueMipmapGeneration(GLuint handle)
+void TexcacheOpenGLLoader::CancelMipmapGeneration(GLuint handle, u32 layer)
 {
-    if (!FilterableSampling || handle == 0)
-        return;
+    auto& pending=PendingMipmapTextures;
+    if ((FilterableMipAlphaHandling || SourceMipScaling) && !pending.empty())
+        pending.erase(std::remove(pending.begin(),pending.end(),std::make_pair(handle,layer)),pending.end());
+}
 
-    if (std::find(PendingMipmapTextures.begin(), PendingMipmapTextures.end(), handle) == PendingMipmapTextures.end())
-        PendingMipmapTextures.push_back(handle);
+void TexcacheOpenGLLoader::QueueMipmapGeneration(GLuint handle, u32 layer)
+{
+    if (!FilterableSampling || handle == 0) return;
+    const auto item=std::make_pair(handle, (FilterableMipAlphaHandling || SourceMipScaling) ? layer : 0u);
+    auto& pending=PendingMipmapTextures;
+    if (std::find(pending.begin(),pending.end(),item)==pending.end())
+        pending.push_back(item);
 }
 
 void TexcacheOpenGLLoader::FlushPendingMipmaps()
@@ -362,20 +334,47 @@ void TexcacheOpenGLLoader::FlushPendingMipmaps()
     }
 
     GLint prevActiveTexture = 0;
-    GLint prevTextureArray = 0;
+    GLint prevTextureArray = 0, prevTexture2D = 0;
     glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTexture);
     glActiveTexture(GL_TEXTURE0);
     glGetIntegerv(GL_TEXTURE_BINDING_2D_ARRAY, &prevTextureArray);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTexture2D);
 
-    for (GLuint handle : PendingMipmapTextures)
+    for (const auto& [handle,layer] : PendingMipmapTextures)
     {
         if (!glIsTexture(handle))
             continue;
 
         glBindTexture(GL_TEXTURE_2D_ARRAY, handle);
-        glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
+        if (!IsCompute || !(FilterableMipAlphaHandling || SourceMipScaling))
+        {
+            glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
+            continue;
+        }
+        // Some drivers regenerate sibling levels even through a one-layer
+        // texture view. Generate in independent storage and copy only this layer.
+        GLint levels=0,width=0,height=0;
+        glGetTexParameteriv(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_IMMUTABLE_LEVELS,&levels);
+        if (levels<2) continue;
+        glGetTexLevelParameteriv(GL_TEXTURE_2D_ARRAY,0,GL_TEXTURE_WIDTH,&width);
+        glGetTexLevelParameteriv(GL_TEXTURE_2D_ARRAY,0,GL_TEXTURE_HEIGHT,&height);
+        GLuint scratch;
+        glGenTextures(1,&scratch);
+        glBindTexture(GL_TEXTURE_2D,scratch);
+        glTexStorage2D(GL_TEXTURE_2D,levels,GL_RGBA8,width,height);
+        glCopyImageSubData(handle,GL_TEXTURE_2D_ARRAY,0,0,0,layer,
+                           scratch,GL_TEXTURE_2D,0,0,0,0,width,height,1);
+        glGenerateMipmap(GL_TEXTURE_2D);
+        for (GLint level=1;level<levels;++level)
+        {
+            width=std::max(1,width/2);
+            height=std::max(1,height/2);
+            glCopyImageSubData(scratch,GL_TEXTURE_2D,level,0,0,0,
+                               handle,GL_TEXTURE_2D_ARRAY,level,0,0,layer,width,height,1);
+        }
+        glDeleteTextures(1,&scratch);
     }
-
+    glBindTexture(GL_TEXTURE_2D,GLuint(prevTexture2D));
     glBindTexture(GL_TEXTURE_2D_ARRAY, (GLuint)prevTextureArray);
     glActiveTexture((GLenum)prevActiveTexture);
     PendingMipmapTextures.clear();
@@ -477,6 +476,8 @@ bool TexcacheOpenGLLoader::EnsureRepackProgram()
 bool TexcacheOpenGLLoader::EnsureArtCNNComputePrograms()
 {
     const int model = ArtCNNModelIndex();
+    if (SharedReconstruction)
+        return SharedReconstruction->EnsureArtCNNComputePrograms(model);
     if (ArtCNNComputeProgramsReady[model])
         return true;
     if (ArtCNNComputeProgramsFailed[model])
@@ -513,6 +514,8 @@ fail:
 
 bool TexcacheOpenGLLoader::EnsureNNEDI3ComputePrograms()
 {
+    if (SharedReconstruction)
+        return SharedReconstruction->EnsureNNEDI3ComputePrograms();
     if (NNEDI3ComputeProgramsReady)
         return true;
     if (NNEDI3ComputeProgramsFailed)
@@ -552,6 +555,8 @@ fail:
 
 bool TexcacheOpenGLLoader::EnsureCuNNyPrograms()
 {
+    if (SharedReconstruction)
+        return SharedReconstruction->EnsureCuNNyPrograms();
     if (CuNNyProgramsReady)
         return true;
     if (CuNNyProgramsFailed)
@@ -805,6 +810,7 @@ bool TexcacheOpenGLLoader::EnsureArtCNNTextures(u32 width, u32 height, u32 scale
 
 void TexcacheOpenGLLoader::DeleteArtCNNResources()
 {
+    Uniforms.Clear();
     ReleaseWorkspaces();
     if (FullscreenPassVAO != 0)
     {
@@ -821,7 +827,11 @@ void TexcacheOpenGLLoader::DeleteArtCNNResources()
                           &Spline36Shader, &ArtCNNYUVAToRGBA2xShader, &AlphaReplaceShader,
                           &MidpointAlphaShader, &AlphaAwareMipShader, &XBRZPreprocessShader, &XBRZFreescaleShader})
     {
-        DeleteProgramIfNeeded(program->Id);
+        if (program->Owned)
+            DeleteProgramIfNeeded(program->Id);
+        else
+            program->Id = 0;
+        program->Owned = true;
         program->Failed = false;
     }
     for (auto& model : ArtCNNConvShaders)
@@ -846,6 +856,7 @@ void TexcacheOpenGLLoader::DeleteArtCNNResources()
     NNEDI3ComputeProgramsFailed = false;
     CuNNyProgramsReady = false;
     CuNNyProgramsFailed = false;
+    SharedReconstruction = nullptr;
 }
 
 void TexcacheOpenGLLoader::RenderFullscreenPass(GLuint shader, GLuint outputTex, int width, int height, GLuint source0, GLuint source1,
@@ -866,7 +877,7 @@ void TexcacheOpenGLLoader::RenderFullscreenPass(GLuint shader, GLuint outputTex,
     glDisable(GL_SCISSOR_TEST);
 
     glUseProgram(shader);
-    GLint outputSizeLoc = glGetUniformLocation(shader, "uOutputSize");
+    GLint outputSizeLoc = Uniforms.Get(shader, "uOutputSize");
     if (outputSizeLoc >= 0)
         glUniform2f(outputSizeLoc, (float)width, (float)height);
 
@@ -888,13 +899,29 @@ void TexcacheOpenGLLoader::RenderSpline36(GLuint sourceTex, GLuint targetTex, in
                                          bool boundedAlpha, bool bilinearAlpha)
 {
     glUseProgram(Spline36Shader.Id);
-    SetUniform1iIfPresent(Spline36Shader.Id, "uBoundedCoverageAlpha", boundedAlpha);
-    SetUniform1iIfPresent(Spline36Shader.Id, "uBilinearAlpha", bilinearAlpha);
-    GLint sourceShiftLoc = glGetUniformLocation(Spline36Shader.Id, "uSourceShift");
+    Uniforms.Set1i(Spline36Shader.Id, "uUseCoverageSource", 0);
+    Uniforms.Set1i(Spline36Shader.Id, "uTransparentSourceAware", 0);
+    Uniforms.Set1i(Spline36Shader.Id, "uResolvePremultipliedRGB", 0);
+    Uniforms.Set1i(Spline36Shader.Id, "uBoundedCoverageAlpha", boundedAlpha);
+    Uniforms.Set1i(Spline36Shader.Id, "uBilinearAlpha", bilinearAlpha);
+    GLint sourceShiftLoc = Uniforms.Get(Spline36Shader.Id, "uSourceShift");
     if (sourceShiftLoc >= 0)
         glUniform2f(sourceShiftLoc, sourceShiftX, sourceShiftY);
 
     RenderFullscreenPass(Spline36Shader.Id, targetTex, width, height, sourceTex, 0);
+}
+
+void TexcacheOpenGLLoader::SetSharedScalePrograms(const SharedScalePrograms& shared)
+{
+    Uniforms.Clear();
+    if (shared.Spline36) Spline36Shader.Borrow(shared.Spline36);
+    if (shared.RGBAToYUVA) RGBAToYUVAShader.Borrow(shared.RGBAToYUVA);
+    if (shared.ArtCNNYUVAToRGBA2x) ArtCNNYUVAToRGBA2xShader.Borrow(shared.ArtCNNYUVAToRGBA2x);
+    if (shared.AlphaReplace) AlphaReplaceShader.Borrow(shared.AlphaReplace);
+    if (shared.MidpointAlpha) MidpointAlphaShader.Borrow(shared.MidpointAlpha);
+    if (shared.XBRZPreprocess) XBRZPreprocessShader.Borrow(shared.XBRZPreprocess);
+    if (shared.XBRZFreescale) XBRZFreescaleShader.Borrow(shared.XBRZFreescale);
+    SharedReconstruction = shared.Reconstruction;
 }
 
 void TexcacheOpenGLLoader::RenderXBRZ(GLuint sourceTex, GLuint targetTex, int width, int height, u32 scaleFactor,
@@ -902,7 +929,7 @@ void TexcacheOpenGLLoader::RenderXBRZ(GLuint sourceTex, GLuint targetTex, int wi
 {
     RenderFullscreenPass(XBRZPreprocessShader.Id, Work.XBRZInfo, width, height, sourceTex, 0);
     glUseProgram(XBRZFreescaleShader.Id);
-    SetUniform1iIfPresent(XBRZFreescaleShader.Id, "uBilinearAlpha", bilinearAlpha);
+    Uniforms.Set1i(XBRZFreescaleShader.Id, "uBilinearAlpha", bilinearAlpha);
     RenderFullscreenPass(XBRZFreescaleShader.Id, targetTex, width * (int)scaleFactor, height * (int)scaleFactor, sourceTex, Work.XBRZInfo);
 }
 
@@ -927,7 +954,7 @@ void TexcacheOpenGLLoader::RenderArtCNNComputePass(GLuint shader, GLuint targetT
     glDisable(GL_SCISSOR_TEST);
 
     glUseProgram(shader);
-    SetArtCNNComputeSizeUniforms(shader, nativeWidth, nativeHeight);
+    SetArtCNNComputeSizeUniforms(Uniforms, shader, nativeWidth, nativeHeight);
 
     for (int unit = 0; unit < (int)kArtCNNSamplerUniformCount; unit++)
         BindTextureUnit(unit, 0);
@@ -984,13 +1011,13 @@ void TexcacheOpenGLLoader::RenderNNEDI3ComputePass(GLuint shader, GLuint sourceT
     glDisable(GL_SCISSOR_TEST);
 
     glUseProgram(shader);
-    SetUniform2iIfPresent(shader, "uSrcSize", sourceWidth, sourceHeight);
-    SetUniform1iIfPresent(shader, "uPredictAlpha", predictAlpha);
-    SetUniform1iIfPresent(shader, "uAlphaOnly", alphaOnly);
-    SetUniform1iIfPresent(shader, "uBoundedCoverageAlpha", predictAlpha);
-    SetUniform1iIfPresent(shader, "uPremultiplyInput", false);
+    Uniforms.Set2i(shader, "uSrcSize", sourceWidth, sourceHeight);
+    Uniforms.Set1i(shader, "uPredictAlpha", predictAlpha);
+    Uniforms.Set1i(shader, "uAlphaOnly", alphaOnly);
+    Uniforms.Set1i(shader, "uBoundedCoverageAlpha", predictAlpha);
+    Uniforms.Set1i(shader, "uPremultiplyInput", false);
     const auto dispatch = region.Dispatch(sourceWidth, sourceHeight);
-    SetUniform2iIfPresent(shader, "uWorkOrigin", dispatch.X, dispatch.Y);
+    Uniforms.Set2i(shader, "uWorkOrigin", dispatch.X, dispatch.Y);
 
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, sourceTex);
@@ -1008,15 +1035,17 @@ bool TexcacheOpenGLLoader::RenderNNEDI3AtScale(GLuint source, GLuint target, int
                                              const TextureScaleRegion& region, bool predictAlpha, bool alphaOnly)
 {
     if (!EnsureNNEDI3ComputePrograms()) return false;
-    RenderNNEDI3ComputePass(NNEDI3VerticalComputeShader, source, Work.Vertical,
+    const GLuint verticalShader = SharedReconstruction ? SharedReconstruction->NNEDI3Vertical() : NNEDI3VerticalComputeShader;
+    const GLuint horizontalShader = SharedReconstruction ? SharedReconstruction->NNEDI3Horizontal() : NNEDI3HorizontalComputeShader;
+    RenderNNEDI3ComputePass(verticalShader, source, Work.Vertical,
                             width, height, region, predictAlpha, alphaOnly);
-    RenderNNEDI3ComputePass(NNEDI3HorizontalComputeShader, Work.Vertical, Work.Luma2x,
+    RenderNNEDI3ComputePass(horizontalShader, Work.Vertical, Work.Luma2x,
                             width, height * 2, region, predictAlpha, alphaOnly);
     if (scale >= 4)
     {
-        RenderNNEDI3ComputePass(NNEDI3VerticalComputeShader, Work.Luma2x, Work.Vertical4x,
+        RenderNNEDI3ComputePass(verticalShader, Work.Luma2x, Work.Vertical4x,
                                 width * 2, height * 2, region, predictAlpha, alphaOnly);
-        RenderNNEDI3ComputePass(NNEDI3HorizontalComputeShader, Work.Vertical4x, Work.Luma4x,
+        RenderNNEDI3ComputePass(horizontalShader, Work.Vertical4x, Work.Luma4x,
                                 width * 2, height * 4, region, predictAlpha, alphaOnly);
         RenderSpline36(Work.Luma4x, target, width * scale, height * scale, -1.5f, -1.5f, predictAlpha);
     }
@@ -1038,13 +1067,13 @@ void TexcacheOpenGLLoader::RenderCuNNyComputePass(GLuint shader, GLuint sourceTe
 
     glUseProgram(shader);
     const auto dispatch = region.Dispatch(nativeWidth, nativeHeight);
-    SetUniform2iIfPresent(shader, "uWorkOrigin", dispatch.X, dispatch.Y);
-    SetUniform2fIfPresent(shader, "LUMA_size", (GLfloat)nativeWidth, (GLfloat)nativeHeight);
-    SetUniform2fIfPresent(shader, "MAIN_size", (GLfloat)nativeWidth, (GLfloat)nativeHeight);
-    SetUniform2fIfPresent(shader, "LUMA_pt", 1.0f / (GLfloat)nativeWidth, 1.0f / (GLfloat)nativeHeight);
-    SetUniform2fIfPresent(shader, "MAIN_pt", 1.0f / (GLfloat)nativeWidth, 1.0f / (GLfloat)nativeHeight);
+    Uniforms.Set2i(shader, "uWorkOrigin", dispatch.X, dispatch.Y);
+    Uniforms.Set2f(shader, "LUMA_size", (GLfloat)nativeWidth, (GLfloat)nativeHeight);
+    Uniforms.Set2f(shader, "MAIN_size", (GLfloat)nativeWidth, (GLfloat)nativeHeight);
+    Uniforms.Set2f(shader, "LUMA_pt", 1.0f / (GLfloat)nativeWidth, 1.0f / (GLfloat)nativeHeight);
+    Uniforms.Set2f(shader, "MAIN_pt", 1.0f / (GLfloat)nativeWidth, 1.0f / (GLfloat)nativeHeight);
     for (const char* name : kCuNNyWorkPointUniforms)
-        SetUniform2fIfPresent(shader, name, 1.0f / (GLfloat)sourceWidth, 1.0f / (GLfloat)sourceHeight);
+        Uniforms.Set2f(shader, name, 1.0f / (GLfloat)sourceWidth, 1.0f / (GLfloat)sourceHeight);
 
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, sourceTex);
@@ -1079,7 +1108,8 @@ bool TexcacheOpenGLLoader::RenderCuNNy2x(int modelIndex, GLuint sourceBaseTex, G
     int currentWidth = width * model.WorkScaleX;
     int currentHeight = height * model.WorkScaleY;
 
-    RenderCuNNyComputePass(CuNNyInShaders[modelIndex], sourceBaseTex, sourceBaseTex,
+    const GLuint inShader = SharedReconstruction ? SharedReconstruction->CuNNyInput(modelIndex) : CuNNyInShaders[modelIndex];
+    RenderCuNNyComputePass(inShader, sourceBaseTex, sourceBaseTex,
                            Work.CuNNy[0], width, height, width, height, region);
 
     GLuint currentTex = Work.CuNNy[0];
@@ -1091,7 +1121,8 @@ bool TexcacheOpenGLLoader::RenderCuNNy2x(int modelIndex, GLuint sourceBaseTex, G
         const int targetHeight = height * (lastConv ? model.FinalWorkScaleY : model.WorkScaleY);
         const int targetIndex = currentIndex == 0 ? 1 : 0;
 
-        RenderCuNNyComputePass(CuNNyConvShaders[modelIndex][pass], currentTex, sourceBaseTex,
+        const GLuint convShader = SharedReconstruction ? SharedReconstruction->CuNNyConv(modelIndex, pass) : CuNNyConvShaders[modelIndex][pass];
+        RenderCuNNyComputePass(convShader, currentTex, sourceBaseTex,
                                Work.CuNNy[targetIndex], currentWidth, currentHeight,
                                width, height, region);
         currentTex = Work.CuNNy[targetIndex];
@@ -1100,7 +1131,8 @@ bool TexcacheOpenGLLoader::RenderCuNNy2x(int modelIndex, GLuint sourceBaseTex, G
         currentHeight = targetHeight;
     }
 
-    RenderCuNNyComputePass(CuNNyOutShaders[modelIndex], currentTex, sourceBaseTex,
+    const GLuint outShader = SharedReconstruction ? SharedReconstruction->CuNNyOutput(modelIndex) : CuNNyOutShaders[modelIndex];
+    RenderCuNNyComputePass(outShader, currentTex, sourceBaseTex,
                            targetTex, currentWidth, currentHeight, width, height, region);
     return true;
 }
@@ -1124,7 +1156,7 @@ void TexcacheOpenGLLoader::RenderAlphaAwareMipLevel(GLuint sourceTex, GLuint tar
     glDisable(GL_SCISSOR_TEST);
 
     glUseProgram(AlphaAwareMipShader.Id);
-    glUniform2i(glGetUniformLocation(AlphaAwareMipShader.Id, "uSourceSize"), sourceWidth, sourceHeight);
+    glUniform2i(Uniforms.Get(AlphaAwareMipShader.Id, "uSourceSize"), sourceWidth, sourceHeight);
 
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, sourceTex);
@@ -1315,21 +1347,25 @@ bool TexcacheOpenGLLoader::ProcessTextureGPUScaleToTexture(u32 width, u32 height
         {
             const int model = ArtCNNModelIndex();
             if (!EnsureArtCNNComputePrograms()) { restoreState(); return false; }
-            RenderArtCNNComputePass(ArtCNNConvShaders[model][0], Work.Conv0, 0, width, height);
-            RenderArtCNNComputePass(ArtCNNConvShaders[model][1], Work.Conv1, 1, width, height);
-            RenderArtCNNComputePass(ArtCNNConvShaders[model][2], Work.Conv2, 2, width, height);
-            RenderArtCNNComputePass(ArtCNNConvShaders[model][3], Work.Conv1, 3, width, height);
-            RenderArtCNNComputePass(ArtCNNConvShaders[model][4], Work.Conv2, 4, width, height);
-            RenderArtCNNComputePass(ArtCNNConvShaders[model][5], Work.Conv1, 5, width, height);
-            RenderArtCNNComputePass(ArtCNNConvShaders[model][6], Work.Packed, 6, width, height);
-            RenderArtCNNComputePass(ArtCNNDepthToSpaceShaders[model], Work.Luma2x, 7, width, height);
+            const auto convShader = [&](int pass) {
+                return SharedReconstruction ? SharedReconstruction->ArtCNNConv(model, pass) : ArtCNNConvShaders[model][pass];
+            };
+            const GLuint depthShader = SharedReconstruction ? SharedReconstruction->ArtCNNDepthToSpace(model) : ArtCNNDepthToSpaceShaders[model];
+            RenderArtCNNComputePass(convShader(0), Work.Conv0, 0, width, height);
+            RenderArtCNNComputePass(convShader(1), Work.Conv1, 1, width, height);
+            RenderArtCNNComputePass(convShader(2), Work.Conv2, 2, width, height);
+            RenderArtCNNComputePass(convShader(3), Work.Conv1, 3, width, height);
+            RenderArtCNNComputePass(convShader(4), Work.Conv2, 4, width, height);
+            RenderArtCNNComputePass(convShader(5), Work.Conv1, 5, width, height);
+            RenderArtCNNComputePass(convShader(6), Work.Packed, 6, width, height);
+            RenderArtCNNComputePass(depthShader, Work.Luma2x, 7, width, height);
         }
         if (directRGB)
             RenderAlphaReplace(sourceLuma, Work.YUVA2x, rgba2xTarget, width * 2, height * 2);
         else
         {
             glUseProgram(ArtCNNYUVAToRGBA2xShader.Id);
-            SetUniform1iIfPresent(ArtCNNYUVAToRGBA2xShader.Id, "uUseAlphaSource", 0);
+            Uniforms.Set1i(ArtCNNYUVAToRGBA2xShader.Id, "uUseAlphaSource", 0);
             RenderFullscreenPass(ArtCNNYUVAToRGBA2xShader.Id, rgba2xTarget, width * 2, height * 2,
                                  Work.YUVA2x, sourceLuma, 0);
         }
@@ -1411,11 +1447,11 @@ void TexcacheOpenGLLoader::RenderArtCNNRepackToArrayLayer(GLuint sourceTex, GLui
 
     GLuint repackShader = FilterableSampling ? ArtCNNRepackFilterableShader.Id : ArtCNNRepackShader.Id;
     glUseProgram(repackShader);
-    glUniform1i(glGetUniformLocation(repackShader, "uOutputFormat"), outputFmt);
-    glUniform1i(glGetUniformLocation(repackShader, "uBinaryAlpha"), binaryAlpha ? 1 : 0);
-    glUniform1i(glGetUniformLocation(repackShader, "uPreserveTransparentRGB"),
+    glUniform1i(Uniforms.Get(repackShader, "uOutputFormat"), outputFmt);
+    glUniform1i(Uniforms.Get(repackShader, "uBinaryAlpha"), binaryAlpha ? 1 : 0);
+    glUniform1i(Uniforms.Get(repackShader, "uPreserveTransparentRGB"),
                 preserveTransparentRGB ? 1 : 0);
-    glUniform1i(glGetUniformLocation(repackShader, "uRGB6RepackPolicy"), static_cast<GLint>(repackPolicy));
+    glUniform1i(Uniforms.Get(repackShader, "uRGB6RepackPolicy"), static_cast<GLint>(repackPolicy));
 
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, sourceTex);
@@ -1425,7 +1461,9 @@ void TexcacheOpenGLLoader::RenderArtCNNRepackToArrayLayer(GLuint sourceTex, GLui
     glDrawArrays(GL_TRIANGLES, 0, 6);
 
     if (queueMipmapGeneration)
-        QueueMipmapGeneration(targetArrayTexture);
+        QueueMipmapGeneration(targetArrayTexture, targetLayer);
+    else if (mipLevel==0)
+        CancelMipmapGeneration(targetArrayTexture, targetLayer);
 }
 
 bool TexcacheOpenGLLoader::RenderGPUAlphaAwareMipChain(GLuint level0Texture, GLuint targetArrayTexture, u32 targetLayer,

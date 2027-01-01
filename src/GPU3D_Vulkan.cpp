@@ -38,6 +38,9 @@
 #include "VulkanTextureMipWorkspace.h"
 #include "VulkanNativeReconstruction.h"
 #include "VulkanRasterShaderSource.h"
+#include "VulkanSSAO.h"
+#include "SSAODepth.h"
+#include "VulkanTextureAF.h"
 #include "Platform.h"
 #include "RendererSettings.h"
 #include "TexturePromotionPolicy.h"
@@ -71,56 +74,14 @@ struct NativeDecodeBatch
     static constexpr size_t Limit = 1024 * 1024; // one maximum-size DS texture
 };
 
-// Compute flushes ordinary mip generation for a whole texture array after
-// collecting the frame's layers. Keep the same grouping while using separate
-// Vulkan images. A custom chain needs a blit only if its array was regenerated
-// since upload and a draw actually samples that image.
-struct VulkanMipArrayPool;
-struct VulkanMipArray
-{
-    VulkanMipArrayPool& Pool;
-    u64 LastGeneratedBatch = 0;
-};
-
-struct VulkanMipArrayPool
-{
-    std::vector<std::unique_ptr<VulkanMipArray>> Arrays;
-    std::vector<VulkanMipArray*> FreeLayers;
-
-    VulkanMipArray* Acquire(u32 capacity)
-    {
-        if (FreeLayers.empty())
-        {
-            auto& array = Arrays.emplace_back(new VulkanMipArray{*this});
-            FreeLayers.reserve(Arrays.size() * capacity);
-            FreeLayers.insert(FreeLayers.end(), capacity, array.get());
-        }
-        auto* array = FreeLayers.back();
-        FreeLayers.pop_back();
-        return array;
-    }
-};
-
-VulkanRenderer3D::TextureResource::~TextureResource()
-{
-    if (MipArray)
-        MipArray->Pool.FreeLayers.push_back(MipArray);
-}
-
-bool VulkanRenderer3D::TextureResource::NeedsMipRegeneration() const
-{
-    return CustomMipBatch && MipArray->LastGeneratedBatch >= CustomMipBatch;
-}
-
 struct VulkanTextureMemory
 {
     VulkanTextureImagePool Images;
-    std::unordered_map<u64, VulkanMipArrayPool> MipPools;
-    u64 MipBatch = 1;
     std::optional<NativeDecodeBatch> Decodes;
     VRAMUploadSnapshot Texture, Palette;
     u64 Frame = 1, RetainedTexels = 0;
     VulkanRenderer3D::TextureCacheStats Stats;
+    bool LoggedScaledUpload = false;
     std::vector<VulkanTextureCacheKey> PromotionQueue;
     std::unordered_map<u64,TextureMarginChurnEntry> MarginChurn;
     std::unordered_set<u64> OverBudgetMarginBases;
@@ -190,6 +151,8 @@ struct alignas(16) MetaUniform
     float ClearBitmapOffset[2];
     u32 SetupCount;
     u32 HighPrecisionUV;
+    u32 UseWBuffer;
+    float SSAOStrength;
 };
 
 static_assert(sizeof(MetaUniform) == 608);
@@ -228,8 +191,15 @@ VulkanRenderer3D::VulkanRenderer3D(melonDS::GPU3D& gpu3D, Vulkan::Context& conte
 
 VulkanRenderer3D::~VulkanRenderer3D()
 {
+    NativeLighting.reset();
     ScaledRaster.reset();
     DestroyResources();
+}
+
+static bool SupportsRasterTile(const VkPhysicalDeviceLimits& limits, u32 tile)
+{
+    return tile <= limits.maxComputeWorkGroupSize[0] && tile <= limits.maxComputeWorkGroupSize[1] &&
+           tile * tile <= limits.maxComputeWorkGroupInvocations;
 }
 
 int VulkanRenderer3D::MaxRasterScale(const VkPhysicalDeviceLimits& limits, int width, int height)
@@ -238,7 +208,7 @@ int VulkanRenderer3D::MaxRasterScale(const VkPhysicalDeviceLimits& limits, int w
     {
         const auto layout = MakeComputeRasterLayout(width * scale, height * scale, scale);
         const auto tileBytes = VkDeviceSize(layout.TileSize) * layout.TileSize * layout.MaxWorkTiles() * sizeof(u32);
-        if (tileBytes <= limits.maxStorageBufferRange && u32(layout.Width) <= limits.maxImageDimension2D &&
+        if (SupportsRasterTile(limits, layout.TileSize) && tileBytes <= limits.maxStorageBufferRange && u32(layout.Width) <= limits.maxImageDimension2D &&
             u32(layout.Height) <= limits.maxImageDimension2D)
             return scale;
     }
@@ -253,7 +223,7 @@ bool VulkanRenderer3D::Init()
     MaxTextureDimension=limits.maxImageDimension2D;
     MaxTextureBufferBytes=limits.maxStorageBufferRange;
     const auto tileBytes = VkDeviceSize(Layout.TileSize) * Layout.TileSize * Layout.MaxWorkTiles() * sizeof(u32);
-    if (tileBytes > limits.maxStorageBufferRange ||
+    if (!SupportsRasterTile(limits, Layout.TileSize) || tileBytes > limits.maxStorageBufferRange ||
         u32(Layout.Width) > limits.maxImageDimension2D || u32(Layout.Height) > limits.maxImageDimension2D)
         return false;
     MaxSpanCapacity = std::min(limits.maxTexelBufferElements,
@@ -315,9 +285,12 @@ bool VulkanRenderer3D::CreatePipelines()
     const auto add = [&](VkPipeline& output, VkPipelineLayout layout, const std::string& source,
                          const std::vector<const char*>& defines, const std::string& name, bool capture = false)
     {
-        const auto shader = RasterShaderSource(source, defines, Layout.TileSize, expanded,
+        const auto shader = RasterShaderSource(
+            SSAO && std::string_view(defines.front()) == "FinalPass" ? SSAOFinalPass() : source,
+            defines, Layout.TileSize, expanded,
             !capture && FilteredTextures(), !capture && RasterScale > 1 && RequestedSpriteUVInset,
-            capture);
+            capture, TextureFilter.Implementation == TextureAF::Mode::Manual ?
+                TextureAF::ManualShader(TextureFilter.MaxAnisotropy()) : std::string{});
         jobs.push_back({&output, layout, VK_NULL_HANDLE, name});
         jobs.back().Module = Vulkan::CompileComputeShader(Context, shader, name.c_str());
     };
@@ -325,8 +298,9 @@ bool VulkanRenderer3D::CreatePipelines()
     add(InterpSpanPipelines[0], SpanPipelineLayout, InterpSpans, {"InterpSpans", "ZBuffer"}, "InterpSpansZ");
     add(InterpSpanPipelines[1], SpanPipelineLayout, InterpSpans, {"InterpSpans", "WBuffer"}, "InterpSpansW");
     add(BinPipeline, BasePipelineLayout, BinCombined, {"BinCombined"}, "BinCombined");
-    add(DepthBlendPipelines[0], ClearPipelineLayout, DepthBlend, {"DepthBlend", "ZBuffer"}, "DepthBlendZ");
-    add(DepthBlendPipelines[1], ClearPipelineLayout, DepthBlend, {"DepthBlend", "WBuffer"}, "DepthBlendW");
+    const auto& blend = SSAO ? SSAODepthBlend() : DepthBlend;
+    add(DepthBlendPipelines[0], ClearPipelineLayout, blend, {"DepthBlend", "ZBuffer"}, "DepthBlendZ");
+    add(DepthBlendPipelines[1], ClearPipelineLayout, blend, {"DepthBlend", "WBuffer"}, "DepthBlendW");
     add(UntexturedPipelines[0], RasterPipelineLayout, Rasterise, {"Rasterise", "ZBuffer", "NoTexture"}, "RasterNoTextureZ");
     add(UntexturedPipelines[1], RasterPipelineLayout, Rasterise, {"Rasterise", "WBuffer", "NoTexture"}, "RasterNoTextureW");
     add(UntexturedPipelines[2], RasterPipelineLayout, Rasterise, {"Rasterise", "ZBuffer", "NoTexture", "Toon"}, "RasterNoTextureToonZ");
@@ -358,8 +332,41 @@ bool VulkanRenderer3D::CreatePipelines()
     add(FinalPassPipelines[6], OutputPipelineLayout, FinalPass, {"FinalPass", "AntiAliasing", "Fog"}, "FinalPassAAFog");
     add(FinalPassPipelines[7], OutputPipelineLayout, FinalPass, {"FinalPass", "AntiAliasing", "EdgeMarking", "Fog"}, "FinalPassAAEdgeFog");
 
+    std::vector<Vulkan::Context::PipelineWarmupJob> warmupJobs;
+    if (PresentationRaster && RasterScale > 1)
+    {
+        const u32 scale = static_cast<u32>(RasterScale);
+        if (WarmupCutsceneMode > 0)
+            Context.CollectMovieWarmupJobs(WarmupCutsceneMode, scale, warmupJobs);
+        if (RequestedTextureScaling && RendererSettings::IsGLArtCNNAlgorithm(RequestedTextureAlgorithm))
+        {
+            Context.CollectArtCNNWarmupJobs(scale, RequestedTextureAlgorithm == RendererSettings::GLScaleAlgorithm::ArtCNNDN,
+                                            /*artwork=*/true, /*preserveAlpha=*/false, /*textureRGBA8=*/true, warmupJobs);
+        }
+        if (WarmupCuNNyScreen)
+            Context.CollectCuNNyHalfWarmupJobs(false, warmupJobs);
+        if (WarmupCuNNyLayers)
+            Context.CollectCuNNyHalfWarmupJobs(true, warmupJobs);
+        if (WarmupFinalArtCNN >= 0)
+        {
+            Context.CollectArtCNNWarmupJobs(scale, WarmupFinalArtCNN == 1,
+                                            /*artwork=*/false, /*preserveAlpha=*/false, /*textureRGBA8=*/false, warmupJobs);
+        }
+        if (WarmupArtworkArtCNN >= 0 && WarmupArtworkScale > 1)
+        {
+            Context.CollectArtCNNWarmupJobs(WarmupArtworkScale, WarmupArtworkArtCNN == 1,
+                                            /*artwork=*/true, /*preserveAlpha=*/false, /*textureRGBA8=*/false, warmupJobs);
+            Context.CollectArtCNNWarmupJobs(WarmupArtworkScale, WarmupArtworkArtCNN == 1,
+                                            /*artwork=*/true, /*preserveAlpha=*/true, /*textureRGBA8=*/false, warmupJobs);
+        }
+    }
+    if (PresentationRaster)
+        Context.CollectArtworkWarmupJobs(WarmupArtwork, warmupJobs);
+    const size_t warmupCount = warmupJobs.size();
+    const size_t totalJobs = warmupCount + jobs.size();
+
     // Every job has a distinct output. Device, layouts and specialization
-    // data remain immutable until all workers have joined. No shared VkPipelineCache.
+    // data remain immutable until all workers have joined. Vulkan synchronizes the shared cache.
     const auto spec = RasterSpecialization(Layout, RasterScale, ViewExtent);
     const auto device = Context.GetDevice();
     std::atomic_size_t next{0};
@@ -367,10 +374,15 @@ bool VulkanRenderer3D::CreatePipelines()
         for (;;)
         {
             const auto i = next.fetch_add(1, std::memory_order_relaxed);
-            if (i >= jobs.size()) break;
-            const auto& job = jobs[i];
+            if (i >= totalJobs) break;
+            if (i < warmupCount)
+            {
+                warmupJobs[i].Compile(Context);
+                continue;
+            }
+            const auto& job = jobs[i - warmupCount];
             if (job.Module)
-                *job.Output = Vulkan::CreateSizedComputePipeline(device, job.Layout, job.Module, spec);
+                *job.Output = Vulkan::CreateSizedComputePipeline(Context, job.Layout, job.Module, spec);
         }
     };
 
@@ -385,6 +397,8 @@ bool VulkanRenderer3D::CreatePipelines()
     compile();
     for (auto& worker : workers)
         if (worker.joinable()) worker.join();
+
+    Context.CommitWarmupJobs(warmupJobs);
 
     bool success = true;
     for (const auto& job : jobs)
@@ -495,7 +509,11 @@ bool VulkanRenderer3D::CreatePipelineLayouts()
     outputBinding.descriptorCount = 1;
     outputBinding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     std::vector<VkDescriptorSetLayoutBinding> outputs{outputBinding};
-    if(Expanded()){outputBinding.binding=1;outputs.push_back(outputBinding);}
+    for (u32 i = 1; i < OutputCount(); ++i)
+    {
+        outputBinding.binding = i;
+        outputs.push_back(outputBinding);
+    }
     if (!CreateDescriptorSetLayout(outputs, OutputImageSetLayout)) return false;
 
     if (!CreatePipelineLayout({BufferSetLayout, UniformSetLayout}, false,
@@ -600,10 +618,14 @@ bool VulkanRenderer3D::CreateImage(u32 width, u32 height, VkFormat format,
 bool VulkanRenderer3D::CreateComputeResources()
 {
     constexpr VkBufferUsageFlags storageUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-    constexpr VkDeviceSize polygonSize = 2048 * sizeof(RenderPolygon);
+    // The optional vec4 table follows the entire fixed-size polygon array.
+    static_assert(sizeof(RenderPolygons) == 2048 * sizeof(RenderPolygon) && sizeof(RenderPolygons) % 16 == 0);
+    const VkDeviceSize polygonSize = sizeof(RenderPolygons) +
+        (SSAO ? RenderPolygons.size() * sizeof(SSAODepthPlane) : 0);
     constexpr VkDeviceSize ySpanSize = MaxYSpanSetups * sizeof(SpanSetupY);
     const VkDeviceSize tileSize = VkDeviceSize(sizeof(u32)) * Layout.TileSize * Layout.TileSize * Layout.MaxWorkTiles();
-    const VkDeviceSize resultSize = VkDeviceSize(4 * 3 * 2) * Layout.Width * Layout.Height;
+    // Two DS layers each of color, depth and attributes, plus optional LCD depth.
+    const VkDeviceSize resultSize = VkDeviceSize(sizeof(u32)) * (SSAO ? 7 : 6) * Layout.Width * Layout.Height;
     const VkDeviceSize binSize = sizeof(RasterBinResultHeader) +
         Layout.TilesPerLine() * Layout.TileLines() * (CoarseBinStride + BinStride * 2) * 4;
     const VkDeviceSize workSize = Layout.MaxWorkTiles() * 2 * 4 * 2;
@@ -680,12 +702,21 @@ bool VulkanRenderer3D::CreateComputeResources()
             samplerInfo.addressModeV = addressModes[y];
             samplerInfo.minFilter=samplerInfo.magFilter=VK_FILTER_NEAREST;
             samplerInfo.mipmapMode=VK_SAMPLER_MIPMAP_MODE_NEAREST;samplerInfo.maxLod=0.0f;
+            // Clear and nearest samplers (including capture textures) must stay exact.
+            samplerInfo.anisotropyEnable = VK_FALSE;
+            samplerInfo.maxAnisotropy = 1.0f;
             if(FilteredTextures()&&vkCreateSampler(Context.GetDevice(),&samplerInfo,nullptr,&NearestTextureSamplers[x+y*3])!=VK_SUCCESS)
                 return false;
             if(FilteredTextures())
             {
                 samplerInfo.minFilter=samplerInfo.magFilter=VK_FILTER_LINEAR;
                 samplerInfo.mipmapMode=VK_SAMPLER_MIPMAP_MODE_LINEAR;samplerInfo.maxLod=VK_LOD_CLAMP_NONE;
+                if (TextureFilter.Implementation != TextureAF::Mode::Manual)
+                    samplerInfo.maxAnisotropy = std::min(float(TextureFilter.MaxAnisotropy()), Context.MaxSamplerAnisotropy());
+                samplerInfo.anisotropyEnable = samplerInfo.maxAnisotropy > 1.0f;
+                if (Context.GPUProfiling && !x && !y)
+                    Log(LogLevel::Info, "Vulkan: trilinear texture sampling, anisotropy %.1fx (requested %dx)\n",
+                        samplerInfo.maxAnisotropy, TextureFilter.MaxAnisotropy());
             }
             result = vkCreateSampler(Context.GetDevice(), &samplerInfo, nullptr,
                                      &TextureSamplers[x + y * 3]);
@@ -699,7 +730,7 @@ bool VulkanRenderer3D::CreateComputeResources()
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
         {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 1},
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, MaxVariants + 2},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, Expanded()?2u:1u},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, OutputCount()},
     }};
     VkDescriptorPoolCreateInfo poolInfo = {};
     poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
@@ -744,7 +775,7 @@ bool VulkanRenderer3D::CreateComputeResources()
         &ColorTileBuffer, &DepthTileBuffer, &AttrTileBuffer, &ResultBuffer,
         &BinResultBuffer, &WorkBuffer};
     std::array<VkDescriptorBufferInfo, 16> bufferInfos = {};
-    std::array<VkWriteDescriptorSet, 22> writes = {};
+    std::array<VkWriteDescriptorSet, 20 + std::tuple_size_v<decltype(Outputs)>> writes = {};
     u32 writeCount = 0;
     for (u32 set = 0; set < 2; set++)
     {
@@ -789,21 +820,12 @@ bool VulkanRenderer3D::CreateComputeResources()
         writes[writeCount].pImageInfo = &clearInfos[i];
         writeCount++;
     }
-    VkDescriptorImageInfo outputInfo = {};
-    outputInfo.imageView = ColorView;
-    outputInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-    writes[writeCount] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    writes[writeCount].dstSet = OutputImageSet;
-    writes[writeCount].descriptorCount = 1;
-    writes[writeCount].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    writes[writeCount].pImageInfo = &outputInfo;
-    writeCount++;
-    const VkDescriptorImageInfo centerInfo{VK_NULL_HANDLE,CenterView,VK_IMAGE_LAYOUT_GENERAL};
-    if(Expanded())
+    std::array<VkDescriptorImageInfo, std::tuple_size_v<decltype(Outputs)>> infos{};
+    for (u32 i = 0; i < OutputCount(); ++i)
     {
-        writes[writeCount]={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,OutputImageSet,1,0,1,
-            VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,&centerInfo,nullptr,nullptr};
-        ++writeCount;
+        infos[i] = {VK_NULL_HANDLE, Outputs[i].View, VK_IMAGE_LAYOUT_GENERAL};
+        writes[writeCount++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, OutputImageSet, i, 0, 1,
+            VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &infos[i], nullptr, nullptr};
     }
     vkUpdateDescriptorSets(Context.GetDevice(), writeCount, writes.data(), 0, nullptr);
     return true;
@@ -889,9 +911,16 @@ bool VulkanRenderer3D::CreateColorImage()
 {
     VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                               VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-    return CreateImage(Layout.Width, Layout.Height, VK_FORMAT_R32_UINT, usage,
-                       ColorImage, ColorMemory, ColorView)&&(!Expanded()||
-        CreateImage(NativeWidth*RasterScale,NativeHeight*RasterScale,VK_FORMAT_R32_UINT,usage,CenterImage,CenterMemory,CenterView));
+    for (u32 i = 0; i < OutputCount(); ++i)
+    {
+        auto& output = Outputs[i];
+        const bool crop = i % OutputsPerSet() != 0;
+        if (!CreateImage(crop ? NativeWidth * RasterScale : Layout.Width,
+                         crop ? NativeHeight * RasterScale : Layout.Height, VK_FORMAT_R32_UINT, usage,
+                         output.Image, output.Memory, output.View))
+            return false;
+    }
+    return true;
 }
 
 bool VulkanRenderer3D::CreateReadbackBuffer()
@@ -908,6 +937,8 @@ void VulkanRenderer3D::Reset()
     ReadbackReady = false;
     if (ScaledRaster)
         ScaledRaster->Reset();
+    if (NativeLighting)
+        NativeLighting->Reset();
     if ((SubmissionPending || TextureUploadPending || (ScaledRaster && ScaledRaster->SubmissionPending)) &&
         vkDeviceWaitIdle(Context.GetDevice()) != VK_SUCCESS)
         return;
@@ -928,28 +959,34 @@ bool VulkanRenderer3D::CaptureTexturesSupported(const Vulkan::Context& context)
 }
 
 void VulkanRenderer3D::SetRenderSettings(int scale, bool captureTextures, bool scaleTextures,RendererSettings::GLScaleAlgorithm textureAlgorithm,RendererSettings::TextureAlpha textureAlpha,bool smart2DFiltering,bool spriteUVInset,const RendererSettings::TextureFilterSettings& filter,const RendererSettings::TextureScalingSettings& sourcePolicy,
-                                          bool hiresCoordinates, bool highPrecisionTexcoords)
+                                          bool hiresCoordinates, bool highPrecisionTexcoords, float ssaoStrength,
+                                          bool native3DForLCD)
 {
     HiresCoordinates = hiresCoordinates;
     HighPrecisionTexcoords = highPrecisionTexcoords;
     NativeReuseValid = false;
     scale = std::clamp(scale, 1, RendererSettings::MaxVulkanRasterScale);
-    captureTextures = captureTextures && (scale > 1||filter.Anisotropy>1) && CaptureTexturesSupported(Context);
+    captureTextures = captureTextures && (scale > 1||filter.Filtered()) && CaptureTexturesSupported(Context);
     scaleTextures = scaleTextures && scale > 1;
     if(!VulkanNativeReconstruction::SupportsArtwork(textureAlgorithm))textureAlgorithm=RendererSettings::GLScaleAlgorithm::Spline36;
     RequestedTextureAlgorithm=textureAlgorithm;
     RequestedTextureAlpha=textureAlpha;
     RequestedSmart2DFiltering=smart2DFiltering;
     auto requestedFilter=filter;
-    if(requestedFilter.Anisotropy>1)
+    if(requestedFilter.Filtered())
     {
         VkFormatProperties support;vkGetPhysicalDeviceFormatProperties(Context.GetPhysicalDevice(),VK_FORMAT_R8G8B8A8_UNORM,&support);
         const auto required=VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT|VK_FORMAT_FEATURE_BLIT_SRC_BIT|VK_FORMAT_FEATURE_BLIT_DST_BIT;
         if((support.optimalTilingFeatures&required)!=required)
         {requestedFilter.Anisotropy=1;Log(LogLevel::Warn,"Vulkan: filtered texture mip format unavailable; retaining nearest texture fallback\n");}
     }
+    // Keep the caller's preference unchanged. ScaledRaster gets the effective
+    // implementation so that sampler and shader decisions always agree.
+    requestedFilter.Implementation = Vulkan::SelectAF(Context, requestedFilter) ?
+        TextureAF::Mode::Manual : TextureAF::Mode::Hardware;
     const bool rasterPolicyChanged=RequestedSpriteUVInset!=spriteUVInset||
-        (TextureFilter.Anisotropy>1)!=(requestedFilter.Anisotropy>1);
+        TextureFilter.Implementation != requestedFilter.Implementation ||
+        TextureFilter.Anisotropy != requestedFilter.Anisotropy;
     TextureFilter=requestedFilter;
     const bool frequentChange=sourcePolicy.FrequentChangePolicy;
     if(FrequentChangePolicy!=frequentChange)ResetChangePolicy=true;
@@ -957,18 +994,56 @@ void VulkanRenderer3D::SetRenderSettings(int scale, bool captureTextures, bool s
     NativeMipFloor=sourcePolicy.NativeMipFloor;
     QualityAlphaHandling=sourcePolicy.QualityAlphaHandling;
     LegacyAlphaHandling=sourcePolicy.LegacyAlphaHandling;
-    SourceMipScaling=sourcePolicy.SourceMips;
+    SourceMipScaling=TextureSourceMipScalingEnabled(sourcePolicy.SourceMips, TextureFilter.Filtered(),
+        scaleTextures ? std::min(scale,RendererSettings::MaxVulkanTextureScale) : 1);
     EdgeExtendUnusedMargins=sourcePolicy.EdgeExtendUnusedMargins;
     ReconstructCompatible3D=sourcePolicy.ReconstructCompatible3D;
     ReconstructionEdgeContext=sourcePolicy.ReconstructCompatible3DEdgeContext;
     ReconstructionFractionalAlpha=sourcePolicy.ReconstructCompatible3DFractionalAlpha;
     RequestedSpriteUVInset=spriteUVInset;
-    if (scale == RequestedScale && captureTextures == RequestedCaptureTextures && !rasterPolicyChanged)
+    // An unfiltered 1x LCD can use the native final pass's second output.
+    // A forced native LCD can still need a separate enhanced capture raster.
+    const bool shadeNative = native3DForLCD || (scale == 1 && !TextureFilter.Filtered());
+    if (shadeNative && ssaoStrength > 0.0f)
+    {
+        if (!NativeLighting)
+        {
+            auto lcd = std::make_unique<VulkanRenderer3D>(GPU3D, Context, CacheLimits);
+            lcd->SSAO = true;
+            if (lcd->Init())
+            {
+                NativeLighting = std::move(lcd);
+                Log(LogLevel::Info, "Vulkan: enabling display-only SSAO at 1x\n");
+            }
+            else Log(LogLevel::Warn, "Vulkan: native SSAO unavailable, retaining unshaded output\n");
+        }
+        if (NativeLighting)
+        {
+            NativeLighting->SSAOStrength = ssaoStrength;
+            NativeLighting->SetForceDSAntiAliasing(ForceDSAntiAliasing);
+        }
+    }
+    else if (NativeLighting)
+        NativeLighting->SSAOStrength = 0.0f;
+    const bool ssao = ssaoStrength > 0.0f && !shadeNative;
+    const bool nativeOnly = scale == 1 && !TextureFilter.Filtered();
+    const bool reuseRaster = scale == RequestedScale && captureTextures == RequestedCaptureTextures &&
+                             (!ScaledRaster || ScaledRaster->SSAO == ssao) &&
+                             !rasterPolicyChanged && (ScaledRaster || nativeOnly);
+    // Changing only artwork settings or using native 3D skips CreatePipelines.
+    // Hybrid can still need enhanced 2D artwork in either case.
+    if ((nativeOnly || reuseRaster) && (!ScaledRaster || ScaledRaster->WarmupArtwork != WarmupArtwork))
+    {
+        for (const auto& key : WarmupArtwork) Context.GetArtworkPipeline(key);
+        if (ScaledRaster) ScaledRaster->WarmupArtwork = WarmupArtwork;
+    }
+    if (reuseRaster)
     {
         // These settings share the existing raster pipelines and allocations.
         if (ScaledRaster) {
             ScaledRaster->HiresCoordinates = HiresCoordinates;
             ScaledRaster->HighPrecisionTexcoords = HighPrecisionTexcoords;
+            ScaledRaster->SSAOStrength = ssaoStrength;
         }
         RequestedTextureScaling = scaleTextures;
         if(ScaledRaster){ScaledRaster->RequestedTextureScaling=scaleTextures;ScaledRaster->RequestedTextureAlgorithm=textureAlgorithm;ScaledRaster->RequestedTextureAlpha=textureAlpha;ScaledRaster->RequestedSmart2DFiltering=smart2DFiltering;}
@@ -983,7 +1058,7 @@ void VulkanRenderer3D::SetRenderSettings(int scale, bool captureTextures, bool s
     RequestedScale = scale;
     RequestedCaptureTextures = captureTextures;
     RequestedTextureScaling = scaleTextures;
-    if (scale == 1 && TextureFilter.Anisotropy<=1)
+    if (nativeOnly)
     {
         ScaledRaster.reset();
         return;
@@ -993,6 +1068,9 @@ void VulkanRenderer3D::SetRenderSettings(int scale, bool captureTextures, bool s
     // Even at 1x, this separate presentation producer must not replace the
     // native/guest raster or eagerly read its final image back to the CPU.
     raster->NativePresentationEnabled=true;
+    raster->SSAO = ssao;
+    raster->SSAOStrength = ssaoStrength;
+    if (ssao) Log(LogLevel::Info, "Vulkan: enabling display-only SSAO at %dx\n", scale);
     raster->ForceDSAntiAliasing=ForceDSAntiAliasing;
     raster->HiresCoordinates = HiresCoordinates;
     raster->HighPrecisionTexcoords = HighPrecisionTexcoords;
@@ -1009,6 +1087,13 @@ void VulkanRenderer3D::SetRenderSettings(int scale, bool captureTextures, bool s
     raster->EdgeExtendUnusedMargins=EdgeExtendUnusedMargins;
     raster->ReconstructCompatible3D=ReconstructCompatible3D;
     raster->ReconstructionEdgeContext=ReconstructionEdgeContext;raster->ReconstructionFractionalAlpha=ReconstructionFractionalAlpha;
+    raster->WarmupCutsceneMode = WarmupCutsceneMode;
+    raster->WarmupFinalArtCNN = WarmupFinalArtCNN;
+    raster->WarmupCuNNyScreen = WarmupCuNNyScreen;
+    raster->WarmupCuNNyLayers = WarmupCuNNyLayers;
+    raster->WarmupArtworkArtCNN = WarmupArtworkArtCNN;
+    raster->WarmupArtworkScale = WarmupArtworkScale;
+    raster->WarmupArtwork = WarmupArtwork;
     if (!raster->Init())
     {
         ScaledRaster.reset();
@@ -1019,30 +1104,34 @@ void VulkanRenderer3D::SetRenderSettings(int scale, bool captureTextures, bool s
     Log(LogLevel::Info, "Vulkan: %dx 3D raster enabled (%dx%d)\n", scale, Layout.Width * scale, Layout.Height * scale);
 }
 
-std::optional<VulkanRenderer3D::RasterImage> VulkanRenderer3D::GetScaledRasterImage() const
+std::optional<VulkanRenderer3D::RasterImage> VulkanRenderer3D::GetScaledRasterImage(bool forCapture) const
 {
     if (!ScaledRaster || !ScaledRaster->FrameValid || GPU3D.AbortFrame)
         return {};
     const auto& raster = *ScaledRaster;
-    return RasterImage {raster.Expanded()?raster.CenterImage:raster.ColorImage,raster.Expanded()?raster.CenterView:raster.ColorView,
+    const auto& output = raster.Outputs[raster.OutputIndex(true, forCapture)];
+    return RasterImage {output.Image, output.View,
                         {NativeWidth*u32(raster.RasterScale),NativeHeight*u32(raster.RasterScale)},raster.RasterRevision};
 }
 
-std::optional<VulkanRenderer3D::RasterImage> VulkanRenderer3D::GetNativePresentationRaster() const
+std::optional<VulkanRenderer3D::RasterImage> VulkanRenderer3D::GetNativePresentationRaster(bool forCapture) const
 {
-    if (!FrameValid || ColorLayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+    const auto& raster = NativeRaster();
+    if (!raster.FrameValid || raster.ColorLayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
         return {};
     // Consumers submit on the same queue, after the raster's shader-read barrier.
-    return RasterImage {Expanded()?CenterImage:ColorImage,Expanded()?CenterView:ColorView,
-        {NativeWidth*u32(RasterScale),NativeHeight*u32(RasterScale)},RasterRevision};
+    const auto& output = raster.Outputs[raster.OutputIndex(true, forCapture)];
+    return RasterImage {output.Image, output.View,
+        {NativeWidth*u32(raster.RasterScale),NativeHeight*u32(raster.RasterScale)},raster.RasterRevision};
 }
 
-std::optional<VulkanRenderer3D::ExpandedRasterImage> VulkanRenderer3D::GetExpandedRasterImage(bool native)const
+std::optional<VulkanRenderer3D::ExpandedRasterImage> VulkanRenderer3D::GetExpandedRasterImage(bool native, bool forCapture) const
 {
-    const auto& raster=!native&&ScaledRaster?*ScaledRaster:*this;
+    const auto& raster = !native && ScaledRaster ? *ScaledRaster : NativeRaster();
     if(!raster.Expanded()||!raster.FrameValid||raster.ColorLayout!=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)return {};
     const u32 scale=raster.RasterScale;
-    return ExpandedRasterImage{{raster.ColorImage,raster.ColorView,{u32(raster.Layout.Width),u32(raster.Layout.Height)},raster.RasterRevision},
+    const auto& output = raster.Outputs[raster.OutputIndex(false, forCapture)];
+    return ExpandedRasterImage{{output.Image, output.View,{u32(raster.Layout.Width),u32(raster.Layout.Height)},raster.RasterRevision},
         {raster.ViewExtent.width*scale,raster.ViewExtent.height*scale},
         {{s32((raster.ViewExtent.width-NativeWidth)*scale/2),s32((raster.ViewExtent.height-NativeHeight)*scale/2)},
          {NativeWidth*scale,NativeHeight*scale}}};
@@ -1079,12 +1168,13 @@ bool VulkanRenderer3D::EnsureReadback()
 
 const u32* VulkanRenderer3D::ReadNativeRaster()
 {
-    return EnsureReadback() ? static_cast<const u32*>(Readback.Mapped) : nullptr;
+    auto& raster = NativeRaster();
+    return raster.EnsureReadback() ? static_cast<const u32*>(raster.Readback.Mapped) : nullptr;
 }
 
 bool VulkanRenderer3D::ReadRasterRGBA(int& width, int& height, std::vector<u32>& rgba)
 {
-    auto& raster = ScaledRaster ? *ScaledRaster : *this;
+    auto& raster = ScaledRaster ? *ScaledRaster : NativeRaster();
     if (GPU3D.AbortFrame || !raster.EnsureReadback())
         return false;
 
@@ -1104,7 +1194,7 @@ bool VulkanRenderer3D::ReadRasterRGBA(int& width, int& height, std::vector<u32>&
 
 bool VulkanRenderer3D::ReadExpandedRasterRGBA(int& width,int& height,std::vector<u32>& rgba)
 {
-    auto& raster=ScaledRaster?*ScaledRaster:*this;
+    auto& raster=ScaledRaster?*ScaledRaster:NativeRaster();
     if(!raster.Expanded()||!raster.FrameValid||!raster.WaitForSubmission())return false;
     Vulkan::Buffer host;
     if(!Vulkan::CreateHostBuffer(Context,host,VkDeviceSize(raster.Layout.Width)*raster.Layout.Height*sizeof(u32),
@@ -1117,7 +1207,7 @@ bool VulkanRenderer3D::ReadExpandedRasterRGBA(int& width,int& height,std::vector
             VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT);
         VkBufferImageCopy copy{};copy.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};
         copy.imageExtent={u32(raster.Layout.Width),u32(raster.Layout.Height),1};
-        vkCmdCopyImageToBuffer(raster.CommandBuffer,raster.ColorImage,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,host.Handle,1,&copy);
+        vkCmdCopyImageToBuffer(raster.CommandBuffer,raster.Outputs[0].Image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,host.Handle,1,&copy);
         const VkMemoryBarrier visible{VK_STRUCTURE_TYPE_MEMORY_BARRIER,nullptr,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_HOST_READ_BIT};
         vkCmdPipelineBarrier(raster.CommandBuffer,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&visible,0,nullptr,0,nullptr);
         raster.RecordColorBarrier(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT,
@@ -1144,11 +1234,13 @@ bool VulkanRenderer3D::Variant::operator==(const Variant& other) const noexcept
 {
     return TexParam == other.TexParam && TexPalette == other.TexPalette && ArtworkSheet == other.ArtworkSheet &&
            Reconstructed==other.Reconstructed&&(!Reconstructed||Texture==other.Texture)&&
-           BlendMode == other.BlendMode && UsesTexture == other.UsesTexture && Native2D == other.Native2D && ForceNearest==other.ForceNearest&&
+           BlendMode == other.BlendMode && ClampWrapMask == other.ClampWrapMask &&
+           UsesTexture == other.UsesTexture && Native2D == other.Native2D && ForceNearest==other.ForceNearest&&
            SamplingBounds.Valid==other.SamplingBounds.Valid&&(!SamplingBounds.Valid||SamplingBounds==other.SamplingBounds);
 }
 
-void VulkanRenderer3D::SetupAttrs(SpanSetupY* span, Polygon* polygon, int from, int to,const TextureSamplingBounds& bounds)
+void VulkanRenderer3D::SetupAttrs(SpanSetupY* span, Polygon* polygon, int from, int to,const TextureSamplingBounds& bounds,
+                                  const std::array<s32, 2>& uvOffset)
 {
     span->Z0 = polygon->FinalZ[from];
     span->W0 = polygon->FinalW[from];
@@ -1161,15 +1253,16 @@ void VulkanRenderer3D::SetupAttrs(SpanSetupY* span, Polygon* polygon, int from, 
     span->ColorG1 = polygon->Vertices[to]->FinalColor[1];
     span->ColorB1 = polygon->Vertices[to]->FinalColor[2];
     const bool remap=TextureBoundsRemapCoordinates(bounds);
-    span->TexcoordU0 = remap?AdjustTextureCoord(polygon->Vertices[from]->TexCoords[0],bounds.X0,bounds.X1):polygon->Vertices[from]->TexCoords[0];
-    span->TexcoordV0 = remap?AdjustTextureCoord(polygon->Vertices[from]->TexCoords[1],bounds.Y0,bounds.Y1):polygon->Vertices[from]->TexCoords[1];
-    span->TexcoordU1 = remap?AdjustTextureCoord(polygon->Vertices[to]->TexCoords[0],bounds.X0,bounds.X1):polygon->Vertices[to]->TexCoords[0];
-    span->TexcoordV1 = remap?AdjustTextureCoord(polygon->Vertices[to]->TexCoords[1],bounds.Y0,bounds.Y1):polygon->Vertices[to]->TexCoords[1];
+    span->TexcoordU0 = remap?AdjustTextureCoord(polygon->Vertices[from]->TexCoords[0],bounds.X0,bounds.X1):(polygon->Vertices[from]->TexCoords[0]+uvOffset[0]);
+    span->TexcoordV0 = remap?AdjustTextureCoord(polygon->Vertices[from]->TexCoords[1],bounds.Y0,bounds.Y1):(polygon->Vertices[from]->TexCoords[1]+uvOffset[1]);
+    span->TexcoordU1 = remap?AdjustTextureCoord(polygon->Vertices[to]->TexCoords[0],bounds.X0,bounds.X1):(polygon->Vertices[to]->TexCoords[0]+uvOffset[0]);
+    span->TexcoordV1 = remap?AdjustTextureCoord(polygon->Vertices[to]->TexCoords[1],bounds.Y0,bounds.Y1):(polygon->Vertices[to]->TexCoords[1]+uvOffset[1]);
 }
 
 void VulkanRenderer3D::SetupYSpanDummy(RenderPolygon* renderPolygon, SpanSetupY* span,
                                        Polygon* polygon, int vertex, int side,
-                                       s32 positions[10][2],const TextureSamplingBounds& bounds)
+                                       s32 positions[10][2],const TextureSamplingBounds& bounds,
+                                       const std::array<s32, 2>& uvOffset)
 {
     s32 x0 = positions[vertex][0];
     if (side)
@@ -1199,18 +1292,19 @@ void VulkanRenderer3D::SetupYSpanDummy(RenderPolygon* renderPolygon, SpanSetupY*
     span->Linear = true;
     span->XCovIncr = 0;
     span->IsDummy = true;
-    SetupAttrs(span, polygon, vertex, vertex,bounds);
+    SetupAttrs(span, polygon, vertex, vertex, bounds, uvOffset);
 }
 
 void VulkanRenderer3D::SetupYSpan(RenderPolygon* renderPolygon, SpanSetupY* span,
                                   Polygon* polygon, int from, int to, int side,
-                                  s32 positions[10][2],const TextureSamplingBounds& bounds)
+                                  s32 positions[10][2],const TextureSamplingBounds& bounds,
+                                  const std::array<s32, 2>& uvOffset)
 {
     span->X0 = positions[from][0];
     span->X1 = positions[to][0];
     span->Y0 = positions[from][1];
     span->Y1 = positions[to][1];
-    SetupAttrs(span, polygon, from, to,bounds);
+    SetupAttrs(span, polygon, from, to, bounds, uvOffset);
 
     s32 minXY;
     s32 maxXY;
@@ -1346,6 +1440,13 @@ bool VulkanRenderer3D::PreparePolygons(const WideTransitionMaskScene& scene,Vulk
         AccumulateTextureFrameEdgeExtendCandidates(scene.Polygons.data(),FramePolygonCount,
             textureMapsEnabled,marginCandidates,marginCandidateMap);
     }
+    SpriteUnusedRepeatTextureMap unusedRepeatMap;
+    if (FilteredTextures() && textureMapsEnabled)
+    {
+        unusedRepeatMap.reserve(FramePolygonCount);
+        for (u32 i = 0; i < FramePolygonCount; ++i)
+            AccumulateSpriteUnusedRepeatPolygon(scene.Polygons[i], textureMapsEnabled, unusedRepeatMap);
+    }
     const bool allowAtlas = CanScaleTextureRowBand(RequestedTextureScaling, RequestedTextureAlgorithm,
         RasterScale);
     const auto atlas = allowAtlas && textureMapsEnabled && textureSource.MovieScaler && GPU.MovieObserver
@@ -1390,7 +1491,7 @@ bool VulkanRenderer3D::PreparePolygons(const WideTransitionMaskScene& scene,Vulk
             variant.Reconstructed=true;variant.Texture=reconstructed[group];
             variant.Width=reconstruction->Groups[group].Width;variant.Height=reconstruction->Groups[group].Height;
         }
-        if(group<0&&FilteredTextures()&&TextureFilter.MipmapAlphaHandling&&TextureFilter.MipmapSubrectHandling&&
+        if(group<0&&!movieTexture&&FilteredTextures()&&TextureFilter.MipmapAlphaHandling&&TextureFilter.MipmapSubrectHandling&&
             variant.UsesTexture&&!variant.Native2D&&variant.BlendMode!=4&&scene.Masks.find(polygon)==scene.Masks.end()&&
             !UsesCaptureTexture(variant,textureSource)&&
             BuildSafeTextureSamplingBounds(polygon,variant.Width,variant.Height,variant.SamplingBounds))
@@ -1433,6 +1534,13 @@ bool VulkanRenderer3D::PreparePolygons(const WideTransitionMaskScene& scene,Vulk
                 variant.Height = TextureHeight(view);
             }
         }
+        if (!movieTexture && group < 0 && FilteredTextures() && variant.UsesTexture &&
+            !variant.Native2D && !variant.ForceNearest && !variant.Reconstructed && !variant.ArtworkSheet &&
+            variant.BlendMode != 4 && scene.Masks.find(polygon) == scene.Masks.end() &&
+            !TextureBoundsRemapCoordinates(variant.SamplingBounds) && !UsesCaptureTexture(variant, textureSource))
+        {
+            variant.ClampWrapMask = SpriteUnusedRepeatClampMask(polygon, variant.Width, variant.Height, unusedRepeatMap);
+        }
         auto variantIt = std::find(variants.begin(), variants.end(), variant);
         if (variantIt == variants.end())
         {
@@ -1464,6 +1572,11 @@ bool VulkanRenderer3D::PreparePolygons(const WideTransitionMaskScene& scene,Vulk
                 std::copy(inset.begin(),inset.end(),RenderPolygons[i].TextureInset);
             }
         }
+        const std::array<s32, 2> uvOffset =
+            FilteredTextures() && variant.UsesTexture && !variant.ForceNearest && !polygon->IsShadowMask &&
+            mask == scene.Masks.end() && !TextureBoundsRemapCoordinates(variant.SamplingBounds) &&
+            !UsesCaptureTexture(variant, textureSource)
+            ? ConstantBoundaryTexcoordOffset(polygon) : std::array<s32, 2>{0, 0};
         RenderPolygons[i].FirstXSpan = numSetupIndices;
 
         const u32 vertexCount = polygon->NumVertices;
@@ -1526,10 +1639,10 @@ bool VulkanRenderer3D::PreparePolygons(const WideTransitionMaskScene& scene,Vulk
                 return false;
             const u32 leftSpan = numYSpans;
             SetupYSpanDummy(&RenderPolygons[i], &YSpanSetups[numYSpans++], polygon,
-                            left, 0, positions,variant.SamplingBounds);
+                            left, 0, positions, variant.SamplingBounds, uvOffset);
             const u32 rightSpan = numYSpans;
             SetupYSpanDummy(&RenderPolygons[i], &YSpanSetups[numYSpans++], polygon,
-                            right, 1, positions,variant.SamplingBounds);
+                            right, 1, positions, variant.SamplingBounds, uvOffset);
             YSpanIndices[numSetupIndices++] = {static_cast<u16>(i),
                 static_cast<u16>(leftSpan), static_cast<u16>(rightSpan),
                 static_cast<u16>(yTop)};
@@ -1540,10 +1653,10 @@ bool VulkanRenderer3D::PreparePolygons(const WideTransitionMaskScene& scene,Vulk
                 return false;
             u32 leftSpan = numYSpans;
             SetupYSpan(&RenderPolygons[i], &YSpanSetups[numYSpans++], polygon,
-                       currentLeft, nextLeft, 0, positions,variant.SamplingBounds);
+                       currentLeft, nextLeft, 0, positions, variant.SamplingBounds, uvOffset);
             u32 rightSpan = numYSpans;
             SetupYSpan(&RenderPolygons[i], &YSpanSetups[numYSpans++], polygon,
-                       currentRight, nextRight, 1, positions,variant.SamplingBounds);
+                       currentRight, nextRight, 1, positions, variant.SamplingBounds, uvOffset);
             for (s32 y = yTop; y < yBottom; y++)
             {
                 if (y >= positions[nextLeft][1] && currentLeft != bottom)
@@ -1557,7 +1670,7 @@ bool VulkanRenderer3D::PreparePolygons(const WideTransitionMaskScene& scene,Vulk
                     if (numYSpans >= MaxYSpanSetups) return false;
                     leftSpan = numYSpans;
                     SetupYSpan(&RenderPolygons[i], &YSpanSetups[numYSpans++], polygon,
-                               currentLeft, nextLeft, 0, positions,variant.SamplingBounds);
+                               currentLeft, nextLeft, 0, positions, variant.SamplingBounds, uvOffset);
                 }
                 if (y >= positions[nextRight][1] && currentRight != bottom)
                 {
@@ -1571,7 +1684,7 @@ bool VulkanRenderer3D::PreparePolygons(const WideTransitionMaskScene& scene,Vulk
                     if (numYSpans >= MaxYSpanSetups) return false;
                     rightSpan = numYSpans;
                     SetupYSpan(&RenderPolygons[i], &YSpanSetups[numYSpans++], polygon,
-                               currentRight, nextRight, 1, positions,variant.SamplingBounds);
+                               currentRight, nextRight, 1, positions, variant.SamplingBounds, uvOffset);
                 }
                 YSpanIndices[numSetupIndices++] = {static_cast<u16>(i),
                     static_cast<u16>(leftSpan), static_cast<u16>(rightSpan),
@@ -1992,7 +2105,7 @@ VulkanRenderer3D::TextureResource* VulkanRenderer3D::GetTexture(u32 texParam,
             const auto history=TextureMemory->ChangeHistory.find(u32(resourceKey));
             const bool hot=FrequentChangePolicy && history!=TextureMemory->ChangeHistory.end() &&
                 history->second.IsHot(TextureMemory->Frame);
-            if (!pending.Queued && !hot && TexturePromotion::Ready(pending.Uses, pending.FirstSeenFrame, TextureMemory->Frame))
+            if (!pending.Queued && !pending.ExceedsLimits && !hot && TexturePromotion::Ready(pending.Uses, pending.FirstSeenFrame, TextureMemory->Frame))
             {
                 pending.Queued = true;
                 TextureMemory->PromotionQueue.push_back(key);
@@ -2134,11 +2247,18 @@ VulkanRenderer3D::TextureResource* VulkanRenderer3D::GetTexture(u32 texParam,
     // changes. Keep that grid for gradient sampling and downstream mip levels.
     const bool packedTop=cropped||frequentFallback;
     const u32 scaledWidth = width * scale, scaledHeight = height * scale;
+    // The placeholder is keyed by source and scaling policy. A different
+    // source or policy gets a fresh eligibility check.
+    const auto unsupported = [&]() -> TextureResource* {
+        if (!inserting && found->second->Promotion)
+            found->second->Promotion->ExceedsLimits = true;
+        return nullptr;
+    };
     // Check the destination before allocating a CPU-expanded atlas or a
     // changing texture. Enhanced model buffers bind the full base level.
     if (scaledWidth>MaxTextureDimension || scaledHeight>MaxTextureDimension ||
         (!packedTop && scale>1 && VkDeviceSize(scaledWidth)*scaledHeight*sizeof(u32)>MaxTextureBufferBytes))
-        return nullptr;
+        return unsupported();
     if(scale>1&&packedTop)
     {
         std::vector<u32> scaled(size_t(width)*height*scale*scale);
@@ -2150,8 +2270,11 @@ VulkanRenderer3D::TextureResource* VulkanRenderer3D::GetTexture(u32 texParam,
     {
         bool transparent=false;
         binaryAlpha=TextureHasBinaryAlpha(width,height,pixels.data(),255,&transparent);
-        gpuAlphaMips=filtered&&TextureFilter.MipmapAlphaHandling&&binaryAlpha&&transparent&&
+        gpuAlphaMips=!sourceMipScaling&&filtered&&TextureFilter.MipmapAlphaHandling&&binaryAlpha&&transparent&&
             (!TextureFilter.TopologyAwareMipHandling||!TextureMipShouldUseConservativeAtlasFallback(width,height,pixels.data()));
+        // The alpha path retains packed and RGBA planes in one storage range.
+        if (gpuAlphaMips && VkDeviceSize(scaledWidth)*scaledHeight*2*sizeof(u32)>MaxTextureBufferBytes)
+            return unsupported();
         if(binaryAlpha&&transparent&&!legacyAlpha)
             TextureMipPadTransparentRGB(width,height,pixels.data(),QualityAlphaHandling);
     }
@@ -2163,10 +2286,9 @@ VulkanRenderer3D::TextureResource* VulkanRenderer3D::GetTexture(u32 texParam,
     if (!texture->Source.Capture(layout,TextureMemory->Texture,TextureMemory->Palette)) return nullptr;
     if (FrequentChangePolicy)
         texture->ContentHashes = reused ? shared.SourceHashes : SourceContentHashes(*TextureMemory, resourceKey);
-    if(filtered)texture->MipLevels=TextureMipmapLevelCount(scaledWidth,scaledHeight,
-        RendererSettings::GetTextureFilterMipMinDimension(TextureFilter.MipDepth));
-    if(filtered&&(NativeMipFloor||sourceMipScaling)&&scale>1)texture->MipLevels=TextureNativeMipmapLevelCount(scaledWidth,scaledHeight,scale,
-        RendererSettings::GetTextureFilterMipMinDimension(TextureFilter.MipDepth));
+    const u32 mipMinimum = RendererSettings::GetTextureFilterMipMinDimension(TextureFilter.MipDepth);
+    if(filtered)texture->MipLevels=TextureMipmapLevelCount(scaledWidth,scaledHeight,mipMinimum);
+    if(filtered&&(NativeMipFloor||sourceMipScaling)&&scale>1)texture->MipLevels=TextureNativeMipmapLevelCount(scaledWidth,scaledHeight,scale,mipMinimum);
     TexcacheMipChain alphaChain;
     if(filtered&&!sourceMipScaling&&(scale==1||packedTop)&&TextureFilter.MipmapAlphaHandling&&binaryAlpha&&hasTransparent)
     {
@@ -2177,7 +2299,7 @@ VulkanRenderer3D::TextureResource* VulkanRenderer3D::GetTexture(u32 texParam,
         if(!conservative)
         {
             TextureMipPadTransparentRGB(scaledWidth,scaledHeight,preview.data(),QualityAlphaHandling);
-            NativeTextureMipPolicy policy{RendererSettings::GetTextureFilterMipMinDimension(TextureFilter.MipDepth),QualityAlphaHandling,NativeMipFloor};
+            NativeTextureMipPolicy policy{mipMinimum,QualityAlphaHandling,NativeMipFloor};
             TextureMipBuildAlphaAwareChain(alphaChain,policy,scaledWidth,scaledHeight,scale,preview.data(),
                 RGB6RepackPolicy::PreserveExpandedRGB6,outputFmt_RGB6A5,false);
             texture->MipLevels=u32(alphaChain.Levels.size());
@@ -2239,17 +2361,6 @@ VulkanRenderer3D::TextureResource* VulkanRenderer3D::GetTexture(u32 texParam,
         DestroyTextureResource(*texture);
         return nullptr;
     }
-    const u32 layers = TextureArrayLayerCount(scaledWidth, scaledHeight);
-    if (filtered && !cropped && texture->MipLevels > 1 && layers > 1 &&
-        (TextureFilter.MipmapAlphaHandling || sourceMipScaling))
-    {
-        const u64 poolKey = (u64(scaledWidth) << 32) | (u64(scaledHeight) << 8) | scale;
-        texture->MipArray = TextureMemory->MipPools[poolKey].Acquire(layers);
-        if (upload.AlphaMips || upload.CPUChain || upload.SourceMips)
-            texture->CustomMipBatch = TextureMemory->MipBatch;
-        else
-            texture->MipArray->LastGeneratedBatch = TextureMemory->MipBatch;
-    }
     texture->LastUsedFrame = TextureMemory->Frame;
     if (batch && !filtered && scale == 1 && !cropped && !extended &&
         pixels.size() <= NativeDecodeBatch::Limit - batch->Texels)
@@ -2268,6 +2379,15 @@ VulkanRenderer3D::TextureResource* VulkanRenderer3D::GetTexture(u32 texParam,
     if(frequentFallback)++TextureMemory->Stats.FrequentFallbackUploads;
     if(legacyAlpha&&TextureMemory->Stats.LegacyAlphaUploads++==0)
         Log(LogLevel::Info,"Vulkan: legacy unpadded texture alpha active\n");
+    if (Context.GPUProfiling && upload.Scale > 1 && !TextureMemory->LoggedScaledUpload)
+    {
+        TextureMemory->LoggedScaledUpload = true;
+        Log(LogLevel::Info, "Vulkan: texture scaled to %ux%u (%s)\n",
+            scaledWidth, scaledHeight, VulkanNativeReconstruction::Name(upload.Algorithm));
+    }
+    if (Context.GPUProfiling && texture->MipLevels > 1 && !TextureMemory->Stats.MipUploads)
+        Log(LogLevel::Info, "Vulkan: uploaded %ux%u texture with %u mip levels\n",
+            scaledWidth, scaledHeight, texture->MipLevels);
     if(texture->MipLevels>1)++TextureMemory->Stats.MipUploads;
     if(!alphaChain.Levels.empty()&&TextureMemory->Stats.AlphaMipUploads++==0)
         Log(LogLevel::Info,"Vulkan: shared alpha-aware native-source mip chain active\n");
@@ -2291,6 +2411,7 @@ void VulkanRenderer3D::ProcessTexturePromotions()
     if (!TextureMemory || !DeferredTextureScaling || !RequestedTextureScaling) return;
     auto queue = std::move(TextureMemory->PromotionQueue);
     TextureMemory->PromotionQueue.clear();
+    std::vector<VulkanTextureCacheKey> retries;
     u32 attempts = 0;
     for (const auto& key : queue)
     {
@@ -2310,13 +2431,13 @@ void VulkanRenderer3D::ProcessTexturePromotions()
         constexpr u64 policyMask=~((1ull<<45)-1);
         const bool filtered=(resource&(1ull<<60))!=0;
         const auto alpha=RequestedTextureAlpha;
-        if (pending.Scale != u32(std::min(RequestedScale,RendererSettings::MaxVulkanTextureScale))||(filtered&&TextureFilter.Anisotropy<=1)||
+        if (pending.Scale != u32(std::min(RequestedScale,RendererSettings::MaxVulkanTextureScale))||(filtered&&!TextureFilter.Filtered())||
             (resource&policyMask)!=TextureResourcePolicy(pending.Scale,filtered,RequestedTextureAlgorithm,alpha))
         {
             pending.Queued = false;
             continue;
         }
-        if (attempts >= TexturePromotion::Budget)
+        if (pending.RetryFrame > TextureMemory->Frame || attempts >= TexturePromotion::Budget)
         {
             TextureMemory->PromotionQueue.push_back(key);
             continue;
@@ -2331,9 +2452,22 @@ void VulkanRenderer3D::ProcessTexturePromotions()
         else
         {
             ++TextureMemory->Stats.FailedPromotions;
-            TextureMemory->PromotionQueue.push_back(key);
+            // Reacquire after allocation and cache trimming.
+            const auto current=TextureCache.find(key);
+            if (current==TextureCache.end() || !current->second->Promotion) continue;
+            auto& retry=*current->second->Promotion;
+            if (retry.ExceedsLimits)
+            {
+                retry.Queued=false;
+                continue;
+            }
+            retry.RetryFrame=TextureMemory->Frame+TexturePromotion::RetryDelay(++retry.Failures);
+            retries.push_back(key);
         }
     }
+    // Never let a rejected allocation monopolize the next frame's budget.
+    auto& next = TextureMemory->PromotionQueue;
+    next.insert(next.end(), retries.begin(), retries.end());
 }
 
 bool VulkanRenderer3D::PrepareTextures(std::vector<Variant>& variants, VulkanRenderer3D& textureSource)
@@ -2355,12 +2489,14 @@ bool VulkanRenderer3D::PrepareTextures(std::vector<Variant>& variants, VulkanRen
     for (u32 i = 0; i < variants.size(); i++)
     {
         Variant& variant = variants[i];
-        const u32 wrapS = (variant.TexParam >> 16) & 1;
-        const u32 wrapT = (variant.TexParam >> 17) & 1;
+        variant.CaptureTexture = UsesCaptureTexture(variant,textureSource);
+        const u32 effectiveClamp = (FilteredTextures() && !variant.CaptureTexture && !variant.ForceNearest)
+            ? variant.ClampWrapMask : 0u;
+        const u32 wrapS = ((variant.TexParam >> 16) & 1) & ~(effectiveClamp & 1u);
+        const u32 wrapT = ((variant.TexParam >> 17) & 1) & ~((effectiveClamp >> 1) & 1u);
         const u32 mirrorS = (variant.TexParam >> 18) & 1;
         const u32 mirrorT = (variant.TexParam >> 19) & 1;
         const u32 sampler=(wrapS?(mirrorS?2:1):0)+(wrapT?(mirrorT?2:1):0)*3;
-        variant.CaptureTexture = UsesCaptureTexture(variant,textureSource);
         variant.Sampler=FilteredTextures()&&(variant.CaptureTexture||variant.ForceNearest)?
             NearestTextureSamplers[sampler]:TextureSamplers[sampler];
         if (variant.UsesTexture&&!variant.Reconstructed)
@@ -2369,8 +2505,15 @@ bool VulkanRenderer3D::PrepareTextures(std::vector<Variant>& variants, VulkanRen
             // phase and native-page fallback; never run it through artwork scaling.
             const u32 textureScale = RequestedTextureScaling && RasterScale > 1 && !variant.Native2D && !variant.CaptureTexture && variant.BlendMode != 4
                 ? u32(std::min(RasterScale,RendererSettings::MaxVulkanTextureScale)) : 1;
-            variant.Texture = textureSource.GetTexture(variant.TexParam, variant.TexPalette, textureScale,false,
-                FilteredTextures()&&!variant.CaptureTexture&&variant.BlendMode!=4,&variant.SamplingBounds,variant.ArtworkSheet);
+            const bool filtered=FilteredTextures()&&!variant.CaptureTexture&&variant.BlendMode!=4;
+            const auto acquire = [&](u32 scale) {
+                return textureSource.GetTexture(variant.TexParam, variant.TexPalette, scale, false,
+                    filtered, &variant.SamplingBounds, variant.ArtworkSheet);
+            };
+            variant.Texture = acquire(textureScale);
+            // Native detail uses the same normalized UVs and sampler format.
+            if (!variant.Texture && textureScale>1)
+                variant.Texture = acquire(1);
             if (!variant.Texture)
             {
                 complete = false;
@@ -2398,8 +2541,6 @@ bool VulkanRenderer3D::PrepareTextures(std::vector<Variant>& variants, VulkanRen
     // their copies on the raster queue before any consumer can sample them.
     textureSource.CollectTextureUploads = false;
     if (!textureSource.FlushTextureUploads() || !complete) return false;
-    if (textureSource.TextureMemory)
-        ++textureSource.TextureMemory->MipBatch;
     if (!writes.empty())
         vkUpdateDescriptorSets(Context.GetDevice(), writes.size(), writes.data(), 0, nullptr);
     return true;
@@ -2697,7 +2838,7 @@ void VulkanRenderer3D::PrepareBitmapClear()
     }
 }
 
-bool VulkanRenderer3D::SubmitFrame(bool bitmapClear)
+bool VulkanRenderer3D::SubmitFrame(bool bitmapClear, const VulkanRenderer3D& owner)
 {
     MetaUniform meta = {};
     meta.NumPolygons = FramePolygonCount;
@@ -2706,6 +2847,8 @@ bool VulkanRenderer3D::SubmitFrame(bool bitmapClear)
     meta.DispCnt = GPU3D.RenderDispCnt;
     meta.SetupCount = FrameSetupIndexCount;
     meta.HighPrecisionUV = RasterScale > 1 && HighPrecisionTexcoords;
+    meta.UseWBuffer = FrameWBuffer;
+    meta.SSAOStrength = SSAOStrength;
     {
         u32 red = (GPU3D.RenderClearAttr1 << 1) & 0x3E;
         u32 green = (GPU3D.RenderClearAttr1 >> 4) & 0x3E;
@@ -2770,28 +2913,6 @@ bool VulkanRenderer3D::SubmitFrame(bool bitmapClear)
     vkCmdPipelineBarrier(CommandBuffer, VK_PIPELINE_STAGE_HOST_BIT,
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                          0, 1, &hostWriteBarrier, 0, nullptr, 0, nullptr);
-
-    std::vector<TextureResource*> regenerated;
-    for (const Variant& variant : FrameVariants)
-    {
-        auto* texture = variant.Texture;
-        if (!texture || !texture->NeedsMipRegeneration() ||
-            std::find(regenerated.begin(), regenerated.end(), texture) != regenerated.end())
-            continue;
-
-        VkImageMemoryBarrier image{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-        image.image = texture->Image;
-        image.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, texture->MipLevels, 0, 1};
-        image.srcQueueFamilyIndex = image.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        image.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-        image.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        image.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-        image.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-        vkCmdPipelineBarrier(CommandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &image);
-        FinishTextureLevels(CommandBuffer, image, texture->Width, texture->Height, true);
-        regenerated.push_back(texture);
-    }
 
     RecordScratchInitialization();
 
@@ -3018,7 +3139,8 @@ bool VulkanRenderer3D::SubmitFrame(bool bitmapClear)
     vkCmdDispatch(CommandBuffer, Layout.Width / 32, Layout.Height, 1);
     // Enhanced rows can switch to CPU/capture consumers during scanout. Keep
     // their exact native copy ahead of the child even with GPU presentation.
-    const bool readback = EagerReadbackAllowed && RasterScale == 1 && (!NativePresentationEnabled || RequestedScale>1);
+    const bool readback = owner.EagerReadbackAllowed && RasterScale == 1 &&
+        (!owner.NativePresentationEnabled || owner.RequestedScale > 1);
     const VkImageLayout copyLayout = readback ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
                                                : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     RecordColorBarrier(VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -3027,7 +3149,7 @@ bool VulkanRenderer3D::SubmitFrame(bool bitmapClear)
                        readback ? VK_ACCESS_TRANSFER_READ_BIT : VK_ACCESS_SHADER_READ_BIT);
     if (readback)
         RecordColorReadback();
-    const auto finalLayout=NativePresentationEnabled||NativeRasterSampled?VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:copyLayout;
+    const auto finalLayout=owner.NativePresentationEnabled||owner.NativeRasterSampled?VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:copyLayout;
     if(finalLayout!=copyLayout)
         RecordColorBarrier(copyLayout,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT,
             finalLayout,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT);
@@ -3036,14 +3158,9 @@ bool VulkanRenderer3D::SubmitFrame(bool bitmapClear)
     // descriptors and writable buffers are separate, and shared textures stay
     // pinned by this frame's cache usage until both submissions retire. GPU
     // consumers follow on the same queue; CPU readers wait in EnsureReadback.
-    const bool deferWait = NativePresentationEnabled || ScaledRaster;
+    const bool deferWait = owner.NativePresentationEnabled || owner.ScaledRaster;
     if (!SubmitCommands(deferWait))
         return false;
-    for (auto* texture : regenerated)
-    {
-        texture->CustomMipBatch = 0;
-        texture->ContentRevision = Context.NextContentRevision();
-    }
     if (deferWait) ++RasterStats.Deferred;
     ScratchNeedsClear = false;
     XSpansNeedClear = false;
@@ -3068,10 +3185,14 @@ void VulkanRenderer3D::RecordColorBarrier(VkImageLayout oldLayout, VkPipelineSta
     barrier.newLayout = newLayout;
     barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    barrier.image = ColorImage;
     barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    VkImageMemoryBarrier barriers[2]{barrier,barrier};barriers[1].image=CenterImage;
-    vkCmdPipelineBarrier(CommandBuffer, sourceStage, destStage, 0, 0, nullptr, 0, nullptr, Expanded()?2:1, barriers);
+    std::array<VkImageMemoryBarrier, std::tuple_size_v<decltype(Outputs)>> barriers;
+    for (u32 i = 0; i < OutputCount(); ++i)
+    {
+        barriers[i] = barrier;
+        barriers[i].image = Outputs[i].Image;
+    }
+    vkCmdPipelineBarrier(CommandBuffer, sourceStage, destStage, 0, 0, nullptr, 0, nullptr, OutputCount(), barriers.data());
 }
 
 void VulkanRenderer3D::RecordColorReadback()
@@ -3080,7 +3201,7 @@ void VulkanRenderer3D::RecordColorReadback()
     VkBufferImageCopy copy {};
     copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     copy.imageExtent = {NativeWidth*u32(RasterScale),NativeHeight*u32(RasterScale),1};
-    vkCmdCopyImageToBuffer(CommandBuffer, Expanded()?CenterImage:ColorImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+    vkCmdCopyImageToBuffer(CommandBuffer, Outputs[OutputIndex(true, true)].Image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                            Readback.Handle, 1, &copy);
     const VkMemoryBarrier barrier {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
         VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
@@ -3134,6 +3255,7 @@ bool VulkanRenderer3D::WaitForSubmission()
 bool VulkanRenderer3D::WaitForRendering()
 {
     return WaitForSubmission() && WaitForTextureUpload() &&
+        (!NativeLighting || (NativeLighting->WaitForSubmission() && NativeLighting->WaitForTextureUpload())) &&
         (!ScaledRaster || (ScaledRaster->WaitForSubmission() && ScaledRaster->WaitForTextureUpload()));
 }
 
@@ -3194,6 +3316,13 @@ void VulkanRenderer3D::RenderFrame()
 {
     if (!WaitForRendering())
         return;
+    // Keep the last guest image readable across a settings change until
+    // scanout has queued all consumers and the next raster can replace it.
+    if (NativeLighting && NativeLighting->SSAOStrength == 0.0f)
+    {
+        RasterStats = GetRasterFrameStats();
+        NativeLighting.reset();
+    }
     if (TextureUploadFailed) ResetTextureCache();
     auto textureDirty = GPU.VRAMDirty_Texture.DeriveState(GPU.VRAMMap_Texture, GPU);
     auto paletteDirty = GPU.VRAMDirty_TexPal.DeriveState(GPU.VRAMMap_TexPal, GPU);
@@ -3205,12 +3334,13 @@ void VulkanRenderer3D::RenderFrame()
     const auto expectedLayout = NativePresentationEnabled || NativeRasterSampled ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
                                                           : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     const u32 widePolicy = u32(WideMelon::ExtendWindows) | (u32(WideMelon::ExpandNarrowBorders) << 1);
-    const bool sameGuestInputs = FrameValid && NativeReuseValid && GPU3D.RenderFrameIdentical &&
+    auto& native = NativeLighting ? *NativeLighting : *this;
+    const bool sameGuestInputs = native.FrameValid && NativeReuseValid && GPU3D.RenderFrameIdentical &&
         !textureChanged && !paletteChanged && RasterWidePolicy == widePolicy;
-    const bool reuseNative = RequestedScale == 1 && sameGuestInputs && ColorLayout == expectedLayout;
+    const bool reuseNative = RequestedScale == 1 && sameGuestInputs && native.ColorLayout == expectedLayout;
     if (reuseNative)
     {
-        ++RasterStats.Reused;
+        ++native.RasterStats.Reused;
         if(!ScaledRaster)return;
     }
     if (TextureMemory)
@@ -3288,12 +3418,13 @@ void VulkanRenderer3D::RenderFrame()
     // after texture preparation and any pending cache work.
     const bool sameScaledInputs = sameGuestInputs && ScaledRaster && ScaledRaster->FrameValid &&
         ScaledRaster->LastRasterTexturesValid;
-    const bool nativePrepared = !reuseNative && PrepareRasterFrame(*this,masks);
+    const bool nativePrepared = !reuseNative && native.PrepareRasterFrame(*this,masks);
     const bool scaledReadbackReady = sameScaledInputs && ScaledRaster->ReadbackReady;
     const bool scaledPrepared = ScaledRaster && ScaledRaster->PrepareRasterFrame(*this,masks);
     if (TextureMemory) TextureMemory->Decodes.reset();
-    if (nativePrepared) RenderRasterFrame();
-    NativeReuseValid = FrameValid;
+    if (NativeLighting) FrameValid = false;
+    if (nativePrepared) native.RenderRasterFrame(*this);
+    NativeReuseValid = native.FrameValid;
     RasterWidePolicy = widePolicy;
     if (scaledPrepared)
     {
@@ -3305,9 +3436,9 @@ void VulkanRenderer3D::RenderFrame()
             ++ScaledRaster->RasterStats.Reused;
         }
         else
-            ScaledRaster->RenderRasterFrame();
+            ScaledRaster->RenderRasterFrame(*ScaledRaster);
     }
-    if(!masks.Copies.empty()&&FrameValid&&(!ScaledRaster||ScaledRaster->FrameValid)&&!TransitionMaskUsed)
+    if(!masks.Copies.empty()&&native.FrameValid&&(!ScaledRaster||ScaledRaster->FrameValid)&&!TransitionMaskUsed)
     {
         TransitionMaskUsed=true;
         Log(LogLevel::Info,"Vulkan: proved textured widescreen transition active\n");
@@ -3347,6 +3478,14 @@ bool VulkanRenderer3D::PrepareRasterFrame(VulkanRenderer3D& textureSource,const 
                     FrameSetupIndexCount * sizeof(SetupIndices));
         std::memcpy(PolygonBuffer.Mapped, RenderPolygons.data(),
                     FramePolygonCount * sizeof(RenderPolygon));
+        if (SSAO)
+        {
+            auto* planes = reinterpret_cast<SSAODepthPlane*>(
+                static_cast<u8*>(PolygonBuffer.Mapped) + sizeof(RenderPolygons));
+            for (u32 i = 0; i < FramePolygonCount; ++i)
+                planes[i] = FitSSAODepthPlane(*scene.Polygons[i], RasterScale, HiresCoordinates,
+                                              ViewExtent.width, ViewExtent.height);
+        }
     }
 
     return true;
@@ -3360,7 +3499,7 @@ std::optional<VulkanRenderer3D::RasterTextureBinding> VulkanRenderer3D::Reusable
         return std::nullopt;
     if (const auto* texture = variant.Texture)
     {
-        if (!texture->ContentRevision || texture->NeedsMipRegeneration())
+        if (!texture->ContentRevision)
             return std::nullopt;
         return RasterTextureBinding{texture->ContentRevision, variant.Sampler};
     }
@@ -3393,9 +3532,9 @@ void VulkanRenderer3D::RecordRasterTextureBindings()
     LastRasterTexturesValid = true;
 }
 
-void VulkanRenderer3D::RenderRasterFrame()
+void VulkanRenderer3D::RenderRasterFrame(const VulkanRenderer3D& owner)
 {
-    FrameValid = SubmitFrame((GPU3D.RenderDispCnt & (1 << 14)) != 0);
+    FrameValid = SubmitFrame((GPU3D.RenderDispCnt & (1 << 14)) != 0, owner);
     if (FrameValid)
     {
         // Keep this proof with the submitted image across reuse. The next
@@ -3418,13 +3557,14 @@ void VulkanRenderer3D::RenderRasterFrame()
 
 u32* VulkanRenderer3D::GetLine(int line)
 {
-    if (GPU3D.AbortFrame || line < 0 || line >= NativeHeight || RasterScale != 1 || !EnsureReadback())
+    auto& native = NativeRaster();
+    if (GPU3D.AbortFrame || line < 0 || line >= NativeHeight || RasterScale != 1 || !native.EnsureReadback())
     {
         ScrolledLine.fill(0);
         return ScrolledLine.data();
     }
 
-    u32* rawLine = static_cast<u32*>(Readback.Mapped) + line * NativeWidth;
+    u32* rawLine = static_cast<u32*>(native.Readback.Mapped) + line * NativeWidth;
     const u16 xPosition = GPU3D.RenderXPos;
     if (xPosition == 0)
         return rawLine;
@@ -3509,15 +3649,13 @@ void VulkanRenderer3D::DestroyResources()
     DestroyBuffer(XSpanBuffer);
     DestroyBuffer(PolygonBuffer);
     DestroyBuffer(Readback);
-    if (ColorView != VK_NULL_HANDLE)
-        vkDestroyImageView(device, ColorView, nullptr);
-    if (ColorImage != VK_NULL_HANDLE)
-        vkDestroyImage(device, ColorImage, nullptr);
-    if (ColorMemory != VK_NULL_HANDLE)
-        vkFreeMemory(device, ColorMemory, nullptr);
-    if(CenterView)vkDestroyImageView(device,CenterView,nullptr);
-    if(CenterImage)vkDestroyImage(device,CenterImage,nullptr);
-    if(CenterMemory)vkFreeMemory(device,CenterMemory,nullptr);
+    for (auto& output : Outputs)
+    {
+        if (output.View) vkDestroyImageView(device, output.View, nullptr);
+        if (output.Image) vkDestroyImage(device, output.Image, nullptr);
+        if (output.Memory) vkFreeMemory(device, output.Memory, nullptr);
+        output = {};
+    }
     if (Fence != VK_NULL_HANDLE)
         vkDestroyFence(device, Fence, nullptr);
     if (CommandBuffer != VK_NULL_HANDLE)
@@ -3559,9 +3697,6 @@ void VulkanRenderer3D::DestroyResources()
     if (BufferSetLayout != VK_NULL_HANDLE)
         vkDestroyDescriptorSetLayout(device, BufferSetLayout, nullptr);
 
-    ColorImage = VK_NULL_HANDLE;
-    CenterImage=VK_NULL_HANDLE;CenterView=VK_NULL_HANDLE;CenterMemory=VK_NULL_HANDLE;
-    ColorMemory = VK_NULL_HANDLE;
     Fence = VK_NULL_HANDLE;
     CommandBuffer = VK_NULL_HANDLE;
 }

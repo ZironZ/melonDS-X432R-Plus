@@ -79,12 +79,32 @@ WideCaptureHistory::Token FindWideOBJ(const GPU& gpu,const GPU2D& engine,const W
 }
 }
 
-void VulkanWideScene::Reset(bool releasePresentation)
+void VulkanWideScene::MarkScanoutPrefix()
+{
+    SavedPrefix = {WideObservedRows, GPU.VCount, GPU.GPU3D.GetRenderSceneHash()};
+}
+
+void VulkanWideScene::Reset(ResetMode mode)
 {
     WideFrameReady={};
-    WideRows={};
+    // The LCD prefix survives a same-frame load. Keep its latched live 3D
+    // policy only while the matching rows and scene are still available.
+    // Capture slots and whole-frame cover proofs cannot survive a reset.
+    if (mode == ResetMode::Resume && GPU.VCount < 192 && SavedPrefix.Rows &&
+        SavedPrefix.VCount == GPU.VCount && SavedPrefix.Scene == GPU.GPU3D.GetRenderSceneHash())
+    {
+        for (auto& engine : WideRows)
+            for (u32 y = 0; y < engine.size(); ++y)
+                if (y >= SavedPrefix.Rows || (engine[y].Display[3] & WideSceneRow::CaptureMask))
+                    engine[y] = {};
+    }
+    else
+    {
+        WideRows={};
+        SavedPrefix={};
+    }
     WidePresentationFailed=false;
-    if (releasePresentation) WidePresentation.reset();
+    if (mode == ResetMode::Reconfigure) WidePresentation.reset();
     WideCaptureProducts.Reset();WideCapture.reset();WideDrawLine=~0u;
     WideCopiedCaptures.Reset();WideCopiedFrames={};WideCopiedLogged=false;
     WideCoversReady=false;WideCoverLogged=false;WideObservedRows=0;
@@ -211,6 +231,7 @@ void VulkanWideScene::ObserveCopiedTextMemory(u32 engine,u32 line,u64 vramRevisi
 
 void VulkanWideScene::BeginWideFrame()
 {
+    SavedPrefix={};
     WideRows={};WideCopiedFrames={};WideCaptureProducts.BeginFrame();
     WideObservedRows=0;WideCoversReady=false;WideFrameVRAMVersions=WideVRAMVersions;
     WideCoverOBJRows={};WideCoverOBJColumns={};

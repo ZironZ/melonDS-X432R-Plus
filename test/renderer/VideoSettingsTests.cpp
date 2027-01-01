@@ -10,17 +10,20 @@
 #include <QComboBox>
 #include <QDir>
 #include <QGroupBox>
+#include <QLayout>
 #include <QMap>
 #include <QTabWidget>
 #include <QStandardItemModel>
 #include <QStringList>
 #include <QSpinBox>
+#include <QSlider>
 #include <QPushButton>
 
 #include "Config.h"
 #include "EmuInstance.h"
 #include "RendererBackend.h"
 #include "RendererSettings.h"
+#include "TextureAF.h"
 #include "VideoSettingsDialog.h"
 #include "Window.h"
 #include "WideMelon.h"
@@ -206,6 +209,18 @@ bool TestSharedSettingsMigration()
 
     toml::value freshData=toml::table();Config::Table fresh(freshData, "");
     Config::MigrateSharedRendererSettings(fresh);
+    S lighting{};
+    if (!Check(!lighting.SSAO && lighting.EffectiveSSAOStrength() == 0.0f,
+               "SSAO is opt-in")) return false;
+    lighting.SSAO = true;
+    if (!Check(lighting.SSAOStrength == 100 && lighting.EffectiveSSAOStrength() == 0.5f,
+               "100% preserves the earlier 50% shading")) return false;
+    lighting.SSAOStrength = 150;
+    if (!Check(lighting.EffectiveSSAOStrength() == 0.75f,
+               "150% preserves the earlier 75% shading")) return false;
+    lighting.SSAOStrength = 401;
+    if (!Check(lighting.EffectiveSSAOStrength() == 2.0f,
+               "SSAO clamps to four times the default")) return false;
     if (!Check(fresh.GetInt("3D.GL.CutsceneScaler") == S::CutsceneAuto &&
                !fresh.GetBool("3D.GL.CutsceneTextures"),
                "new configurations use Auto for cutscenes and ordinary scaling for 3D surfaces")) return false;
@@ -319,6 +334,41 @@ bool TestSharedScreenControls(MainWindow* window)
     renderer->setCurrentIndex(renderer->findData(renderer3D_Vulkan));
     resolution->setCurrentIndex(1); // 2x: qualified basic Hybrid.
     advanced->setChecked(false);
+    auto* texturePage = dialog.findChild<QWidget*>("videoTexturesPage");
+    auto* ssao = dialog.findChild<QCheckBox*>("cbSSAO");
+    auto* atlas = dialog.findChild<QCheckBox*>("cb3DTexture2DAtlasProtection");
+    auto* filter = dialog.findChild<QComboBox*>("cbx3DTextureAnisotropy");
+    auto* upscale = dialog.findChild<QCheckBox*>("cb3DTextureScaling");
+    if (!Check(texturePage && ssao && atlas && filter && upscale, "3D enhancement controls exist")) return false;
+    tabs->setCurrentWidget(texturePage);
+    auto* lighting = ssao->parentWidget();
+    auto* sections = lighting->parentWidget()->layout();
+    if (!Check(sections && sections->indexOf(lighting) == sections->count() - 1,
+               "Lighting follows all texture controls")) return false;
+    auto* strength = lighting->findChild<QSlider*>("sliderSSAOStrength");
+    if (!Check(strength && !strength->isVisible(), "SSAO strength starts hidden in 3D Lighting")) return false;
+    ssao->click();
+    if (!Check(ssao->isChecked() && !strength->isVisible(), "Basic settings show only the SSAO toggle")) return false;
+    advanced->setChecked(true);
+    if (!Check(strength->isVisible() && lighting->layout()->indexOf(strength->parentWidget()) ==
+               lighting->layout()->indexOf(ssao) + 1, "Advanced settings show strength below the SSAO toggle") ||
+        !capture("textures-vulkan-ssao.png")) return false;
+    advanced->setChecked(false);
+    if (!Check(ssao->isChecked() && !strength->isVisible(), "Hiding strength keeps SSAO enabled")) return false;
+    ssao->click();
+    const int savedAnisotropy = filter->currentIndex();
+    const bool savedUpscale = upscale->isChecked();
+    filter->setCurrentIndex(filter->findData(1));
+    upscale->setChecked(false);
+    if (!Check(atlas->parentWidget()->isHidden(), "hide the entire seams section without texture enhancements") ||
+        !capture("textures-vulkan-basic.png")) return false;
+    filter->setCurrentIndex(filter->findData(4));
+    if (!Check(atlas->isVisible() && atlas->isEnabled(), "filtering alone restores seams options")) return false;
+    filter->setCurrentIndex(filter->findData(1));
+    upscale->setChecked(true);
+    if (!Check(atlas->isVisible() && atlas->isEnabled(), "upscaling alone restores seams options")) return false;
+    filter->setCurrentIndex(savedAnisotropy);
+    upscale->setChecked(savedUpscale);
     tabs->setCurrentWidget(screen);
     enabled->setChecked(true);
     mode->setCurrentIndex(mode->findData(int(S::WholeScene2DScaleMode::FinalNativeUpscale)));
@@ -345,6 +395,27 @@ bool TestSharedScreenControls(MainWindow* window)
     advanced->setChecked(true);
     if (!Check(mode->count()==5, "advanced mode exposes all five shared screen methods")) return false;
     mode->setCurrentIndex(mode->findData(int(S::WholeScene2DScaleMode::ConservativeHybridUpscale)));
+    auto* movie = dialog.findChild<QComboBox*>("cbxCutsceneScaler");
+    auto* diagnostics = dialog.findChild<QGroupBox*>("groupRendererExperiments");
+    auto* half = dialog.findChild<QCheckBox*>("cbCNNHalf");
+    auto* vectors = dialog.findChild<QCheckBox*>("cbCuNNyVectors");
+    if (!Check(movie && diagnostics && half && vectors && affine->isVisible() && movie->isVisible(),
+               "advanced Hybrid shows sprite and cutscene sections")) return false;
+    resolution->setCurrentIndex(0);
+    if (!Check(affine->isHidden() && movie->parentWidget()->isHidden(), "native Vulkan hides inactive sections")) return false;
+    resolution->setCurrentIndex(1);
+    enabled->setChecked(false);
+    if (!Check(affine->isHidden() && movie->parentWidget()->isHidden(), "screen scaling off hides both sections") ||
+        !capture("screen-vulkan-disabled.png")) return false;
+    tabs->setCurrentWidget(experiments);
+    auto* experimental = qobject_cast<QGroupBox*>(half->parentWidget());
+    if (!Check(experimental && experimental->isVisible() && experimental == vectors->parentWidget() &&
+               diagnostics->isHidden(), "FP16 controls share a separate box and empty diagnostics stay hidden") ||
+        !capture("screen-vulkan-no-diagnostics.png")) return false;
+    enabled->setChecked(true);
+    if (!Check(diagnostics->isVisible(), "diagnostics return with screen upscaling")) return false;
+    tabs->setCurrentWidget(screen);
+    if (!Check(affine->isVisible() && movie->isVisible(), "Hybrid sections return with screen upscaling")) return false;
     if (!CheckHelpWrapping(dialog)) return false;
     const int previousPolicy = slowdown->currentIndex();
     for (int i=0;i<slowdown->count();++i)
@@ -468,6 +539,8 @@ bool TestSharedScreenControls(MainWindow* window)
     auto* captureWriter=dialog.findChild<QCheckBox*>("cbVulkanHighResolutionCapture");
     captureWriter->setChecked(true);
     highres->setChecked(false);
+    if (!Check(highres->isVisible() && !alpha->isVisible() && !sampling->isVisible(),
+               "keep the sprite switch and hide unavailable sampling options")) return false;
     if(!Check(capturedUI&&capturedUI->isEnabled()&&!capturedUI->toolTip().isEmpty(),"capture enhancement is independent of affine reconstruction"))return false;
     captureWriter->setChecked(false);
     if(!Check(!capturedUI->isEnabled(),"capture enhancement needs a high-resolution capture producer"))return false;
@@ -562,6 +635,7 @@ bool TestSharedScreenControls(MainWindow* window)
     if (!Check(native3D->isEnabled() && !native3D->toolTip().isEmpty(),
         "completed-screen modes expose the real native-3D producer choice")) return false;
     native3D->setChecked(true);
+    if (!Check(ssao->isEnabled(), "Postprocessing can shade a native-resolution 3D input")) return false;
     if(!Check(cfg.GetBool("3D.GL.WholeScene2DScaleFinalUpscaleRender3DNative")&&
         enabled->isChecked()&&mode->currentData().toInt()==2&&
         !downsample->isEnabled()&&!coverage->isEnabled()&&!split->isEnabled()&&!sharpen->isEnabled(),
@@ -625,9 +699,12 @@ bool TestSharedScreenControls(MainWindow* window)
     advanced->setChecked(false);
     if (!CheckHelpWrapping(dialog)) return false;
     if (!Check(!highCapture->isVisible() && vulkanGroup->isHidden(), "basic Vulkan settings hide the experiments group")) return false;
+    auto* splitting = dialog.findChild<QCheckBox*>("cbBetterPolygons");
     renderer->setCurrentIndex(renderer->findData(renderer3D_Software));
+    if (!Check(splitting && splitting->isHidden(), "Software hides improved polygon splitting")) return false;
     renderer->setCurrentIndex(renderer->findData(renderer3D_Vulkan));
     advanced->setChecked(true);
+    if (!Check(splitting->isHidden(), "Vulkan hides improved polygon splitting")) return false;
     tabs->setCurrentWidget(experiments);
     if (!Check(highCapture->isVisible(), "switching back restores the capture option")) return false;
     if (!capture("screen-vulkan-options.png")) return false;
@@ -638,9 +715,13 @@ bool TestSharedScreenControls(MainWindow* window)
         const int compute=renderer->findData(renderer3D_OpenGLCompute);
         if (compute>=0 && window->supportsComputeShaders()) {
             renderer->setCurrentIndex(compute);
+            if (!Check(splitting->isHidden(), "Compute hides improved polygon splitting")) return false;
             if (!Check(!readable->isEnabled(),"Compute shares the readable-cache restriction")) return false;
         }
         renderer->setCurrentIndex(gl);
+        tabs->setCurrentWidget(dialog.findChild<QWidget*>("videoCompatibilityPage"));
+        if (!Check(splitting->isVisible() && splitting->isEnabled(),
+                   "Classic exposes improved polygon splitting in Compatibility")) return false;
         if (!Check(readable->isEnabled(),"Classic OpenGL owns the readable-cache diagnostic")) return false;
         tabs->setCurrentWidget(screen);
         if (!Check(vulkanGroup->isHidden() && enabled->isChecked() &&
@@ -649,7 +730,10 @@ bool TestSharedScreenControls(MainWindow* window)
         algorithm->setCurrentIndex(algorithm->findData(int(S::GLScaleAlgorithm::XBRZ)));
         mode->setCurrentIndex(mode->findData(int(S::WholeScene2DScaleMode::ConservativeHybridUpscale)));
         enabled->setChecked(false);
+        if (!Check(!diagnostics->isHidden() && affine->isHidden() && movie->parentWidget()->isHidden(),
+                   "Classic retains its texture cache diagnostic without screen upscaling")) return false;
         renderer->setCurrentIndex(renderer->findData(renderer3D_Vulkan));
+        if (!Check(splitting->isHidden(), "Leaving Classic hides improved polygon splitting")) return false;
         if (!Check(!enabled->isChecked() && mode->currentData().toInt() == int(S::WholeScene2DScaleMode::ConservativeHybridUpscale),
                    "OpenGL disable carries over to Vulkan and retains Hybrid")) return false;
         enabled->setChecked(true);
@@ -772,6 +856,7 @@ bool TestVulkanRecommendedSettings(MainWindow* window)
     for (auto method : {Config::DisplayAutomatic, Config::DisplayOpenGL, Config::DisplayQt}){
         cfg.SetInt("3D.Renderer",renderer3D_Vulkan);cfg.SetInt("Screen.DisplayMethod", method);
         cfg.SetInt("3D.GL.ScaleFactor",3);cfg.SetInt("3D.GL.TextureAnisotropy",1);
+        cfg.SetInt("3D.SSAOStrengthPercent", 84);
         cfg.SetBool("3D.GL.WholeScene2DScale",false);
         cfg.SetInt("3D.GL.WholeScene2DScaleMode",int(S::WholeScene2DScaleMode::HighResCompositor));
         cfg.SetInt("3D.GL.WholeScene2DScaleAlgorithm",int(S::GLScaleAlgorithm::CuNNy4x32));
@@ -783,6 +868,9 @@ bool TestVulkanRecommendedSettings(MainWindow* window)
         auto* preset=dialog.findChild<QPushButton*>("btnRecommendedDefaults");
         if(!Check(preset&&preset->isEnabled(),"Vulkan recommended settings must be available"))return false;
         preset->click();QApplication::processEvents();
+        if (!Check(cfg.GetInt("3D.SSAOStrengthPercent") == 100 &&
+                   dialog.findChild<QSlider*>("sliderSSAOStrength")->value() == 100,
+                   "Recommended restores 100% SSAO strength")) return false;
         if(!Check(cfg.GetInt("3D.Renderer")==renderer3D_Vulkan&&cfg.GetInt("Screen.DisplayMethod")==method&&
             cfg.GetInt("3D.GL.ScaleFactor")==4&&cfg.GetInt("3D.GL.TextureAnisotropy")==4&&
             !cfg.GetBool("3D.GL.TextureScaling")&&cfg.GetInt("3D.GL.TextureScalingAlgorithm")==int(S::GLScaleAlgorithm::NNEDI3)&&
@@ -887,7 +975,14 @@ static bool TestCutsceneComputeOptions(MainWindow* window)
         renderer->setCurrentIndex(renderer->findData(backend));
         textures->setChecked(true);
         movie->setCurrentIndex(movie->findData(0));
+        auto* half = dialog.findChild<QCheckBox*>("cbCNNHalf");
+        auto* vectors = dialog.findChild<QCheckBox*>("cbCuNNyVectors");
+        if (!half || !vectors) return false;
+        half->setChecked(true);
+        vectors->setChecked(true);
         preset->click();
+        if (!Check(!half->isChecked() && !cfg.GetBool("3D.GL.CNNHalf") && !vectors->isChecked() &&
+                   !vectors->isEnabled() && !cfg.GetBool("3D.GL.CuNNyVectors"), "Recommended restores FP32")) return false;
         return Check(movie->currentData().toInt() == Settings::CutsceneAuto &&
                      cfg.GetInt(key) == Settings::CutsceneAuto &&
                      textures->isEnabledTo(movie->parentWidget()) && !textures->isChecked() &&
@@ -904,8 +999,55 @@ static bool TestCutsceneComputeOptions(MainWindow* window)
     return ok;
 }
 
+static bool TestAFPolicy()
+{
+    using namespace melonDS::TextureAF;
+    Filter filter;
+    if (!Check(filter.Implementation == Mode::Automatic, "automatic AF default")) return false;
+    Output out{};
+    if (!Check(Evaluate(out)==Result::Inconclusive,"empty AF readback")) return false;
+    for (int i=0; i<Width*Height; ++i)
+    {
+        const int group=(i%Width)/8;
+        auto& pixel=out[i];
+        pixel={0,128,32,255};
+        if (i>=Width*Height/2) pixel[2]=224;
+        // Deliberately model the directional probes as plain trilinear.
+        if (group==2 || group==3 || group>=6) pixel[0]=96;
+    }
+    if (!Check(Evaluate(out)==Result::Passed,"soft directional filtering is allowed")) return false;
+    auto swapped=out;
+    for(auto& p:swapped) p[2]=p[2]==32 ? 224 : 32;
+    if (!Check(Evaluate(swapped)==Result::WrongLayer,"detect wrong texture array layer")) return false;
+    for(int i=0; i<Width*Height; ++i)
+    {
+        const int group=(i%Width)/8;
+        out[i][0]=(group==0 || group==2) ? 0 : 96;
+    }
+    if (!Check(Evaluate(out)==Result::WrongGradient,"detect implicit gradients in explicit lookup")) return false;
+    int calls=0;
+    auto probe=[&] { ++calls; return Evaluate(out); };
+    filter.Anisotropy=8;
+    if(!Check(Select(filter,16,"test-failure",probe)==8 &&
+              Select(filter,16,"test-failure",probe)==8 && calls==1,
+              "cache the failed AF test")) return false;
+    filter.Implementation=Mode::Hardware;
+    if(!Check(!Select(filter,16,"test-failure",probe),"hardware overrides a cached failure")) return false;
+    filter.Implementation=Mode::Manual;
+    if(!Check(Select(filter,1,"test-manual",probe)==8,"manual without driver support")) return false;
+    filter.Implementation=Mode::Automatic;
+    if(!Check(!Select(filter,1,"test-unsupported",probe),"unsupported driver keeps trilinear")) return false;
+    filter.Anisotropy=Filter::Trilinear;
+    if(!Check(!Select(filter,16,"test-trilinear",probe) && calls==1,"skip AF probe when inactive")) return false;
+    filter.Anisotropy=8;
+    out={};
+    return Check(!Select(filter,16,"test-inconclusive",probe) && calls==2,
+                 "inconclusive readback keeps driver AF");
+}
+
 int RunVideoSettingsTests(MainWindow* window)
 {
+    if (!TestAFPolicy()) return 1;
     if (!TestSharedSettingsMigration()) return 1;
 #ifdef VULKANRENDERER_ENABLED
     if (!TestVulkanBackendSelection()) return 1;
@@ -921,6 +1063,7 @@ int RunVideoSettingsTests(MainWindow* window)
     auto& cfg = window->getEmuInstance()->getGlobalConfig();
     const int originalMethod = cfg.GetInt("Screen.DisplayMethod");
     const bool originalSmart2D=cfg.GetBool("3D.GL.TextureFilterSmart2D");
+    const int originalAF=cfg.GetInt("3D.GL.AFImplementation");
     const bool originalLegacyAlpha=cfg.GetBool("3D.GL.TextureScalingLegacyAlphaHandling");
     const bool originalChangePolicy=cfg.GetBool("3D.GL.TextureScalingFrequentChangePolicy");
     const bool originalScreenFilter=window->getWindowConfig().GetBool("ScreenFilter");
@@ -970,12 +1113,36 @@ int RunVideoSettingsTests(MainWindow* window)
         return 1;
     if (!Check(!capture->isEnabled(), "scaled capture is inactive at native resolution"))
         return 1;
+    auto* ssao = dialog.findChild<QCheckBox*>("cbSSAO");
+    auto* strength = dialog.findChild<QSlider*>("sliderSSAOStrength");
+    if (!Check(strength && strength->value() == 100 && strength->minimum() == 0 &&
+               strength->maximum() == 400 && !strength->isVisible() && cfg.GetInt("3D.SSAOStrengthPercent") == 100,
+               "SSAO strength defaults to 100% and stays hidden while unavailable")) return 1;
+    if (!Check(ssao && !ssao->isChecked() && ssao->isEnabled() && !cfg.GetBool("3D.SSAO"),
+               "SSAO defaults off and is available at native resolution")) return 1;
     auto* textureFilter=dialog.findChild<QComboBox*>("cbx3DTextureAnisotropy");
     if(!Check(textureFilter&&textureFilter->isEnabled()&&!textures->isEnabled(),
         "native Vulkan enables texture filtering independently of texture upscaling"))return 1;
     auto* changePolicy=dialog.findChild<QCheckBox*>("cb3DTextureScalingFrequentChangePolicy");
     if(!Check(changePolicy&&!changePolicy->isEnabled(),"native resolution leaves texture churn inactive"))return 1;
     resolution->setCurrentIndex(resolution->findData(2));textures->setChecked(true);
+    const int trilinear=textureFilter->findData(melonDS::RendererSettings::TextureFilterSettings::Trilinear);
+    auto* mipDepth=dialog.findChild<QComboBox*>("cbx3DTextureFilterMipDepth");
+    if(!Check(trilinear>=0 && mipDepth,"trilinear option and mip selector present"))return 1;
+    textureFilter->setCurrentIndex(trilinear);
+    if(!Check(cfg.GetInt("3D.GL.TextureAnisotropy")==0 && mipDepth->isEnabled(),
+        "trilinear saves independently of off and enables mip controls"))return 1;
+    auto* implementation=dialog.findChild<QComboBox*>("cbxAFImplementation");
+    if(!Check(implementation && implementation->count()==3 && !implementation->isEnabled(),
+        "trilinear leaves the AF implementation inactive"))return 1;
+    textureFilter->setCurrentIndex(textureFilter->findData(8));
+    if(!Check(implementation->isEnabled(),"AF enables the implementation selector"))return 1;
+    for(int mode : {1,2,0})
+    {
+        implementation->setCurrentIndex(mode);
+        if(!Check(cfg.GetInt("3D.GL.AFImplementation")==mode && cfg.GetInt("3D.GL.TextureAnisotropy")==8,
+            "implementation and anisotropy level are independent"))return 1;
+    }
     textureFilter->setCurrentIndex(textureFilter->findData(1));
     if(!Check(changePolicy->isEnabled(),"qualified unfiltered Vulkan texture churn is shared"))return 1;
     changePolicy->setChecked(true);
@@ -1063,7 +1230,8 @@ int RunVideoSettingsTests(MainWindow* window)
     if(!Check(!textureAlgorithm->isEnabled()&&textureAlgorithm->count()==6,"all texture models are visible and require texture enhancement"))return 1;
     if(!Check(!textureAlpha->isEnabled()&&textureAlpha->count()==4,"independent supported alpha choices are visible"))return 1;
     textures->setChecked(true);
-    auto* thoroughPadding=dialog.findChild<QCheckBox*>("cb3DTextureScalingQualityAlphaHandling");
+    if(!Check(!dialog.findChild<QCheckBox*>("cb3DTextureScalingQualityAlphaHandling"),
+              "redundant transparent-edge padding option is absent"))return 1;
     auto* legacyAlpha=dialog.findChild<QCheckBox*>("cb3DTextureScalingLegacyAlphaHandling");
     auto* alphaMips=dialog.findChild<QCheckBox*>("cb3DTextureFilterMipmapAlphaHandling");
     auto* sourceMips=dialog.findChild<QCheckBox*>("cb3DTextureScalingSourceMips");
@@ -1071,8 +1239,6 @@ int RunVideoSettingsTests(MainWindow* window)
     const bool savedAlphaMips=alphaMips->isChecked(),savedSourceMips=sourceMips->isChecked();
     alphaMips->setChecked(false);sourceMips->setChecked(false);textureAlpha->setCurrentIndex(0);
     textureAlgorithm->setCurrentIndex(textureAlgorithm->findData(int(melonDS::RendererSettings::GLScaleAlgorithm::Spline36)));
-    if(!Check(thoroughPadding && !thoroughPadding->isEnabled() && !thoroughPadding->toolTip().isEmpty(),
-              "identical padding passes have a disabled, explained control"))return 1;
     if(!Check(legacyAlpha->isEnabled(),"qualified Vulkan legacy alpha is available"))return 1;
     legacyAlpha->setChecked(true);
     if(!Check(cfg.GetBool("3D.GL.TextureScalingLegacyAlphaHandling"),"shared legacy alpha preference round trip"))return 1;
@@ -1139,8 +1305,69 @@ int RunVideoSettingsTests(MainWindow* window)
     auto* group=dialog.findChild<QGroupBox*>("groupVulkanScene");
     if(!Check(tabs&&advanced&&texturesPage&&scenePage&&experiments&&group&&experiments->isAncestorOf(group)&&
         group->isAncestorOf(capture)&&group->title()=="Vulkan",
-        "both Vulkan options live in the Vulkan experiments group"))return 1;
-    advanced->setChecked(true);tabs->setCurrentWidget(texturesPage);
+        "Vulkan options live in the Vulkan experiments group"))return 1;
+    advanced->setChecked(true);
+    tabs->setCurrentWidget(experiments);
+    auto* half = experiments->findChild<QCheckBox*>("cbCNNHalf");
+    if (!Check(half && !group->isAncestorOf(half) && half->isVisible() && half->isEnabled() &&
+               !half->isChecked() && !cfg.GetBool("3D.GL.CNNHalf"),
+               "shared FP16 defaults off and is accessible under Vulkan")) return 1;
+    auto* vectors = experiments->findChild<QCheckBox*>("cbCuNNyVectors");
+    if (!Check(vectors && vectors->isVisible() && !vectors->isEnabled() && !vectors->isChecked() &&
+               !cfg.GetBool("3D.GL.CuNNyVectors"), "CuNNy vectors default off and require FP16")) return 1;
+    half->click();
+    if (!Check(cfg.GetBool("3D.GL.CNNHalf") && vectors->isEnabled() && !vectors->isChecked(),
+               "Vulkan enables shared FP16 with original matrix products")) return 1;
+    vectors->click();
+    if (!Check(cfg.GetBool("3D.GL.CuNNyVectors"), "Vulkan opts into CuNNy vectors")) return 1;
+    if (!Check(texturesPage->isAncestorOf(ssao) && ssao->isEnabled(), "SSAO available on the 3D tab")) return 1;
+    auto* wideMethod = dialog.findChild<QComboBox*>("widescreenMethod");
+    if (!Check(wideMethod != nullptr, "widescreen method available")) return 1;
+    const int originalWideMethod = wideMethod->currentIndex();
+    wideMethod->setCurrentIndex(wideMethod->findData(WideMelon::Renderer));
+    if (!Check(ssao->isEnabled(), "SSAO available with Expanded view")) return 1;
+    tabs->setCurrentWidget(texturesPage);
+    ssao->click();
+    if (!Check(cfg.GetBool("3D.SSAO") && ssao->parentWidget()->isAncestorOf(strength) && strength->isVisible(),
+               "Vulkan exposes SSAO strength under the 3D Lighting toggle")) return 1;
+    tabs->setCurrentWidget(experiments);
+    strength->setValue(400);
+    if (!Check(cfg.GetInt("3D.SSAOStrengthPercent") == 400, "SSAO strength allows four times the default shading")) return 1;
+#ifdef OGLRENDERER_ENABLED
+    for (int backend : {renderer3D_OpenGL, renderer3D_OpenGLCompute})
+    {
+        const int index = renderer->findData(backend);
+        if (index < 0 || !renderer->model()->flags(renderer->model()->index(index, 0)).testFlag(Qt::ItemIsEnabled))
+            continue;
+        renderer->setCurrentIndex(index);
+        if (!Check(half->isVisible() && half->isEnabled() && half->isChecked() && group->isHidden(),
+                   "OpenGL inherits FP16 outside the Vulkan group")) return 1;
+        if (!Check(ssao->isEnabled() && ssao->isChecked() && strength->isVisibleTo(texturesPage) && strength->value() == 400,
+                   "OpenGL inherits the shared SSAO choice and strength")) return 1;
+        half->click();
+        if (!Check(!cfg.GetBool("3D.GL.CNNHalf") && !vectors->isEnabled(), "OpenGL disables shared FP16")) return 1;
+        half->click();
+        if (!Check(vectors->isVisible() && vectors->isEnabled() && vectors->isChecked(),
+                   "OpenGL remembers the shared CuNNy vector preference")) return 1;
+    }
+    renderer->setCurrentIndex(vulkan);
+    if (!Check(half->isChecked() && cfg.GetBool("3D.GL.CNNHalf"), "OpenGL FP16 choice reaches Vulkan")) return 1;
+#endif
+    wideMethod->setCurrentIndex(originalWideMethod);
+    tabs->setCurrentWidget(texturesPage);
+    ssao->click();
+    if (!Check(!cfg.GetBool("3D.SSAO") && !strength->isVisible() && cfg.GetInt("3D.SSAOStrengthPercent") == 400,
+               "Disabling SSAO hides the slider and retains its value")) return 1;
+    tabs->setCurrentWidget(experiments);
+    auto* profiling = group->findChild<QCheckBox*>("cbGPUProfiling");
+    if (!Check(profiling && profiling->isVisible(), "advanced Vulkan control is accessible")) return 1;
+    if (!Check(!profiling->isChecked() && !cfg.GetBool("3D.Vulkan.GPUProfiling"),
+               "Vulkan profiling defaults to off")) return 1;
+    profiling->click();
+    if (!Check(cfg.GetBool("3D.Vulkan.GPUProfiling"), "profiling can be enabled")) return 1;
+    profiling->click();
+    if (!Check(!cfg.GetBool("3D.Vulkan.GPUProfiling"), "profiling can be disabled")) return 1;
+    tabs->setCurrentWidget(texturesPage);
     auto* hires=dialog.findChild<QCheckBox*>("cbxComputeHiResCoords");
     auto* precision=dialog.findChild<QCheckBox*>("cb3DHighPrecisionTextureCoordinates");
     if(!Check(hires&&hires->isEnabled()&&precision&&precision->isVisible()&&precision->isEnabled(),
@@ -1202,8 +1429,13 @@ int RunVideoSettingsTests(MainWindow* window)
                "software rendering hides Vulkan controls"))
         return 1;
     display->setCurrentIndex(Config::DisplayOpenGL);
+    dialog.findChild<QComboBox*>("cbxAFImplementation")->setCurrentIndex((originalAF+1)%3);
     const int beforeCancel = recreates;
     dialog.reject();
+    if (!Check(!cfg.GetBool("3D.GL.CNNHalf") && !cfg.GetBool("3D.GL.CuNNyVectors"),
+               "Cancel restores shared FP16 and CuNNy vectors")) return 1;
+    if (!Check(cfg.GetInt("3D.SSAOStrengthPercent") == 100, "Cancel restores SSAO strength")) return 1;
+    if(!Check(cfg.GetInt("3D.GL.AFImplementation")==originalAF,"Cancel restores AF implementation"))return 1;
     if(!Check(window->getWindowConfig().GetBool("ScreenFilter")==originalScreenFilter,
         "Cancel restores screen filtering after native-presenter edits"))return 1;
     if(!Check(cfg.GetBool("3D.GL.TextureScalingLegacyAlphaHandling")==originalLegacyAlpha,"Cancel restores shared legacy alpha preference"))return 1;

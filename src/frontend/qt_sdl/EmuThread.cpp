@@ -579,6 +579,7 @@ void EmuThread::run()
 
 
             // emulate
+            emuInstance->audioAdjustRate(emuStatus == emuStatus_Running && !fastforward && !slowmo);
             const u64 frameWorkStart = SDL_GetPerformanceCounter();
             const u64 runFrameStart = frameWorkStart;
             u32 nlines;
@@ -1249,7 +1250,8 @@ void EmuThread::updateRenderer()
     auto nds = emuInstance->nds;
 
     if (videoRenderer != lastVideoRenderer)
-        nds->SetRenderer(RendererBackend::Create(*nds, videoRenderer, cfg.GetBool("3D.GL.WholeScene2DScale")));
+        nds->SetRenderer(RendererBackend::Create(*nds, videoRenderer, cfg.GetBool("3D.GL.WholeScene2DScale"),
+            cfg.GetBool("3D.GL.CNNHalf"), cfg.GetBool("3D.GL.CuNNyVectors")));
     lastVideoRenderer = videoRenderer;
 
     auto readScaleAlgorithm = [&cfg](const char* algorithmKey, bool allowXBRZ)
@@ -1300,6 +1302,7 @@ void EmuThread::updateRenderer()
         .ReadableTextureCache = cfg.GetBool("3D.GL.ReadableTextureCache"),
         .TextureFilter = {
             .Anisotropy = cfg.GetInt("3D.GL.TextureAnisotropy"),
+            .Implementation = static_cast<melonDS::RendererSettings::TextureFilterSettings::AFMode>(cfg.GetInt("3D.GL.AFImplementation")),
             .BinaryAlphaHandling = cfg.GetBool("3D.GL.TextureFilterBinaryAlphaHandling"),
             .TopologyAwareMipHandling = cfg.GetBool("3D.GL.TextureFilterMipmapPremultipliedAlphaHandling"),
             .MipmapSubrectHandling = cfg.GetBool("3D.GL.TextureFilterMipmapSubrectHandling"),
@@ -1330,6 +1333,9 @@ void EmuThread::updateRenderer()
         .MSAA = cfg.GetBool("3D.GL.MSAA"),
         .BetterPolygons = cfg.GetBool("3D.GL.BetterPolygons"),
         .VulkanHighResolutionCapture = cfg.GetBool("3D.Vulkan.HighResolutionCapture"),
+        .SSAO = cfg.GetBool("3D.SSAO"),
+        .SSAOStrength = cfg.GetInt("3D.SSAOStrengthPercent"),
+        .VulkanGPUProfiling = cfg.GetBool("3D.Vulkan.GPUProfiling"),
     };
     settings.VulkanSceneMode = RendererSettings::GetVulkanSceneMode(int(settings.WholeScene2D.Mode));
     settings.VulkanFinalNativeUpscale = settings.WholeScene2D.Enabled;

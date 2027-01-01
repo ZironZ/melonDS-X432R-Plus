@@ -104,7 +104,7 @@ struct NDSArgs
     /// Ignored in builds that don't have the JIT included.
     std::optional<JITArgs> JIT = JITArgs();
 
-    AudioBitDepth BitDepth = AudioBitDepth::Auto;
+    AudioBitDepth BitDepth = DefaultAudioBitDepth;
     AudioInterpolation Interpolation = AudioInterpolation::None;
     double OutputSampleRate = 48000.f;
 

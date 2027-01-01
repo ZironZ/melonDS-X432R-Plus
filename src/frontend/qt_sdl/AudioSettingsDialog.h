@@ -68,6 +68,7 @@ private slots:
     void on_cbBitDepth_currentIndexChanged(int idx);
     void on_slVolume_valueChanged(int val);
     void on_chkSyncDSiVolume_clicked(bool checked);
+    void on_chkDynamicRateControl_clicked(bool checked);
     void on_cbSpeedUpTimeStretch_clicked(bool checked);
     void on_cbSpeedUpLowPass_clicked(bool checked);
     void on_spinSpeedUpLowPass_valueChanged(int val);
@@ -83,6 +84,7 @@ private:
     int oldBitDepth;
     int oldVolume;
     bool oldDSiSync;
+    bool oldDynamicRateControl;
     bool oldTimeStretch;
     bool oldLowPassEnable;
     int oldLowPass;

@@ -40,7 +40,7 @@ enum
 namespace RendererBackend
 {
 
-std::unique_ptr<melonDS::Renderer> Create(melonDS::NDS& nds, int renderer, bool enhancedCompositor = true);
+std::unique_ptr<melonDS::Renderer> Create(melonDS::NDS& nds, int renderer, bool enhancedCompositor = true, bool cnnHalf = false, bool cuNNyVectors = false);
 // Resolve a saved preference for this session without rewriting it.
 int AvailableRenderer(int renderer);
 bool VulkanAvailable();

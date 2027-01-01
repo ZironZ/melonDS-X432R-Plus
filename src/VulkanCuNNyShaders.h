@@ -8,5 +8,5 @@
 
 namespace melonDS::VulkanCuNNyShaders
 {
-std::string Pass(u32 pass, u32 scale, u32 width = 256, u32 height = 192, bool artwork = false, bool nativeLayerAlpha = false);
+std::string Pass(u32 pass, u32 scale, u32 width = 256, u32 height = 192, bool artwork = false, bool nativeLayerAlpha = false, bool fp16 = false, bool expandVectors = false);
 }

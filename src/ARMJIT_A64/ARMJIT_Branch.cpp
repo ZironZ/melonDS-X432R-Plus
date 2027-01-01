@@ -171,7 +171,9 @@ void* Compiler::Gen_JumpTo9(int kind)
     AlignCode16();
     void* res = GetRXPtr();
 
+    // RegionCodeCycles = MemTimings[addr >> 12][0] (four bytes per page).
     LSR(W1, W0, 12);
+    LSL(W1, W1, 2);
     ADDI2R(W1, W1, offsetof(ARMv5, MemTimings), W2);
     LDRB(W1, RCPU, W1);
 
@@ -179,11 +181,25 @@ void* Compiler::Gen_JumpTo9(int kind)
 
     STR(INDEX_UNSIGNED, W1, RCPU, offsetof(ARMv5, RegionCodeCycles));
 
-    CMP(W1, 0xFF);
-    MOVI2R(W3, kCodeCacheTiming);
-    CSEL(W1, W3, W1, CC_EQ);
-    CMP(W0, W2);
-    CSINC(W1, W1, WZR, CC_HS);
+    // Match ARMv5::CodeRead32 for each word in the pipeline refill. W1
+    // retains the target page timing even when the second fetch crosses it.
+    auto chargeFetch = [this](bool first)
+    {
+        MOVI2R(W3, kCodeCacheTiming);
+        if (!first)
+        {
+            // A sequential cached fetch costs one cycle within a 32-byte line.
+            TSTI2R(W0, 0x1F);
+            CSINC(W3, W3, WZR, CC_EQ);
+        }
+        CMP(W1, 0xFF);
+        CSEL(W3, W3, W1, CC_EQ);
+        CMP(W0, W2);
+        CSINC(W3, W3, WZR, CC_HS); // ITCM always costs one cycle.
+        ADD(RCycles, RCycles, W3);
+    };
+
+    chargeFetch(true);
 
     FixupBranch switchToThumb;
     if (kind == 0)
@@ -199,8 +215,7 @@ void* Compiler::Gen_JumpTo9(int kind)
         ADD(W0, W0, 4);
         STR(INDEX_UNSIGNED, W0, RCPU, offsetof(ARMv5, R[15]));
 
-        ADD(W1, W1, W1);
-        ADD(RCycles, RCycles, W1);
+        chargeFetch(false);
         RET();
     }
 
@@ -214,13 +229,14 @@ void* Compiler::Gen_JumpTo9(int kind)
         }
 
         ANDI2R(W0, W0, ~1);
+        // Two Thumb instructions fit in one word only at a word-aligned target.
+        TSTI2R(W0, 2);
         ADD(W0, W0, 2);
         STR(INDEX_UNSIGNED, W0, RCPU, offsetof(ARMv5, R[15]));
 
-        ADD(W2, W1, W1);
-        TSTI2R(W0, 0x2);
-        CSEL(W1, W1, W2, CC_EQ);
-        ADD(RCycles, RCycles, W1);
+        FixupBranch singleFetch = B(CC_EQ);
+        chargeFetch(false);
+        SetJumpTarget(singleFetch);
         RET();
     }
 
@@ -245,8 +261,9 @@ void* Compiler::Gen_JumpTo7(int kind)
     
     if (kind == 0 || kind == 1)
     {
-        UBFX(W2, W3, 0, 8);
-        UBFX(W3, W3, 8, 8);
+        // ARM fetches use the 32-bit nonsequential and sequential timings.
+        UBFX(W2, W3, 16, 8);
+        UBFX(W3, W3, 24, 8);
         ADD(W2, W3, W2);
         ADD(RCycles, RCycles, W2);
 
@@ -269,8 +286,9 @@ void* Compiler::Gen_JumpTo7(int kind)
             ORRI2R(RCPSR, RCPSR, 0x20);
         }
 
-        UBFX(W2, W3, 16, 8);
-        UBFX(W3, W3, 24, 8);
+        // Thumb fetches use the 16-bit timings.
+        UBFX(W2, W3, 0, 8);
+        UBFX(W3, W3, 8, 8);
         ADD(W2, W3, W2);
         ADD(RCycles, RCycles, W2);
 

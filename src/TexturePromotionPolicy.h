@@ -12,6 +12,13 @@ constexpr u32 MinimumUses = 2;
 constexpr u64 StableFrames = 8;
 constexpr u32 Budget = 1;
 
+// Transient workspace pressure can recover. Cap the retry interval at
+// 64 frames while other textures continue spending the normal budget.
+constexpr u64 RetryDelay(u32 failures)
+{
+    return 1ull << (failures < 6 ? failures : 6);
+}
+
 constexpr bool Ready(u32 uses, u64 firstSeen, u64 frame)
 {
     return uses >= MinimumUses && frame >= firstSeen && frame - firstSeen >= StableFrames;

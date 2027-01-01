@@ -18,14 +18,21 @@ POLICY_TEST(LocalizedTextUnderlayMustBeBehindEverySprite)
     CHECK_EQ(FindLocalizedTextUnderlay(0,0xff),4u);
 }
 
-POLICY_TEST(AffineTextUnderlayRequiresOneBackmostTextLayer)
+POLICY_TEST(AffineTextStackPreservesLowerOperands)
 {
-    CHECK_EQ(FindAffineTextUnderlay(0b1100,0b0100,0b00110000,3),2u);
-    CHECK_EQ(FindAffineTextUnderlay(0b1101,0b0101,0b00110011,3),4u);
-    CHECK_EQ(FindAffineTextUnderlay(0b1100,0b0000,0b00110000,3),4u);
-    CHECK_EQ(FindAffineTextUnderlay(0b1100,0b0100,0b00100000,3),4u);
-    CHECK_EQ(FindAffineTextUnderlay(0b1000,0b0100,0b00110000,3),4u);
-    CHECK_EQ(FindAffineTextUnderlay(0b1100,0b0100,0b00110000,4),4u);
+    CHECK_EQ(PlanAffineTextStack(12,4,0x30,3,15).Opaque,2u);
+    CHECK_EQ(PlanAffineTextStack(12,4,0x20,3,4).Opaque,2u); // OBJ wins a tie
+    const auto behind=PlanAffineTextStack(12,4,0x20,3,8);
+    CHECK_EQ(behind.Opaque,4u);
+    CHECK_EQ(behind.Layers,4u);
+    const auto tied=PlanAffineTextStack(13,5,0x33,3,0);
+    CHECK_EQ(tied.Layers,5u);
+    CHECK_EQ(tied.Opaque,2u); // higher BG number is deeper
+    CHECK_EQ(PlanAffineTextStack(13,5,0x23,3,0).Opaque,0u);
+    CHECK_EQ(PlanAffineTextStack(13,4,0x33,3,0).Layers,0u);
+    CHECK_EQ(PlanAffineTextStack(12,4,0,3,0).Layers,0u);
+    CHECK_EQ(PlanAffineTextStack(8,4,0x30,3,0).Layers,0u);
+    CHECK_EQ(PlanAffineTextStack(12,4,0x30,4,0).Layers,0u);
 }
 
 POLICY_TEST(LocalizedSpriteFootprintKeepsIdentityThroughScanlineChanges)
@@ -55,6 +62,8 @@ POLICY_TEST(LocalizedSpriteFootprintKeepsIdentityThroughScanlineChanges)
     CHECK_EQ(split.Left,128);
     CHECK_EQ(split.Right,140);
     CHECK_EQ(split.Bottom,48);
+    CHECK(!fixed.Coverage.NeedsMap());
+    CHECK(split.Coverage.NeedsMap());
 
     // The new position has already passed. It contributes no additional rows.
     LocalizedOBJFootprint late;
@@ -80,6 +89,56 @@ POLICY_TEST(LocalizedSpriteFootprintClipsWrappedRowsAndRejectsSpecialLayers)
         oam[4]=flags|20;
         CHECK(!bounds.Include(oam.data(),0,192));
     }
+}
+
+POLICY_TEST(LocalizedSpriteCoverageIgnoresEnclosingArea)
+{
+    using Map=LocalizedArtworkCoverage;
+    std::vector<u32> cells(Map::Area);
+    for (int x:{167,168}) // padded bounds of 191x128 and 192x128
+    {
+        Map map;
+        for (int y=40;y<72;++y) map.Include(0,32,64,y);
+        CHECK(!map.NeedsMap());
+        for (int y=112;y<144;++y) map.Include(1,x,x+32,y);
+        CHECK(map.NeedsMap());
+        map.Rasterize(cells.data(),{});
+        CHECK(cells[56*256+48] && cells[128*256+x+16]);
+        CHECK(!cells[88*256+100] && !cells[40*256+232]);
+    }
+}
+
+POLICY_TEST(LocalizedSpriteCoverageRetainsEveryScanlinePose)
+{
+    using Map=LocalizedArtworkCoverage;
+    Map map;
+    // Reuse every hardware slot on every row, including a late move
+    // of the last slot. No bridge through the empty middle of the LCD.
+    for (int y=0;y<192;++y)
+        for (unsigned i=0;i<128;++i)
+        {
+            int x=i==127 && y==191 ? 248 : int(i%32)+(y%2);
+            map.Include(i,x,x+8,y);
+        }
+    std::vector<u32> cells(Map::Area);
+    map.Rasterize(cells.data(),{});
+    CHECK_EQ(cells.front(),u32(Map::Padding{}.Collar+1)<<8);
+    CHECK_EQ(cells.back(),cells.front());
+    CHECK(!cells[191*256+128] && !cells[120*256+255]);
+}
+
+POLICY_TEST(LocalizedSpriteCoveragePreservesOverlappingCorners)
+{
+    using Map=LocalizedArtworkCoverage;
+    std::vector<u32> cells(Map::Area);
+    Map map;
+    for (int y=40;y<72;++y) map.Include(0,32,64,y);
+    for (int y=95;y<127;++y) map.Include(1,87,119,y);
+    map.Rasterize(cells.data(),{});
+    // A single cell shared by the bottom-right and top-left corners.
+    // Keep both distances, never replace both patches with their box.
+    CHECK_EQ(cells[83*256+75],(1u<<8)|(1u<<7)|(1u<<4));
+    CHECK(!cells[56*256+104]);
 }
 
 POLICY_TEST(LocalizedOBJMarkerDoesNotFollowTheAffinePatch)

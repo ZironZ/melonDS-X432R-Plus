@@ -178,21 +178,21 @@ void VulkanBitmapSources::RecordRow(u32 row, std::initializer_list<u32> sources)
 
 VulkanBitmapSources::TextBatch VulkanBitmapSources::PackTextRows(const TextRow* rows, u32 count)
 {
-    constexpr u32 size = 256, strip = 32, half = strip / 2;
+    constexpr u32 size = TextBGHistory::Size, strip = TextBGHistory::Strip;
     static_assert(size * size * 2 <= SlotPixels);
     const int margin = TextBGFilterMargin(Algorithm, MaskAlgorithm, NeuralScale);
-    if (!Neural || NativeRGB || !RendererSettings::IsGLArtCNNAlgorithm(Algorithm) ||
-        NeuralScale != 4 || count < 2 || count > size / strip || margin <= 0 || margin >= int(half))
+    if (!Neural || NativeRGB || !TextBGHistory::Fits(margin) ||
+        count < 2 || count > TextBGHistory::Capacity)
         return {};
 
     // Only freshly decoded raw products used by one display line qualify.
     // Pinning already guarantees that each slot survives this submission.
     const u32 rowPixels = size * NeuralScale * NeuralScale;
-    u32 slots[size / strip] {};
+    u32 slots[TextBGHistory::Capacity] {};
     u32 output = 0;
     for (u32 i = 0; i < count; ++i)
     {
-        if (rows[i].Y < half || rows[i].Y >= size - half) return {};
+        if (!TextBGHistory::Contains(rows[i].Y)) return {};
         const u32 base = *rows[i].Offset;
         u32 slot = 0;
         for (; slot < Capacity; ++slot)
@@ -219,9 +219,9 @@ VulkanBitmapSources::TextBatch VulkanBitmapSources::PackTextRows(const TextRow* 
     for (u32 i = 0; i < count; ++i)
     {
         const u32 slot = slots[i], y = rows[i].Y;
-        std::copy_n(pixels + slot * SlotPixels + (y - half) * size,
+        std::copy_n(pixels + slot * SlotPixels + (y - TextBGHistory::Half) * size,
                     strip * size, pixels + input + i * strip * size);
-        *rows[i].Offset = output + (i * strip + half) * rowPixels - y * rowPixels;
+        *rows[i].Offset = output + TextBGHistory::Centre(i) * rowPixels - y * rowPixels;
         // Keep the full product cold. A later consumer may need other rows.
         PendingProducts.reset(Variants.Find(slot, false, NoSource));
     }
@@ -235,7 +235,7 @@ void VulkanBitmapSources::RecordUploads(VkCommandBuffer command, const TextBatch
     RecordArtworkUploads(command, Staging, Device, SlotPixels, Dirty, DirtyBytes);
     if (batch && batch->Source != NoSource)
     {
-        Neural->Record(command, batch->Source, batch->Output, 256, 256, false, NoSource, true);
+        Neural->Record(command, batch->Source, batch->Output, TextBGHistory::Size, TextBGHistory::Size, false, NoSource, true);
         ++ReconstructionCount;
     }
     if(!Neural||!PendingProducts.any())return;

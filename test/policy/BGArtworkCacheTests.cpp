@@ -19,8 +19,15 @@ POLICY_TEST(TextBGFilterIncludesColourPaddingAndIndependentMask)
         CHECK(TextBGFilterMargin(Algorithm::ArtCNN, Alpha::Automatic, scale) == (scale == 2 ? 12 : 14));
         CHECK(TextBGFilterMargin(Algorithm::ArtCNNDN, Alpha::Bilinear, scale) == (scale == 2 ? 12 : 14));
         CHECK(TextBGFilterMargin(Algorithm::CuNNy4x32, Alpha::Automatic, scale) == 16);
+        CHECK(!TextBGHistory::Fits(TextBGFilterMargin(Algorithm::CuNNy4x32, Alpha::Automatic, scale)));
+        for (auto filter : {Algorithm::ArtCNN, Algorithm::ArtCNNDN, Algorithm::NNEDI3, Algorithm::XBRZ, Algorithm::Spline36})
+            CHECK(TextBGHistory::Fits(TextBGFilterMargin(filter, Alpha::Automatic, scale)));
         CHECK(TextBGFilterMargin(Algorithm::XBRZ, Alpha::NNEDI3, scale) == (scale == 2 ? 7 : 9));
     }
+    CHECK(!TextBGHistory::Fits(0));
+    CHECK(!TextBGHistory::Fits(TextBGHistory::Half));
+    CHECK(!TextBGHistory::Contains(15) && TextBGHistory::Contains(16));
+    CHECK(TextBGHistory::Contains(239) && !TextBGHistory::Contains(240));
     CHECK(!TextBGFilterMargin(Algorithm(99), Alpha::Automatic, 4));
     CHECK(!TextBGFilterMargin(Algorithm::Spline36, Alpha(99), 4));
     CHECK(!TextBGFilterMargin(Algorithm::Spline36, Alpha::Automatic, 1));

@@ -1,7 +1,7 @@
 // Copyright 2026 ZironZ
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
-// Frozen loop from GLRenderer2D::BuildWideCoverPolicies at c576f665.
+// Frozen loop from GLRenderer2D::BuildWideCoverPolicies in v0.3.2.
 namespace OriginalWideCover
 {
 using namespace melonDS;

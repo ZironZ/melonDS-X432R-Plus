@@ -31,7 +31,7 @@
 namespace RendererBackend
 {
 
-std::unique_ptr<melonDS::Renderer> Create(melonDS::NDS& nds, int renderer, bool enhancedCompositor)
+std::unique_ptr<melonDS::Renderer> Create(melonDS::NDS& nds, int renderer, bool enhancedCompositor, bool cnnHalf, bool cuNNyVectors)
 {
     switch (renderer)
     {
@@ -40,15 +40,20 @@ std::unique_ptr<melonDS::Renderer> Create(melonDS::NDS& nds, int renderer, bool 
 
 #ifdef OGLRENDERER_ENABLED
     case renderer3D_OpenGL:
-        return std::make_unique<melonDS::GLRenderer>(nds, false, enhancedCompositor);
+        return std::make_unique<melonDS::GLRenderer>(nds, false, enhancedCompositor, cnnHalf, cuNNyVectors);
 
     case renderer3D_OpenGLCompute:
-        return std::make_unique<melonDS::GLRenderer>(nds, true, enhancedCompositor);
+        return std::make_unique<melonDS::GLRenderer>(nds, true, enhancedCompositor, cnnHalf, cuNNyVectors);
 #endif
 
 #ifdef VULKANRENDERER_ENABLED
     case renderer3D_Vulkan:
-        return std::make_unique<melonDS::VulkanScanoutRenderer>(nds);
+    {
+        auto backend = std::make_unique<melonDS::VulkanScanoutRenderer>(nds);
+        backend->GetContext().RequestCNNHalf = cnnHalf;
+        backend->GetContext().CuNNyVectors = cuNNyVectors;
+        return backend;
+    }
 #endif
 
     default:

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "VulkanCuNNyShaders.h"
+#include "CuNNyShaderMath.h"
 #include "VulkanHalfStoreShader.h"
 
 namespace melonDS::VulkanCuNNyShaders
@@ -20,12 +21,15 @@ const char* const Kernels[] = {k2DCuNNy4x32_InCS, k2DCuNNy4x32_Conv1CS,
     k2DCuNNy4x32_Conv2CS, k2DCuNNy4x32_Conv3CS, k2DCuNNy4x32_Conv4CS, k2DCuNNy4x32_OutShuffleCS};
 }
 
-std::string Pass(u32 pass, u32 scale, u32 width, u32 height, bool artwork,bool nativeLayerAlpha)
+std::string Pass(u32 pass, u32 scale, u32 width, u32 height, bool artwork, bool nativeLayerAlpha, bool fp16, bool expandVectors)
 {
     if (pass > 6 || !width || !height) return {};
     const u32 outputX = pass < 5 ? 4 : pass == 5 ? 2 : scale;
     const u32 outputY = pass < 5 ? 2 : pass == 5 ? 2 : scale;
     std::string source = "#version 450\n#define VULKAN_CUNNY\n";
+    const bool halfMath = fp16 && pass < 6;
+    if (halfMath)
+        source += "#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require\n";
     if(artwork && !nativeLayerAlpha)source+="#define CUNNY_TEXTURE_INPUT\n"+VulkanHalfStoreFunctions();
     if(nativeLayerAlpha)source+="#define CUNNY_NATIVE_LAYER_ALPHA\n";
     if (artwork)
@@ -144,7 +148,8 @@ void Store(ivec2 p, vec4 color)
     {
         // Use the same F32 fallback as the shared OpenGL kernels, retaining
         // their RGBA16F stores. No model weights or convolution math are copied.
-        source += "#define V4 vec4\n#define V3 vec3\n#define M4 mat4\n#define M3x4 mat3x4\n#define F float\n";
+        source += halfMath ? "#define V4 f16vec4\n#define V3 f16vec3\n#define M4 f16mat4\n#define M3x4 f16mat3x4\n#define F float16_t\n"
+                           : "#define V4 vec4\n#define V3 vec3\n#define M4 mat4\n#define M3x4 mat3x4\n#define F float\n";
         source += "#define texelFetch NativeTexel\n#define MAIN_tex NativeLinear\n#define imageStore(image,p,color) Store(p,vec4(color))\n";
         for (const char* name : {"in", "conv1", "conv2", "conv3", "conv4"})
         {
@@ -155,7 +160,10 @@ void Store(ivec2 p, vec4 color)
         const auto body = kernel.find(pass == 0 ? "#define l0" : "shared V4");
         const auto licenseEnd = kernel.find("#version");
         if (body == std::string::npos || licenseEnd == std::string::npos) return {};
-        return source + kernel.substr(0,licenseEnd) + kernel.substr(body);
+        source += kernel.substr(0,licenseEnd);
+        if (halfMath && expandVectors && pass >= 1 && pass <= 4)
+            return source + CuNNyShaders::ExpandHalfProducts(kernel.substr(body));
+        return source + kernel.substr(body);
     }
     source += R"(
 #ifdef CUNNY_TEXTURE_INPUT

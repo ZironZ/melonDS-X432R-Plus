@@ -10,7 +10,8 @@
 namespace melonDS {
 inline std::string RasterShaderSource(const std::string& body,
                                    const std::vector<const char*>& defines,
-                                   int tileSize, bool expanded, bool filtered, bool inset, bool captureTextures)
+                                   int tileSize, bool expanded, bool filtered, bool inset, bool captureTextures,
+                                   const std::string& manualShader = {})
 {
     std::string source = "#version 450\n";
     for (const char* define : defines)
@@ -32,7 +33,7 @@ inline std::string RasterShaderSource(const std::string& body,
     const bool raster = stage == "Rasterise";
     const bool textured = raster && std::find_if(defines.begin(),defines.end(),
         [](std::string_view option){return option == "UseTexture";}) != defines.end();
-    if (expanded && (raster || stage == "FinalPass")) source += "#define ExpandedView\n";
+    if (expanded && (raster || stage == "DepthBlend" || stage == "FinalPass")) source += "#define ExpandedView\n";
     if (textured && filtered) source += "#define FILTERABLE_TEXTURE_CACHE\n";
     if (textured && inset) source += "#define TextureSpriteInset\n";
     // Fixed workgroup sizes are part of the program. Framebuffer extents and
@@ -59,6 +60,7 @@ const int NativeWidth=256*RasterScale, NativeHeight=192*RasterScale;
         define("CaptureBaseShift", VulkanCaptureTextureSource::BaseShift);
         define("CaptureTexturePixels", VulkanCaptureTextureSource::TextureBytes / sizeof(u16));
     }
+    if (textured && filtered) source += manualShader;
     source += VulkanRendererShaders::Common;
     source += body;
 

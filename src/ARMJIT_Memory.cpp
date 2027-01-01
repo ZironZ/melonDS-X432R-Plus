@@ -20,6 +20,18 @@
 #include <switch.h>
 #elif defined(_WIN32)
 #include <windows.h>
+#ifndef MEM_RESERVE_PLACEHOLDER
+#define MEM_RESERVE_PLACEHOLDER 0x00040000
+#endif
+#ifndef MEM_REPLACE_PLACEHOLDER
+#define MEM_REPLACE_PLACEHOLDER 0x00004000
+#endif
+#ifndef MEM_COALESCE_PLACEHOLDERS
+#define MEM_COALESCE_PLACEHOLDERS 0x00000001
+#endif
+#ifndef MEM_PRESERVE_PLACEHOLDER
+#define MEM_PRESERVE_PLACEHOLDER 0x00000002
+#endif
 #else
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -163,31 +175,37 @@ void __libnx_exception_handler(ThreadExceptionDump* ctx)
 static LPVOID ExceptionHandlerHandle = nullptr;
 static HMODULE KernelBaseDll = nullptr;
 
-using VirtualAlloc2Type = PVOID WINAPI (*)(HANDLE Process, PVOID BaseAddress, SIZE_T Size, ULONG AllocationType, ULONG PageProtection, MEM_EXTENDED_PARAMETER* ExtendedParameters, ULONG ParameterCount);
-using MapViewOfFile3Type = PVOID WINAPI (*)(HANDLE FileMapping, HANDLE Process, PVOID BaseAddress, ULONG64 Offset, SIZE_T ViewSize, ULONG AllocationType, ULONG PageProtection, MEM_EXTENDED_PARAMETER* ExtendedParameters, ULONG ParameterCount);
+using VirtualAlloc2Type = PVOID WINAPI (*)(HANDLE Process, PVOID BaseAddress, SIZE_T Size, ULONG AllocationType, ULONG PageProtection, void* ExtendedParameters, ULONG ParameterCount);
+using MapViewOfFile3Type = PVOID WINAPI (*)(HANDLE FileMapping, HANDLE Process, PVOID BaseAddress, ULONG64 Offset, SIZE_T ViewSize, ULONG AllocationType, ULONG PageProtection, void* ExtendedParameters, ULONG ParameterCount);
+using UnmapViewOfFileExType = BOOL WINAPI (*)(PVOID BaseAddress, ULONG UnmapFlags);
 
 static VirtualAlloc2Type virtualAlloc2Ptr;
 static MapViewOfFile3Type mapViewOfFile3Ptr;
+static UnmapViewOfFileExType unmapViewOfFileExPtr;
 
 LONG ARMJIT_Memory::ExceptionHandler(EXCEPTION_POINTERS* exceptionInfo)
 {
-    if (exceptionInfo->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION)
-    {
+    const auto& record = *exceptionInfo->ExceptionRecord;
+    if (record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record.NumberParameters < 2)
         return EXCEPTION_CONTINUE_SEARCH;
-    }
 
-    u8* curArea = (u8*)(NDS::Current->CurCPU == 0 ? NDS::Current->JIT.Memory.FastMem9Start : NDS::Current->JIT.Memory.FastMem7Start);
+    // Vectored handlers run on every thread, including those that never ran a frame.
+    auto* const nds = NDS::Current;
+    if (!nds || !nds->JIT.FastMemoryEnabled())
+        return EXCEPTION_CONTINUE_SEARCH;
+
+    const auto& memory = nds->JIT.Memory;
+    const auto* curArea = nds->CurCPU == 0 ? memory.FastMem9Start : memory.FastMem7Start;
     FaultDescription desc {};
-    desc.EmulatedFaultAddr = (u8*)exceptionInfo->ExceptionRecord->ExceptionInformation[1] - curArea;
+    desc.EmulatedFaultAddr = static_cast<u32>(record.ExceptionInformation[1] - reinterpret_cast<ULONG_PTR>(curArea));
     desc.FaultPC = (u8*)exceptionInfo->ContextRecord->CONTEXT_PC;
 
-    if (FaultHandler(desc, *NDS::Current))
+    if (FaultHandler(desc, *nds))
     {
         exceptionInfo->ContextRecord->CONTEXT_PC = (u64)desc.FaultPC;
         return EXCEPTION_CONTINUE_EXECUTION;
     }
 
-    Log(LogLevel::Debug, "it all returns to nothing\n");
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -327,6 +345,8 @@ bool ARMJIT_Memory::MapIntoRange(u32 addr, u32 num, u32 offset, u32 size) noexce
             if (!mapViewOfFile3Ptr(MemoryFile, nullptr, dst, offset, size, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0))
             {
                 Log(LogLevel::Debug, "MapViewOfFile3 failed with %x\n", GetLastError());
+                // The replacement failed, so the split placeholder still exists.
+                VirtmemPlaceholders.push_back({uintptrDst, size});
                 return false;
             }
 
@@ -353,7 +373,7 @@ bool ARMJIT_Memory::UnmapFromRange(u32 addr, u32 num, u32 offset, u32 size) noex
         (u64)(MemoryBaseCodeMem + offset), size);
     return R_SUCCEEDED(r);
 #elif defined(_WIN32)
-    if (!UnmapViewOfFileEx(dst, MEM_PRESERVE_PLACEHOLDER))
+    if (!unmapViewOfFileExPtr || !unmapViewOfFileExPtr(dst, MEM_PRESERVE_PLACEHOLDER))
     {
         Log(LogLevel::Debug, "UnmapViewOfFileEx failed %x\n", GetLastError());
         return false;
@@ -433,26 +453,30 @@ void ARMJIT_Memory::SetCodeProtectionRange(u32 addr, u32 size, u32 num, int prot
 }
 #endif
 
-void ARMJIT_Memory::Mapping::Unmap(int region, melonDS::NDS& nds) noexcept
+// Guest ranges can end at 2^32. A disabled DTCM has size zero.
+static bool MemoryRangesOverlap(u32 a, u32 sizeA, u32 b, u32 sizeB) noexcept
 {
-    u32 dtcmStart = nds.ARM9.DTCMBase;
-    u32 dtcmSize = ~nds.ARM9.DTCMMask + 1;
-    bool skipDTCM = Num == 0 && region != memregion_DTCM;
-    u8* statuses = Num == 0 ? nds.JIT.Memory.MappingStatus9 : nds.JIT.Memory.MappingStatus7;
+    return sizeA && sizeB && a < u64(b) + sizeB && b < u64(a) + sizeA;
+}
+
+void ARMJIT_Memory::Mapping::Unmap(int region, ARMJIT_Memory& memory) noexcept
+{
+    const bool hasHole = HoleSize != 0;
+    u8* statuses = Num == 0 ? memory.MappingStatus9 : memory.MappingStatus7;
     u32 offset = 0;
     while (offset < Size)
     {
-        if (skipDTCM && Addr + offset == dtcmStart)
+        if (hasHole && Addr + offset == HoleStart)
         {
-            offset += dtcmSize;
+            offset += HoleSize;
         }
         else
         {
             u32 segmentOffset = offset;
             u8 status = statuses[(Addr + offset) >> PageShift];
-            while (statuses[(Addr + offset) >> PageShift] == status
-                   && offset < Size
-                   && (!skipDTCM || Addr + offset != dtcmStart))
+            while (offset < Size
+                   && statuses[(Addr + offset) >> PageShift] == status
+                   && (!hasHole || Addr + offset != HoleStart))
             {
                 assert(statuses[(Addr + offset) >> PageShift] != memstate_Unmapped);
                 statuses[(Addr + offset) >> PageShift] = memstate_Unmapped;
@@ -472,27 +496,24 @@ void ARMJIT_Memory::Mapping::Unmap(int region, melonDS::NDS& nds) noexcept
     }
 
 #ifndef __SWITCH__
-    u32 dtcmEnd = dtcmStart + dtcmSize;
-    if (Num == 0
-        && dtcmEnd >= Addr
-        && dtcmStart < Addr + Size)
+    if (hasHole)
     {
         bool success;
-        if (dtcmStart > Addr)
+        if (HoleStart > Addr)
         {
-            success = nds.JIT.Memory.UnmapFromRange(Addr, 0, OffsetsPerRegion[region] + LocalOffset, dtcmStart - Addr);
+            success = memory.UnmapFromRange(Addr, 0, OffsetsPerRegion[region] + LocalOffset, HoleStart - Addr);
             assert(success);
         }
-        if (dtcmEnd < Addr + Size)
+        const u32 offset = HoleStart - Addr + HoleSize;
+        if (offset < Size)
         {
-            u32 offset = dtcmStart - Addr + dtcmSize;
-            success = nds.JIT.Memory.UnmapFromRange(dtcmEnd, 0, OffsetsPerRegion[region] + LocalOffset + offset, Size - offset);
+            success = memory.UnmapFromRange(Addr + offset, 0, OffsetsPerRegion[region] + LocalOffset + offset, Size - offset);
             assert(success);
         }
     }
     else
     {
-        bool succeded = nds.JIT.Memory.UnmapFromRange(Addr, Num, OffsetsPerRegion[region] + LocalOffset, Size);
+        bool succeded = memory.UnmapFromRange(Addr, Num, OffsetsPerRegion[region] + LocalOffset, Size);
         assert(succeded);
     }
 #endif
@@ -541,11 +562,8 @@ void ARMJIT_Memory::RemapDTCM(u32 newBase, u32 newSize) noexcept
     // by unmapping DTCM first and then map the holes
     u32 oldDTCMBase = NDS.ARM9.DTCMBase;
     u32 oldDTCMSize = ~NDS.ARM9.DTCMMask + 1;
-    u32 oldDTCMEnd = oldDTCMBase + NDS.ARM9.DTCMMask;
-
-    u32 newEnd = newBase + newSize;
-
-    Log(LogLevel::Debug, "remapping DTCM %x %x %x %x\n", newBase, newEnd, oldDTCMBase, oldDTCMEnd);
+    Log(LogLevel::Debug, "remapping DTCM %x %x %x %x\n", newBase, newBase + newSize,
+        oldDTCMBase, oldDTCMBase + oldDTCMSize);
     // unmap all regions containing the old or the current DTCM mapping
     for (int region = 0; region < memregions_Count; region++)
     {
@@ -556,17 +574,14 @@ void ARMJIT_Memory::RemapDTCM(u32 newBase, u32 newSize) noexcept
         {
             Mapping& mapping = Mappings[region][i];
 
-            u32 start = mapping.Addr;
-            u32 end = mapping.Addr + mapping.Size;
-
             Log(LogLevel::Debug, "unmapping %d %x %x %x %x\n", region, mapping.Addr, mapping.Size, mapping.Num, mapping.LocalOffset);
 
-            bool overlap = (oldDTCMSize > 0 && oldDTCMBase < end && oldDTCMEnd > start)
-                || (newSize > 0 && newBase < end && newEnd > start);
+            const bool overlap = MemoryRangesOverlap(mapping.Addr, mapping.Size, oldDTCMBase, oldDTCMSize)
+                || MemoryRangesOverlap(mapping.Addr, mapping.Size, newBase, newSize);
 
             if (mapping.Num == 0 && overlap)
             {
-                mapping.Unmap(region, NDS);
+                mapping.Unmap(region, *this);
                 Mappings[region].Remove(i);
             }
             else
@@ -578,7 +593,7 @@ void ARMJIT_Memory::RemapDTCM(u32 newBase, u32 newSize) noexcept
 
     for (int i = 0; i < Mappings[memregion_DTCM].Length; i++)
     {
-        Mappings[memregion_DTCM][i].Unmap(memregion_DTCM, NDS);
+        Mappings[memregion_DTCM][i].Unmap(memregion_DTCM, *this);
     }
     Mappings[memregion_DTCM].Clear();
 }
@@ -595,7 +610,7 @@ void ARMJIT_Memory::RemapNWRAM(int num) noexcept
         if (dsi->NWRAMStart[mapping.Num][num] < mapping.Addr + mapping.Size
             && dsi->NWRAMEnd[mapping.Num][num] > mapping.Addr)
         {
-            mapping.Unmap(memregion_SharedWRAM, NDS);
+            mapping.Unmap(memregion_SharedWRAM, *this);
             Mappings[memregion_SharedWRAM].Remove(i);
         }
         else
@@ -605,9 +620,17 @@ void ARMJIT_Memory::RemapNWRAM(int num) noexcept
     }
     for (int i = 0; i < Mappings[memregion_NewSharedWRAM_A + num].Length; i++)
     {
-        Mappings[memregion_NewSharedWRAM_A + num][i].Unmap(memregion_NewSharedWRAM_A + num, NDS);
+        Mappings[memregion_NewSharedWRAM_A + num][i].Unmap(memregion_NewSharedWRAM_A + num, *this);
     }
     Mappings[memregion_NewSharedWRAM_A + num].Clear();
+}
+
+void ARMJIT_Memory::RemapMainRAM() noexcept
+{
+    auto& mappings = Mappings[memregion_MainRAM];
+    for (int i = 0; i < mappings.Length; i++)
+        mappings[i].Unmap(memregion_MainRAM, *this);
+    mappings.Clear();
 }
 
 void ARMJIT_Memory::RemapSWRAM() noexcept
@@ -618,7 +641,7 @@ void ARMJIT_Memory::RemapSWRAM() noexcept
         Mapping& mapping = Mappings[memregion_WRAM7][i];
         if (mapping.Addr + mapping.Size <= 0x03800000)
         {
-            mapping.Unmap(memregion_WRAM7, NDS);
+            mapping.Unmap(memregion_WRAM7, *this);
             Mappings[memregion_WRAM7].Remove(i);
         }
         else
@@ -626,7 +649,7 @@ void ARMJIT_Memory::RemapSWRAM() noexcept
     }
     for (int i = 0; i < Mappings[memregion_SharedWRAM].Length; i++)
     {
-        Mappings[memregion_SharedWRAM][i].Unmap(memregion_SharedWRAM, NDS);
+        Mappings[memregion_SharedWRAM][i].Unmap(memregion_SharedWRAM, *this);
     }
     Mappings[memregion_SharedWRAM].Clear();
 }
@@ -653,52 +676,43 @@ bool ARMJIT_Memory::MapAtAddress(u32 addr) noexcept
 
     u32 dtcmStart = NDS.ARM9.DTCMBase;
     u32 dtcmSize = ~NDS.ARM9.DTCMMask + 1;
-    u32 dtcmEnd = dtcmStart + dtcmSize;
+    // Only the underlying ARM9 mirror needs a hole. DTCM maps into
+    // that hole, with the same boundaries used by the page status loop.
+    const bool skipDTCM = num == 0 && region != memregion_DTCM;
+    const bool split = skipDTCM && MemoryRangesOverlap(mirrorStart, mirrorSize, dtcmStart, dtcmSize);
+    // Only split a mirror around a complete, page-aligned DTCM window.
+    if (mirrorSize < PageSize || (split && (dtcmSize < PageSize || dtcmStart < mirrorStart ||
+        u64(dtcmStart) + dtcmSize > u64(mirrorStart) + mirrorSize)))
+        return false;
+
 #ifndef __SWITCH__
-    if (num == 0
-        && dtcmEnd >= mirrorStart
-        && dtcmStart < mirrorStart + mirrorSize)
+    const u32 backing = OffsetsPerRegion[region] + memoryOffset;
+    if (split)
     {
-        if (dtcmSize < PageSize)
+        const u32 prefix = dtcmStart - mirrorStart;
+        const u32 tail = prefix + dtcmSize;
+        if (prefix && !MapIntoRange(mirrorStart, num, backing, prefix))
+            return false;
+        if (tail < mirrorSize && !MapIntoRange(mirrorStart + tail, num, backing + tail, mirrorSize - tail))
         {
-            // we could technically mask out the DTCM by setting a hole to access permissions
-            // but realistically there isn't much of a point in mapping less than 16kb of DTCM
-            // so it isn't worth more complex support
-            Log(LogLevel::Info, "DTCM size smaller than 16kb skipping mapping entirely");
+            if (prefix) UnmapFromRange(mirrorStart, num, backing, prefix);
             return false;
         }
-
-        bool success;
-        if (dtcmStart > mirrorStart)
-        {
-            success = MapIntoRange(mirrorStart, 0, OffsetsPerRegion[region] + memoryOffset, dtcmStart - mirrorStart);
-            assert(success);
-        }
-        if (dtcmEnd < mirrorStart + mirrorSize)
-        {
-            u32 offset = dtcmStart - mirrorStart + dtcmSize;
-            success = MapIntoRange(dtcmEnd, 0, OffsetsPerRegion[region] + memoryOffset + offset, mirrorSize - offset);
-            assert(success);
-        }
     }
-    else
-    {
-        bool succeded = MapIntoRange(mirrorStart, num, OffsetsPerRegion[region] + memoryOffset, mirrorSize);
-        assert(succeded);
-    }
+    else if (!MapIntoRange(mirrorStart, num, backing, mirrorSize))
+        return false;
 #endif
 
-    AddressRange* range = NDS.JIT.CodeMemRegions[region] + memoryOffset / 512;
-
-    // this overcomplicated piece of code basically just finds whole pieces of code memory
-    // which can be mapped/protected
+    // Publish page state only after the host mappings succeeded.
+    const u32 holeStart = split ? dtcmStart : 0;
+    const u32 holeSize = split ? dtcmSize : 0;
+    AddressRange* range = isExecutable ? NDS.JIT.CodeMemRegions[region] + memoryOffset / 512 : nullptr;
     u32 offset = 0;
-    bool skipDTCM = num == 0 && region != memregion_DTCM;
     while (offset < mirrorSize)
     {
-        if (skipDTCM && mirrorStart + offset == dtcmStart)
+        if (split && mirrorStart + offset == holeStart)
         {
-            offset += dtcmSize;
+            offset += holeSize;
         }
         else
         {
@@ -706,7 +720,7 @@ bool ARMJIT_Memory::MapAtAddress(u32 addr) noexcept
             bool hasCode = isExecutable && PageContainsCode(&range[offset / 512], PageSize);
             while (offset < mirrorSize
                 && (!isExecutable || PageContainsCode(&range[offset / 512], PageSize) == hasCode)
-                && (!skipDTCM || mirrorStart + offset != NDS.ARM9.DTCMBase))
+                && (!split || mirrorStart + offset != holeStart))
             {
                 assert(states[(mirrorStart + offset) >> PageShift] == memstate_Unmapped);
                 states[(mirrorStart + offset) >> PageShift] = hasCode ? memstate_MappedProtected : memstate_MappedRW;
@@ -732,7 +746,7 @@ bool ARMJIT_Memory::MapAtAddress(u32 addr) noexcept
     }
 
     assert(num == 0 || num == 1);
-    Mapping mapping{mirrorStart, mirrorSize, memoryOffset, num};
+    Mapping mapping{mirrorStart, mirrorSize, memoryOffset, num, holeStart, holeSize};
     Mappings[region].Add(mapping);
 
     //printf("mapped mirror at %08x-%08x\n", mirrorStart, mirrorStart + mirrorSize - 1);
@@ -748,23 +762,26 @@ bool ARMJIT_Memory::IsFastMemSupported()
 #if defined(__APPLE__) || defined(__OpenBSD__)
     return false;
 #else
-    static bool initialised = false;
-    static bool isSupported = false;
-    if (!initialised)
+    // Even consoles with fastmem off read PageSize during code invalidation.
+    // Publish the page geometry once, before any console starts compiling.
+    static const bool isSupported = []()
     {
 #ifdef _WIN32
         ARMJIT_Global::Init();
-        isSupported = virtualAlloc2Ptr != nullptr;
+        const bool supported = virtualAlloc2Ptr != nullptr;
         ARMJIT_Global::DeInit();
 
         PageSize = RegularPageSize;
 #else
-        PageSize = sysconf(_SC_PAGESIZE);
-        isSupported = PageSize == RegularPageSize || PageSize == LargePageSize;
+        const long size = sysconf(_SC_PAGESIZE);
+        if (size != RegularPageSize && size != LargePageSize)
+            return false;
+        PageSize = size;
+        const bool supported = true;
 #endif
         PageShift = __builtin_ctz(PageSize);
-        initialised = true;
-    }
+        return supported;
+    }();
     return isSupported;
 #endif
 }
@@ -775,14 +792,18 @@ void ARMJIT_Memory::RegisterFaultHandler()
     ExceptionHandlerHandle = AddVectoredExceptionHandler(1, ExceptionHandler);
 
     KernelBaseDll = LoadLibrary("KernelBase.dll");
-   if (KernelBaseDll)
+    if (KernelBaseDll)
     {
         virtualAlloc2Ptr = reinterpret_cast<VirtualAlloc2Type>(GetProcAddress(KernelBaseDll, "VirtualAlloc2"));
         mapViewOfFile3Ptr = reinterpret_cast<MapViewOfFile3Type>(GetProcAddress(KernelBaseDll, "MapViewOfFile3"));
+        unmapViewOfFileExPtr = reinterpret_cast<UnmapViewOfFileExType>(GetProcAddress(KernelBaseDll, "UnmapViewOfFileEx"));
     }
 
-    if (!virtualAlloc2Ptr)
+    if (!virtualAlloc2Ptr || !mapViewOfFile3Ptr || !unmapViewOfFileExPtr)
     {
+        virtualAlloc2Ptr = nullptr;
+        mapViewOfFile3Ptr = nullptr;
+        unmapViewOfFileExPtr = nullptr;
         Log(LogLevel::Error, "Could not load new Windows virtual memory functions, fast memory is disabled.\n");
     }
 #else
@@ -893,6 +914,7 @@ ARMJIT_Memory::ARMJIT_Memory(melonDS::NDS& nds) : NDS(nds)
     {
         // old Windows version
         MemoryBase = new u8[MemoryTotalSize];
+        return;
     }
 #else
     MemoryBase = (u8*)mmap(nullptr, VirtmemAreaSize, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
@@ -914,21 +936,32 @@ ARMJIT_Memory::ARMJIT_Memory(melonDS::NDS& nds) : NDS(nds)
         MemoryFile = fd;
     }
 #else
-    char fastmemPidName[snprintf(NULL, 0, "/melondsfastmem%d", getpid()) + 1];
-    snprintf(fastmemPidName, sizeof(fastmemPidName), "/melondsfastmem%d", getpid());
-    MemoryFile = shm_open(fastmemPidName, O_RDWR | O_CREAT | O_EXCL, 0600);
-    if (MemoryFile == -1)
+    // Another console may still be between shm_open and shm_unlink. Only
+    // unlink a name we created, and keep it short enough for macOS.
+    char name[32];
+    unsigned suffix = 0;
+    do
     {
-        Log(LogLevel::Error, "Failed to open memory using shm_open! (%s)", strerror(errno));
+        snprintf(name, sizeof(name), "/melonDS-%d-%u", getpid(), suffix++);
+        MemoryFile = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
     }
-    shm_unlink(fastmemPidName);
+    while (MemoryFile == -1 && errno == EEXIST);
+    if (MemoryFile != -1)
+        shm_unlink(name);
 #endif
-    if (ftruncate(MemoryFile, MemoryTotalSize) < 0)
+    if (MemoryBase == MAP_FAILED || MemoryFile == -1 || ftruncate(MemoryFile, MemoryTotalSize) < 0 ||
+        mmap(MemoryBase, MemoryTotalSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, MemoryFile, 0) == MAP_FAILED)
     {
-        Log(LogLevel::Error, "Failed to allocate memory using ftruncate! (%s)", strerror(errno));
+        // Only this console needs to fall back to regular JIT memory accesses.
+        Log(LogLevel::Error, "Failed to set up shared JIT memory (%s), using private RAM.\n", strerror(errno));
+        if (MemoryFile != -1)
+            close(MemoryFile);
+        MemoryFile = -1;
+        if (MemoryBase != MAP_FAILED)
+            munmap(MemoryBase, VirtmemAreaSize);
+        MemoryBase = new u8[MemoryTotalSize];
+        return;
     }
-
-    mmap(MemoryBase, MemoryTotalSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, MemoryFile, 0);
 #endif
     FastMem9Start = MemoryBase+MemoryTotalSize;
     FastMem7Start = static_cast<u8*>(FastMem9Start)+AddrSpaceSize;
@@ -956,7 +989,7 @@ ARMJIT_Memory::~ARMJIT_Memory() noexcept
     {
         if (MemoryBase)
         {
-            bool viewUnmapped = UnmapViewOfFileEx(MemoryBase, MEM_PRESERVE_PLACEHOLDER);
+            bool viewUnmapped = unmapViewOfFileExPtr(MemoryBase, MEM_PRESERVE_PLACEHOLDER);
             assert(viewUnmapped);
             bool viewCoalesced = VirtualFree(MemoryBase, VirtmemAreaSize, MEM_RELEASE|MEM_COALESCE_PLACEHOLDERS);
             assert(viewCoalesced);
@@ -979,21 +1012,15 @@ ARMJIT_Memory::~ARMJIT_Memory() noexcept
         delete[] MemoryBase;
     }
 #else
-    if (MemoryBase)
-    {
-        munmap(MemoryBase, VirtmemAreaSize);
-        MemoryBase = nullptr;
-        FastMem9Start = nullptr;
-        FastMem7Start = nullptr;
-    }
-
     if (MemoryFile >= 0)
     {
+        munmap(MemoryBase, VirtmemAreaSize);
         close(MemoryFile);
-        MemoryFile = -1;
     }
-
-    Log(LogLevel::Info, "unmappinged everything\n");
+    else
+    {
+        delete[] MemoryBase;
+    }
 
 #if defined(__ANDROID__)
     if (Libandroid)
@@ -1013,7 +1040,7 @@ void ARMJIT_Memory::Reset() noexcept
     for (int region = 0; region < memregions_Count; region++)
     {
         for (int i = 0; i < Mappings[region].Length; i++)
-            Mappings[region][i].Unmap(region, NDS);
+            Mappings[region][i].Unmap(region, *this);
         Mappings[region].Clear();
     }
 
@@ -1047,8 +1074,13 @@ bool ARMJIT_Memory::GetMirrorLocation(int region, u32 num, u32 addr, u32& memory
     case memregion_DTCM:
         if (num == 0)
         {
-            mirrorStart = addr & ~(DTCMPhysicalSize - 1);
-            mirrorSize = DTCMPhysicalSize;
+            // Larger windows repeat the physical memory. Smaller windows
+            // expose only the addressed slice, matching ARM9 data accesses.
+            const u32 size = ~NDS.ARM9.DTCMMask + 1;
+            if (!size) return false;
+            mirrorSize = size < DTCMPhysicalSize ? size : DTCMPhysicalSize;
+            mirrorStart = addr & ~(mirrorSize - 1);
+            memoryOffset = mirrorStart & (DTCMPhysicalSize - 1);
             return true;
         }
         return false;

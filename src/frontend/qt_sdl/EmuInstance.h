@@ -273,7 +273,8 @@ private:
     void updateFastForwardMute(bool fastForward);
     void audioSync();
     void audioUpdateSettings();
-    void audioUpdateSpeedUpSettings();
+    void audioUpdatePlaybackSettings();
+    void audioAdjustRate(bool normalSpeed);
     void audioUpdateOutputSkew();
     bool audioStreamEnd();
     void audioDrainRing();
@@ -371,9 +372,12 @@ private:
     SDL_AudioDeviceID audioDevice;
     int audioFreq;
     int audioBufSize;
+    AudioRateControl audioRateControl;
+    bool audioRateActive = false;
     // Written live from the Qt settings dialog and read by both audio and
     // emulation threads. These independent values need no ordering.
     std::atomic<int> audioSpeedUpLowPass{kSpeedUpLowPassOff};
+    std::atomic<bool> audioRateControlEnabled{true};
     std::atomic<bool> audioTimeStretchEnable{false};
     std::atomic<bool> audioLowPassEnable{false};
     // the rate actually achieved, published by the emu thread. curFPS is only

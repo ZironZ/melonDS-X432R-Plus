@@ -27,10 +27,8 @@ private:
     std::unique_ptr<VulkanNativeReconstruction> RGB;
     std::unique_ptr<VulkanArtworkMask> Mask;
     Vulkan::Buffer Native,Output;
-    VkDescriptorSetLayout SetLayout=VK_NULL_HANDLE;
+    Vulkan::Context::ArtworkPipeline Program;
     VkDescriptorPool Pool=VK_NULL_HANDLE;
     VkDescriptorSet Set=VK_NULL_HANDLE;
-    VkPipelineLayout Layout=VK_NULL_HANDLE;
-    VkPipeline Prepass=VK_NULL_HANDLE;
 };
 }

@@ -90,7 +90,9 @@ struct Cache
     {
         const auto root = CacheRoot();
         if (root.empty()) return false;
-        auto dir = root / (backend == Backend::Vulkan ? "vulkan-shader-cache" : "opengl-shader-cache");
+        const auto dirName = backend == Backend::VulkanPipeline ? "vulkan-pipeline-cache" :
+                             backend == Backend::Vulkan ? "vulkan-shader-cache" : "opengl-shader-cache";
+        auto dir = root / dirName;
         std::error_code ec;
         const auto status = fs::symlink_status(dir, ec);
         if (status.type() != fs::file_type::not_found && !fs::is_directory(status)) return false;
@@ -126,7 +128,8 @@ struct Cache
 
 Cache& For(Backend backend)
 {
-    static Cache gl, vk;
+    static Cache gl, vk, pipelines;
+    if (backend == Backend::VulkanPipeline) return pipelines;
     return backend == Backend::OpenGL ? gl : vk;
 }
 

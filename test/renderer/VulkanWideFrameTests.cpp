@@ -4,8 +4,10 @@
 #include "CaptureCopyTracker.h"
 #include "GPU3D_Vulkan.h"
 #include "NDS.h"
+#include "Savestate.h"
 #include "VulkanTestScene.h"
 #include "GPU_ColorOp.h"
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -124,6 +126,101 @@ bool Case(u32 width,u32 height,u32 scale,bool vblank,bool repair=false,
     const bool resetFrame=window->GetWindowPixels(sources);
     if(!Check(!resetFrame,"reset republishes stale wide frame"))return false;
     std::printf("Wide frame %ux%u %ux vblank=%u: old raster retained, GPU views/crop/VRAM/reset passed\n",width,height,scale,vblank);
+    return true;
+}
+
+bool RestoredScanout()
+{
+    const auto previous = WideMelon::CurrentConfiguration();
+    struct Restore { WideMelon::Configuration Saved; ~Restore() { WideMelon::ApplyConfiguration(Saved); } } restore{previous};
+    WideMelon::ApplyConfiguration({342, 192, WideMelon::Top});
+    auto nds = std::make_unique<NDS>();
+    nds->Reset();
+    auto& gpu = nds->GPU;
+    gpu.SetRenderer(std::make_unique<VulkanScanoutRenderer>(*nds));
+    auto* vulkan = dynamic_cast<VulkanScanoutRenderer*>(&gpu.GetRenderer());
+    if (!vulkan) return false;
+    auto& renderer = *vulkan;
+    RendererSettings settings{};
+    settings.ScaleFactor = 2;
+    renderer.SetRenderSettings(settings);
+    gpu.GPU3D.SetEnabled(true, true);
+    gpu.ScreensEnabled = gpu.ScreenSwap = gpu.GPU2D_A.Enabled = true;
+    auto& engine = gpu.GPU2D_A;
+    engine.ForcedBlank = false;
+    engine.DispCnt = (1u << 16) | 0x108;
+    engine.LayerEnable = 1;
+    gpu.WritePalette<u16>(0, 0x03E0);
+    const auto draw = [&](u32 begin, u32 end)
+    {
+        for (u32 y = begin; y < end; ++y)
+        {
+            gpu.VCount = y;
+            renderer.DrawScanline(y);
+        }
+    };
+    const auto finish = [&]() -> const u32*
+    {
+        gpu.VCount = 192;
+        renderer.VBlank();
+        renderer.SwapBuffers();
+        void *top, *bottom;
+        int width, height;
+        if (!renderer.GetPresentationFramebuffers(&top, &bottom, width, height) ||
+            width != 684 || height != 384) return nullptr;
+        return static_cast<const u32*>(top);
+    };
+
+    // Populate both slots. The second frame is an uninterrupted reference
+    // with a green 2D band followed by live red 3D across the full width.
+    gpu.GPU3D.RenderClearAttr1 = 0x001F03E0;
+    renderer.Start3DRendering();
+    draw(0, 192);
+    if (!finish()) return false;
+    gpu.GPU3D.RenderClearAttr1 = 0x001F001F;
+    gpu.GPU3D.RenderFrameIdentical = false;
+    renderer.Start3DRendering();
+    const auto drawBand = [&]()
+    {
+        engine.LayerEnable = 0;
+        draw(0, 32);
+        engine.LayerEnable = 1;
+    };
+    drawBand();
+    draw(32, 192);
+    const auto* reference = finish();
+    if (!Check(reference && (reference[342] & 0xFF00) > 0xE000 &&
+               (reference[64 * 684] & 0xFF0000) > 0xE00000, "missing reference band or 3D margin")) return false;
+    const std::vector<u32> expected(reference, reference + 684 * 384);
+    gpu.VCount = 262;
+    for (u32 split : {0u, 96u, 191u})
+    {
+        if (split)
+        {
+            drawBand();
+            draw(32, split);
+        }
+        Savestate saved;
+        gpu.DoSavestate(&saved);
+        saved.Finish();
+        if (saved.Error) return false;
+        // Draw a different layer on the abandoned timeline.
+        engine.LayerEnable = 0;
+        draw(split, std::min(split + 6, 192u));
+        Savestate loaded(saved.Buffer(), saved.Length(), false);
+        gpu.DoSavestate(&loaded);
+        if (!Check(!loaded.Error && renderer.HasPresentableFrame(), "load lost the completed LCD")) return false;
+        if (!split) drawBand();
+        draw(std::max(split, 32u), 192);
+        const u32* top = finish();
+        if (!Check(top != nullptr, "load lost expanded dimensions")) return false;
+        const auto mismatch = std::mismatch(expected.begin(), expected.end(), top);
+        if (mismatch.first == expected.end()) continue;
+        const u32 i = mismatch.first - expected.begin();
+        std::fprintf(stderr, "Wide load after %u rows at (%u,%u): got %08x, expected %08x\n",
+                     split, i % 684, i / 684, top[i], expected[i]);
+        return false;
+    }
     return true;
 }
 
@@ -626,6 +723,7 @@ bool VRAMReplacement()
 }
 bool RunVulkanWideFrameTests()
 {
+    if (!RestoredScanout()) return false;
     if (!Case(256,258,1,false) || !Case(344,258,2,false)) return false;
     for (auto mode : {SceneMode::FinalNativeUpscale, SceneMode::ConservativeHybridUpscale, SceneMode::OverlayOperatorUpscale})
         if (!Case(342,192,4,true,false,mode)) return false;

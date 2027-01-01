@@ -106,6 +106,7 @@ public:
     ARMJIT_Memory& operator=(ARMJIT_Memory&&) = delete;
     void Reset() noexcept;
     void RemapDTCM(u32 newBase, u32 newSize) noexcept;
+    void RemapMainRAM() noexcept;
     void RemapSWRAM() noexcept;
     void RemapNWRAM(int num) noexcept;
     void SetCodeProtection(int region, u32 offset, bool protect) noexcept;
@@ -140,6 +141,7 @@ public:
     bool MapAtAddress(u32 addr) noexcept;
 
     static bool IsFastMemSupported();
+    bool CanUseFastMem() const { return IsFastMemSupported() && FastMem9Start != nullptr; }
 
     static void RegisterFaultHandler();
     static void UnregisterFaultHandler();
@@ -154,8 +156,9 @@ private:
         u32 Addr;
         u32 Size, LocalOffset;
         u32 Num;
+        u32 HoleStart, HoleSize;
 
-        void Unmap(int region, NDS& nds) noexcept;
+        void Unmap(int region, ARMJIT_Memory& memory) noexcept;
     };
 
     struct FaultDescription
@@ -169,8 +172,8 @@ private:
     void SetCodeProtectionRange(u32 addr, u32 size, u32 num, int protection) noexcept;
 
     melonDS::NDS& NDS;
-    void* FastMem9Start;
-    void* FastMem7Start;
+    void* FastMem9Start = nullptr;
+    void* FastMem7Start = nullptr;
     u8* MemoryBase = nullptr;
 
 #if defined(__SWITCH__)
@@ -208,6 +211,7 @@ public:
 
     void Reset() noexcept {}
     void RemapDTCM(u32 newBase, u32 newSize) noexcept {}
+    void RemapMainRAM() noexcept {}
     void RemapSWRAM() noexcept {}
     void RemapNWRAM(int num) noexcept {}
     void SetCodeProtection(int region, u32 offset, bool protect) noexcept {}

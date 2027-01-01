@@ -11,6 +11,7 @@
 
 #include "RendererSettings.h"
 #include "VulkanSupport.h"
+#include "VulkanShaderPrograms.h"
 #include "VulkanNativeReconstruction.h"
 
 namespace melonDS
@@ -20,7 +21,7 @@ class VulkanFinalUpscale
 {
 public:
     // LCD row control: neutral Postprocessing rows keep the scaler's full RGB precision.
-    static constexpr u32 PreserveFilteredColor = 1u << 24;
+    static constexpr u32 PreserveFilteredColor = VulkanShaders::PreserveFilteredColor;
 
     explicit VulkanFinalUpscale(const Vulkan::Context& context, int scale = 2)
         : Context(context), Scale(std::clamp(scale, 2, RendererSettings::MaxVulkanRasterScale)) {}

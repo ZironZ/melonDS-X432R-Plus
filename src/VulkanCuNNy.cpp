@@ -21,7 +21,12 @@ VulkanCuNNy::VulkanCuNNy(const Vulkan::Context& context, int scale, u32 width, u
 VulkanCuNNy::~VulkanCuNNy()
 {
     const auto device = Context.GetDevice();
-    if (!SharedArtwork())
+    if (SharedConvolutions)
+    {
+        // The context owns passes 0-5 and both layouts. Only the resolve is local.
+        if (Pipelines.back()) vkDestroyPipeline(device, Pipelines.back(), nullptr);
+    }
+    else if (!SharedArtwork())
     {
         for (auto pipeline : Pipelines)
             if (pipeline) vkDestroyPipeline(device, pipeline, nullptr);
@@ -67,6 +72,11 @@ bool VulkanCuNNy::Init(VkDescriptorBufferInfo source, u32 nativeWordOffset, VkDe
     {
         if (!Context.GetCuNNyArtworkLayouts(SetLayout, Layout)) return false;
     }
+    else if (Context.SupportsCNNHalf() && (NativeLayerAlpha || (Width == 256 && Height == 192)))
+    {
+        if (!Context.GetCuNNyHalfLayouts(NativeLayerAlpha, SetLayout, Layout)) return false;
+        SharedConvolutions = true;
+    }
     else
     {
         const VkDescriptorSetLayoutCreateInfo setInfo {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
@@ -90,9 +100,14 @@ bool VulkanCuNNy::Init(VkDescriptorBufferInfo source, u32 nativeWordOffset, VkDe
     for (u32 pass = 0; pass < Sets.size(); ++pass)
     {
         const std::string name = "CuNNy4x32Pass" + std::to_string(pass);
-        Pipelines[pass] = SharedArtwork() ? Context.GetCuNNyArtworkPipeline(pass, Scale) :
-            Vulkan::CreateComputePipeline(Context, Layout,
-                VulkanCuNNyShaders::Pass(pass, Scale, Width, Height, Artwork, NativeLayerAlpha), name.c_str());
+        if (SharedArtwork())
+            Pipelines[pass] = Context.GetCuNNyArtworkPipeline(pass, Scale);
+        else if (SharedConvolutions && pass < 6)
+            Pipelines[pass] = Context.GetCuNNyHalfPipeline(NativeLayerAlpha, pass);
+        else
+            Pipelines[pass] = Vulkan::CreateCNNPipeline(Context, Layout, name.c_str(), pass < 6, [&](bool fp16) {
+                return VulkanCuNNyShaders::Pass(pass, Scale, Width, Height, Artwork, NativeLayerAlpha, fp16, Context.CuNNyVectors);
+            });
         if (!Pipelines[pass]) return false;
         const VkDescriptorBufferInfo buffers[] = {
             pass == 0 ? source : info(pass == 6 ? 2 : (pass - 1) % 2),
@@ -159,6 +174,16 @@ void VulkanCuNNy::RecordPasses(VkCommandBuffer command, u32 inputOffset, u32 out
     assert(layers <= Layers);
     width=width?width:Width;height=height?height:Height;
     assert(DynamicViews?(width<=Width&&height<=Height):(width==Width&&height==Height));
+    Vulkan::CNNProfile* profile = nullptr;
+    if (Context.GPUProfiling)
+    {
+        if (!Profile)
+            Profile = std::make_unique<Vulkan::CNNProfile>(Context,
+                NativeLayerAlpha ? "CuNNyLayer" : Artwork ? "CuNNyArtwork" : "CuNNy",
+                u32(Sets.size() + (NativeLayerAlpha ? AlphaSets.size() : 0)));
+        profile = Profile.get();
+        profile->Begin(command, width, height, layers, dispatches.buffer != VK_NULL_HANDLE);
+    }
     if(NativeLayerAlpha)
     {
         const VkMemoryBarrier reuse {VK_STRUCTURE_TYPE_MEMORY_BARRIER,nullptr,
@@ -175,6 +200,7 @@ void VulkanCuNNy::RecordPasses(VkCommandBuffer command, u32 inputOffset, u32 out
             vkCmdDispatch(command,(width*factor+7)/8,(height*factor+7)/8,layers);
             vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 0,1,&reuse,0,nullptr,0,nullptr);
+            if (profile) profile->Mark(command);
         }
     }
     const u32 offsets[]{inputOffset,outputOffset,width,height,u32(DynamicViews)};
@@ -194,6 +220,7 @@ void VulkanCuNNy::RecordPasses(VkCommandBuffer command, u32 inputOffset, u32 out
             VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
         vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             0, 1, &ready, 0, nullptr, 0, nullptr);
+        if (profile) profile->Mark(command);
     }
 }
 

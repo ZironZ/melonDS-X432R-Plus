@@ -39,13 +39,6 @@ inline void SetUniform1iIfPresent(GLuint shader, const char* name, GLint value)
         glUniform1i(loc, value);
 }
 
-inline void SetUniform2iIfPresent(GLuint shader, const char* name, GLint x, GLint y)
-{
-    const GLint loc = glGetUniformLocation(shader, name);
-    if (loc >= 0)
-        glUniform2i(loc, x, y);
-}
-
 }
 
 #endif

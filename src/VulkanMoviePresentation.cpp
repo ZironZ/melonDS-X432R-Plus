@@ -202,10 +202,7 @@ VulkanMoviePresentation::~VulkanMoviePresentation()
     const auto device=Context.GetDevice();
     if (Command) vkFreeCommandBuffers(device,Context.GetCommandPool(),1,&Command);
     if (Fence) vkDestroyFence(device,Fence,nullptr);
-    if (Pipeline) vkDestroyPipeline(device,Pipeline,nullptr);
-    if (Layout) vkDestroyPipelineLayout(device,Layout,nullptr);
     if (Pool) vkDestroyDescriptorPool(device,Pool,nullptr);
-    if (SetLayout) vkDestroyDescriptorSetLayout(device,SetLayout,nullptr);
     for (auto& image:Images) Vulkan::DestroyBuffer(device,image);
     Vulkan::DestroyBuffer(device,MaskUpload); Vulkan::DestroyBuffer(device,Download);
 }
@@ -217,19 +214,13 @@ bool VulkanMoviePresentation::Init()
     if (!GPUMask && !Vulkan::CreateHostBuffer(Context,MaskUpload,Pixels*4,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) return false;
     for (auto& image:Images)
         if (!Vulkan::CreateDeviceBuffer(Context,image,size,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) return false;
-    VkDescriptorSetLayoutBinding bindings[5]{};
-    for (u32 i=0;i<5;++i) bindings[i]={i,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
-    VkDescriptorSetLayoutCreateInfo si{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,nullptr,0,5,bindings};
-    if (vkCreateDescriptorSetLayout(device,&si,nullptr,&SetLayout)!=VK_SUCCESS) return false;
+    if (!Context.GetCutsceneCompositeLayouts(SetLayout,Layout)) return false;
     VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,5};
     VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,nullptr,0,1,1,&ps};
     if (vkCreateDescriptorPool(device,&pi,nullptr,&Pool)!=VK_SUCCESS) return false;
     VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,nullptr,Pool,1,&SetLayout};
     if (vkAllocateDescriptorSets(device,&ai,&Set)!=VK_SUCCESS) return false;
-    VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT,0,16};
-    VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,nullptr,0,1,&SetLayout,1,&range};
-    if (vkCreatePipelineLayout(device,&li,nullptr,&Layout)!=VK_SUCCESS) return false;
-    Pipeline=Vulkan::CreateComputePipeline(Context,Layout,VulkanShaders::CutsceneComposite(),"CutsceneComposite");
+    Pipeline=Context.GetCutsceneCompositePipeline();
     VkCommandBufferAllocateInfo ci{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,nullptr,Context.GetCommandPool(),VK_COMMAND_BUFFER_LEVEL_PRIMARY,1};
     if (!Pipeline || vkAllocateCommandBuffers(device,&ci,&Command)!=VK_SUCCESS) return false;
     VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};

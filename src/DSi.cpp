@@ -1368,6 +1368,7 @@ void DSi::UpdateVRAMTimings()
 
 void DSi::ApplyNewRAMSize(u32 size)
 {
+    const u32 oldmask = MainRAMMask;
     switch (size)
     {
     case 0:
@@ -1381,6 +1382,11 @@ void DSi::ApplyNewRAMSize(u32 size)
         Log(LogLevel::Debug, "RAM: 16MB\n");
         break;
     }
+
+    // Both CPUs may still have fastmem views with the previous mirror size.
+    // Invalidate them when the loader actually applies the change.
+    if (MainRAMMask != oldmask)
+        JIT.Memory.RemapMainRAM();
 
     // mirror the RAM size setting to the ARM7 register
     SCFG_EXT[1] &= ~0xC000;

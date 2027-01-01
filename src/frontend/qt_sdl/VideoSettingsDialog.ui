@@ -199,6 +199,8 @@
            </property>
            <layout class="QGridLayout" name="gridLayoutTextureFiltering">
          <item row="0" column="0" colspan="3">
+          <layout class="QVBoxLayout" name="afSettings">
+           <item>
           <layout class="QHBoxLayout" name="horizontalLayout3DTextureAnisotropy">
            <item>
             <widget class="QLabel" name="lbl3DTextureAnisotropy">
@@ -213,11 +215,16 @@
            <item>
             <widget class="QComboBox" name="cbx3DTextureAnisotropy">
              <property name="whatsThis">
-              <string>&lt;p&gt;Keep distant or angled textures clearer and reduce shimmer. Higher levels may cost performance. Some textures can develop edge artifacts, and preparing new textures may briefly cause stutter. Vulkan also supports filtering at 1x resolution; preserving native guest pixels requires a separate display render and adds GPU work.&lt;/p&gt;</string>
+              <string>&lt;p&gt;Keeps distant or angled textures clearer and reduces shimmering. Trilinear smooths distant textures, while 2x to 16x also help keep textures sharp when viewed at an angle. Higher settings may reduce performance. Some games may show artifacts around texture edges or briefly stutter when loading new textures.&lt;/p&gt;</string>
              </property>
              <item>
               <property name="text">
                <string>Off</string>
+              </property>
+             </item>
+             <item>
+              <property name="text">
+               <string>Trilinear</string>
               </property>
              </item>
              <item>
@@ -243,6 +250,26 @@
            </widget>
           </item>
          </layout>
+           </item>
+           <item>
+            <layout class="QHBoxLayout" name="afImplementationLayout">
+             <item>
+              <widget class="QLabel" name="lblAFImplementation">
+               <property name="text"><string>AF implementation:</string></property>
+               <property name="buddy"><cstring>cbxAFImplementation</cstring></property>
+              </widget>
+             </item>
+             <item>
+              <widget class="QComboBox" name="cbxAFImplementation">
+               <property name="whatsThis"><string>Automatic tests the driver and selects manual filtering only for a detected sampling error. Hardware uses the driver without testing. Both use trilinear if the device lacks anisotropy. Manual uses a corrected shader filter and can cost more GPU time.</string></property>
+               <item><property name="text"><string>Automatic</string></property></item>
+               <item><property name="text"><string>Hardware</string></property></item>
+               <item><property name="text"><string>Manual (corrected)</string></property></item>
+              </widget>
+             </item>
+            </layout>
+           </item>
+          </layout>
         </item>
          <item row="1" column="0" colspan="3">
           <layout class="QHBoxLayout" name="horizontalLayout3DTextureFilterMipDepth">
@@ -485,19 +512,6 @@
              </property>
              <property name="text">
               <string>Disable transparent-edge color padding</string>
-             </property>
-            </widget>
-           </item>
-           <item row="0" column="1">
-            <widget class="QCheckBox" name="cb3DTextureScalingQualityAlphaHandling">
-             <property name="toolTip">
-              <string>Standard edge padding already fills every transparent texel that has a nontransparent neighbor. Additional passes produce the same colors.</string>
-             </property>
-             <property name="whatsThis">
-              <string>&lt;p&gt;Standard edge padding already fills every transparent texel that has a nontransparent neighbor. Additional passes produce the same colors.&lt;/p&gt;</string>
-             </property>
-             <property name="text">
-              <string>More thorough transparent-edge padding</string>
              </property>
             </widget>
            </item>
@@ -1231,6 +1245,24 @@
         <property name="whatsThis"><string>Keep a high-resolution copy when a game captures the screen for later use. The game still reads the original DS pixels. Required for Enhance captured screen images on Vulkan.</string></property>
        </widget>
       </item>
+      <item row="9" column="0" colspan="2">
+       <widget class="QCheckBox" name="cbGPUProfiling">
+        <property name="text"><string>Enable GPU profiling</string></property>
+        <property name="whatsThis"><string>Log Vulkan Hybrid settings and sample CuNNy and ArtCNN pass times on supported GPUs. May affect performance.</string></property>
+       </widget>
+      </item>
+      <item row="11" column="0" colspan="2">
+       <widget class="QCheckBox" name="cbCuNNyVectors">
+        <property name="text"><string>Expand FP16 CuNNy matrix products into vectors (restart required)</string></property>
+        <property name="whatsThis"><string>Use four scaled vectors for each matrix product in the four middle CuNNy passes. This can improve FP16 performance on some GPUs. Requires FP16 support. Restart the emulator after changing this setting.</string></property>
+       </widget>
+      </item>
+      <item row="10" column="0" colspan="2">
+       <widget class="QCheckBox" name="cbCNNHalf">
+        <property name="text"><string>FP16 for CuNNy and ArtCNN (restart required)</string></property>
+        <property name="whatsThis"><string>Use half precision for CuNNy and ArtCNN on OpenGL Classic, OpenGL Compute and Vulkan. Unsupported shaders use FP32. This can reduce performance or change image quality. Restart the emulator after changing this setting.</string></property>
+       </widget>
+      </item>
      </layout>
     </widget>
    </item>
@@ -1250,6 +1282,7 @@
   <tabstop>cbBetterPolygons</tabstop>
   <tabstop>cbReadable3DTextureCache</tabstop>
   <tabstop>cbx3DTextureAnisotropy</tabstop>
+  <tabstop>cbxAFImplementation</tabstop>
   <tabstop>cbx3DTextureFilterMipDepth</tabstop>
   <tabstop>cb3DTextureFilterBinaryAlphaHandling</tabstop>
   <tabstop>cb3DTextureFilterMipmapAlphaHandling</tabstop>
@@ -1264,7 +1297,6 @@
   <tabstop>cb3DTextureScalingFrequentChangePolicy</tabstop>
   <tabstop>cb3DTextureScalingDeferred</tabstop>
   <tabstop>cb3DTextureScalingLegacyAlphaHandling</tabstop>
-  <tabstop>cb3DTextureScalingQualityAlphaHandling</tabstop>
   <tabstop>cb3DTextureScalingNativeMipFloor</tabstop>
   <tabstop>cb3DTextureScalingSourceMips</tabstop>
   <tabstop>cb3DTextureScalingEdgeExtendUnusedMargins</tabstop>

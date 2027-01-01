@@ -4,6 +4,8 @@
 #pragma once
 
 #include <array>
+#include <memory>
+#include "VulkanCNN.h"
 #include "VulkanNativeReconstruction.h"
 
 namespace melonDS
@@ -30,10 +32,13 @@ private:
                       u32 layers, VkDescriptorBufferInfo dispatches) const;
     bool SharedArtwork() const { return Artwork && !NativeLayerAlpha; }
     const Vulkan::Context& Context;
+    // Keep issued queries alive until the model retires, even if profiling is toggled off.
+    mutable std::unique_ptr<Vulkan::CNNProfile> Profile;
     const u32 Scale;
     const u32 Width, Height, Layers;
     const bool Artwork,DynamicViews;
     const bool NativeLayerAlpha;
+    bool SharedConvolutions = false;
     u32 NativeWordOffset = 0;
     std::array<Vulkan::Buffer, 3> Work;
     std::array<VkDescriptorSet, 7> Sets {};

@@ -250,6 +250,7 @@ private:
     int cpuTextureHeight = 192;
     GLuint screenShaderProgram;
     GLint screenShaderTransformULoc, screenShaderScreenSizeULoc;
+    GLint screenShaderContentWidthULoc, screenShaderContentHeightULoc;
     GLint screenShaderSharpenAmountULoc;
     GLint screenShaderLCDGhostingModeULoc, screenShaderLCDGhostingHistorySlotsULoc;
 

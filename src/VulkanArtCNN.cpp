@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <cassert>
-#include "VulkanArtCNNShaders.h"
 
 namespace melonDS
 {
@@ -19,11 +18,7 @@ VulkanArtCNN::VulkanArtCNN(const Vulkan::Context& context, int scale, bool denoi
 VulkanArtCNN::~VulkanArtCNN()
 {
     const auto device = Context.GetDevice();
-    for (auto pipeline : Pipelines)
-        if (pipeline) vkDestroyPipeline(device, pipeline, nullptr);
-    if (Layout) vkDestroyPipelineLayout(device, Layout, nullptr);
     if (Pool) vkDestroyDescriptorPool(device, Pool, nullptr);
-    if (SetLayout) vkDestroyDescriptorSetLayout(device, SetLayout, nullptr);
     for (auto& buffer : Work)
         Vulkan::DestroyBuffer(device, buffer);
 }
@@ -42,18 +37,9 @@ bool VulkanArtCNN::Init(VkDescriptorBufferInfo source, u32 nativeWordOffset, VkD
         if (pixels*8>properties.limits.maxStorageBufferRange || !Vulkan::CreateDeviceBuffer(Context, Work[plane], pixels * 8, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT))
             return false;
     }
-    const VkDescriptorSetLayoutBinding bindings[] = {
-        {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-    };
-    const VkDescriptorSetLayoutCreateInfo setInfo {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        nullptr, 0, 3, bindings};
-    if (vkCreateDescriptorSetLayout(device, &setInfo, nullptr, &SetLayout) != VK_SUCCESS) return false;
-    const VkPushConstantRange constants {VK_SHADER_STAGE_COMPUTE_BIT, 0, Source.Artwork?16u:u32(sizeof(NativeWordOffset))};
-    const VkPipelineLayoutCreateInfo layoutInfo {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-        nullptr, 0, 1, &SetLayout, 1, &constants};
-    if (vkCreatePipelineLayout(device, &layoutInfo, nullptr, &Layout) != VK_SUCCESS) return false;
+    static_assert(sizeof(NativeWordOffset) == Vulkan::Context::ArtCNNScreenPushBytes);
+    static_assert(4 * sizeof(u32) == Vulkan::Context::ArtCNNArtworkPushBytes);
+    if (!Context.GetArtCNNLayouts(Source.Artwork, SetLayout, Layout)) return false;
     const VkDescriptorPoolSize poolSize {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 * PassCount};
     const VkDescriptorPoolCreateInfo poolInfo {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         nullptr, 0, PassCount, 1, &poolSize};
@@ -69,9 +55,8 @@ bool VulkanArtCNN::Init(VkDescriptorBufferInfo source, u32 nativeWordOffset, VkD
     const auto info = [&](Plane plane) { return VkDescriptorBufferInfo {Work[plane].Handle, 0, Work[plane].Size}; };
     for (u32 pass = 0; pass < PassCount; ++pass)
     {
-        const std::string name = std::string(Denoise ? "ArtCNNDN" : "ArtCNN") + std::to_string(pass);
-        Pipelines[pass] = Vulkan::CreateComputePipeline(Context, Layout,
-            VulkanArtCNNShaders::Pass(pass, Scale, Denoise,Source.Artwork,Source.Artwork&&Source.PreserveAlpha,Source.TextureRGBA8), name.c_str());
+        Pipelines[pass] = Context.GetArtCNNPipeline(pass, Scale, Denoise, Source.Artwork,
+            Source.Artwork && Source.PreserveAlpha, Source.TextureRGBA8);
         if (!Pipelines[pass]) return false;
         const VkDescriptorBufferInfo buffers[] = {
             pass == 0 ? source : info(inputs[pass]),
@@ -105,6 +90,14 @@ void VulkanArtCNN::RecordSource(VkCommandBuffer command,u32 inputOffset,u32 outp
         vkCmdPushConstants(command,Layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(work),work);
     }
     else vkCmdPushConstants(command,Layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(inputOffset),&inputOffset);
+    Vulkan::CNNProfile* profile = nullptr;
+    if (Context.GPUProfiling)
+    {
+        if (!Profile)
+            Profile = std::make_unique<Vulkan::CNNProfile>(Context, Denoise ? "ArtCNNDN" : "ArtCNN", PassCount);
+        profile = Profile.get();
+        profile->Begin(command, width, height, layers, false);
+    }
     for(u32 pass=0;pass<PassCount;++pass)
     {
         vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,Pipelines[pass]);
@@ -113,6 +106,7 @@ void VulkanArtCNN::RecordSource(VkCommandBuffer command,u32 inputOffset,u32 outp
         vkCmdDispatch(command,(width*dispatchScale+7)/8,(height*dispatchScale+7)/8,layers);
         const VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER,nullptr,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT};
         vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&ready,0,nullptr,0,nullptr);
+        if (profile) profile->Mark(command);
     }
 }
 

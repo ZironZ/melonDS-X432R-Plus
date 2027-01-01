@@ -82,10 +82,17 @@ VkPipeline VulkanScanoutPipelines::Get(Variant variant)
         if (key == variant) return pipeline;
 
     const char* name = variant.Program == VulkanScanoutProgram::Native ? "ScanoutNative" :
+        variant.Program == VulkanScanoutProgram::CachedArtworkNoText ? "ScanoutArtworkNoText" :
         variant.Program == VulkanScanoutProgram::CachedArtwork ? "ScanoutEnhancedArtwork" :
         variant.Program == VulkanScanoutProgram::Spline36 ? "ScanoutEnhancedSpline36" : "ScanoutEnhanced";
     const auto shader = ScanoutShader(variant.Program, variant.SeparateLCD, variant.Supersample);
     const auto pipeline = Vulkan::CreateComputePipeline(Context, PipelineLayout, shader, name);
+    if (!pipeline && variant.Program == VulkanScanoutProgram::CachedArtworkNoText)
+    {
+        // The full pipeline accepts the same inputs. Keep a single owner in Programs.
+        variant.Program = VulkanScanoutProgram::CachedArtwork;
+        return Get(variant);
+    }
     if (pipeline) Programs.emplace_back(variant, pipeline);
     return pipeline;
 }
@@ -253,6 +260,14 @@ bool VulkanScanoutPass::Submit(VkImageView raster, const CaptureTransfers& captu
     vkCmdPipelineBarrier(Command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          0, 1, &toCopy, 0, nullptr, 0, nullptr);
+    if (capture.ReadbackTarget)
+    {
+        vkCmdCopyBuffer(Command, Output.Handle, capture.ReadbackTarget, 1, &capture.ReadbackRegion);
+        const VkMemoryBarrier toHost {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
+        vkCmdPipelineBarrier(Command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                             0, 1, &toHost, 0, nullptr, 0, nullptr);
+    }
     if (vkEndCommandBuffer(Command) != VK_SUCCESS || vkResetFences(device, 1, &Fence) != VK_SUCCESS)
         return false;
     VkSubmitInfo submit {VK_STRUCTURE_TYPE_SUBMIT_INFO};

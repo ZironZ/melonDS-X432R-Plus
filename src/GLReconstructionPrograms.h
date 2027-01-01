@@ -19,8 +19,10 @@
 #ifndef GL_RECONSTRUCTION_PROGRAMS_H
 #define GL_RECONSTRUCTION_PROGRAMS_H
 
-#include "OpenGLSupport.h"
+#include "GLUniformLocations.h"
+#include "LocalizedArtworkCoverage.h"
 #include "RendererSettings.h"
+#include <array>
 
 namespace melonDS
 {
@@ -30,16 +32,18 @@ namespace melonDS
 class GLReconstructionPrograms
 {
 public:
-    GLReconstructionPrograms() = default;
+    explicit GLReconstructionPrograms(bool cnnHalf = false, bool cuNNyVectors = false)
+        : RequestCNNHalf(cnnHalf), CuNNyVectors(cuNNyVectors) {}
     ~GLReconstructionPrograms();
     GLReconstructionPrograms(const GLReconstructionPrograms&) = delete;
     GLReconstructionPrograms& operator=(const GLReconstructionPrograms&) = delete;
 
     bool EnsureSpline36Programs();
-    bool EnsureArtCNNComputePrograms();
+    bool EnsureArtCNNComputePrograms(int model = -1);
     bool EnsureNNEDI3ComputePrograms();
     bool EnsureCuNNyPrograms();
     GLuint GetLocalizedAffinePatch();
+    void BindSpriteCoverage(const LocalizedArtworkCoverage& coverage,LocalizedArtworkCoverage::Padding padding);
 
     GLuint Spline36Row() const { return Spline36RowShader; }
     GLuint Spline36Column() const { return Spline36ColumnShader; }
@@ -52,7 +56,11 @@ public:
     GLuint CuNNyOutput(int model) const { return CuNNyOutShaders[model]; }
 
 private:
+    const bool RequestCNNHalf;
+    const bool CuNNyVectors;
     GLuint LocalizedAffinePatchShader {};
+    GLuint SpriteCoverageTexture {};
+    std::vector<u32> SpriteCoverageCells;
     bool LocalizedAffinePatchAttempted = false;
     GLuint Spline36RowShader {};
     GLuint Spline36ColumnShader {};
@@ -66,11 +74,34 @@ private:
     GLuint CuNNyOutShaders[RendererSettings::GLCuNNyModelCount] {};
     bool CuNNyProgramsReady = false;
     bool CuNNyProgramsFailed = false;
-    bool ArtCNNComputeProgramsReady = false;
-    bool ArtCNNComputeProgramsFailed = false;
+    std::array<bool, RendererSettings::GLArtCNNModelCount> ArtCNNComputeProgramsReady {};
+    std::array<bool, RendererSettings::GLArtCNNModelCount> ArtCNNComputeProgramsFailed {};
     bool NNEDI3ComputeProgramsReady = false;
     bool NNEDI3ComputeProgramsFailed = false;
 };
+
+inline void SetArtCNNComputeSizeUniforms(OpenGL::UniformLocations& uniforms, GLuint shader,
+                                         int nativeWidth, int nativeHeight)
+{
+    auto setSize = [&](const char* size, const char* point, GLfloat w, GLfloat h)
+    {
+        uniforms.Set2f(shader, size, w, h);
+        uniforms.Set2f(shader, point, 1.0f / w, 1.0f / h);
+    };
+    const GLfloat width = (GLfloat)nativeWidth;
+    const GLfloat height = (GLfloat)nativeHeight;
+    const GLfloat width2x = width * 2.0f;
+    const GLfloat height2x = height * 2.0f;
+
+    setSize("LUMA_size", "LUMA_pt", width, height);
+    setSize("conv2d_size", "conv2d_pt", width2x, height2x);
+    setSize("conv2d_1_size", "conv2d_1_pt", width2x, height2x);
+    setSize("conv2d_2_size", "conv2d_2_pt", width2x, height2x);
+    setSize("conv2d_3_size", "conv2d_3_pt", width2x, height2x);
+    setSize("conv2d_4_size", "conv2d_4_pt", width2x, height2x);
+    setSize("conv2d_5_size", "conv2d_5_pt", width2x, height2x);
+    setSize("conv2d_6_size", "conv2d_6_pt", width, height);
+}
 
 }
 

@@ -87,55 +87,18 @@ vec4 SampleCachedTextureNearest(vec3 texcoord)
     return texelFetch(CurTexture, ivec3(texelCoord, int(texcoord.z)), 0) * (255.0 / uTextureNormalize);
 }
 
-vec4 SampleCachedTextureAtLod(vec3 texcoord, float lod)
-{
-    return textureLod(CurTexture, texcoord, lod) * (255.0 / uTextureNormalize);
-}
-
 vec4 SampleCachedTexture(vec3 texcoord)
 {
-    vec2 texSize = vec2(textureSize(CurTexture, 0).xy);
-    vec2 dx = dFdx(texcoord.xy) * texSize;
-    vec2 dy = dFdy(texcoord.xy) * texSize;
-    float lenX = length(dx);
-    float lenY = length(dy);
-    float majorLen = max(lenX, lenY);
-    float minorLen = max(min(lenX, lenY), 0.00001);
-
-    if (majorLen <= 1.0)
-        return SampleCachedTextureAtLod(texcoord, 0.0);
-
-    vec2 majorVec = lenX >= lenY ? dx : dy;
-    float sampleCountF = 1.0;
-    float maxAniso = float(TEXTURE_ANISOTROPY);
-    float effectiveMinor = minorLen;
-    float ratio = majorLen / minorLen;
-    if (ratio > 1.0)
-    {
-        sampleCountF = min(maxAniso, floor(ratio + 0.5));
-        effectiveMinor = max(minorLen, majorLen / maxAniso);
-        if (effectiveMinor < 1.0)
-            sampleCountF = max(1.0, floor(sampleCountF * effectiveMinor + 0.5));
-    }
-
-    float lod = log2(max(effectiveMinor, 1.0));
-    if (sampleCountF <= 1.0)
-        return SampleCachedTextureAtLod(texcoord, lod);
-
-    vec2 axisDir = length(majorVec) > 0.0 ? normalize(majorVec) / texSize : vec2(0.0);
-    vec2 span = axisDir * (0.5 * majorLen);
-    int sampleCount = int(sampleCountF);
-    vec4 accum = vec4(0.0);
-    for (int i = 0; i < TEXTURE_ANISOTROPY; i++)
-    {
-        if (i >= sampleCount)
-            break;
-
-        float t = (float(i) + 0.5) / sampleCountF;
-        vec2 uv = texcoord.xy + mix(-span, span, t);
-        accum += SampleCachedTextureAtLod(vec3(uv, texcoord.z), lod);
-    }
-    return accum / sampleCountF;
+    vec2 dx = dFdx(texcoord.xy);
+    vec2 dy = dFdy(texcoord.xy);
+#ifdef MANUAL_AF_TAPS
+    bool transition = (fPolygonAttr.x & (1 << 12)) != 0;
+    vec4 inset = transition ? vec4(0.0) : fTexcoordInsetBounds;
+    vec4 texel = ManualSample(CurTexture,texcoord,dx,dy,vec2(textureSize(CurTexture,0).xy),inset.xy,inset.zw);
+#else
+    vec4 texel = textureGrad(CurTexture,texcoord,dx,dy);
+#endif
+    return texel * (255.0 / uTextureNormalize);
 }
 #else
 vec4 SampleCachedTextureNearest(vec3 texcoord)
@@ -260,7 +223,7 @@ void main()
             oAttr.r = float((fPolygonAttr.x >> 24) & 0x3F) / 63.0;
             oAttr.g = 0;
             oAttr.b = float((fPolygonAttr.x >> 15) & 0x1);
-            oAttr.a = 1;
+            oAttr.a = 0; // Opaque surface for optional display-only SSAO.
         }
         else
         {

@@ -21,6 +21,9 @@ public:
         bool DebugTint = false;
         bool LegacyUnderlay = false;
         bool LiveAffineArtwork = false;
+        // Half-open native bounds on one certified LCD, empty by default.
+        u32 PaneScreens = 0;
+        std::array<u32,4> PaneBounds {};
         // Only fragmentation hands LCD encoding to the final filter. A
         // localized HUD patch still needs the normal Hybrid surroundings.
         std::array<u32,12> FinalRows {}, FilteredRows {};

@@ -40,7 +40,12 @@ constexpr u32 OrdinaryWindowWords = OrdinaryLayerWords+6*Area*3;
 constexpr u32 ResolvedCaptureWords = OrdinaryWindowWords+3*Area;
 constexpr u32 LiveBlackWords = ResolvedCaptureWords+4*Area;
 constexpr u32 LiveWhiteWords = LiveBlackWords+Area;
-constexpr u32 NativeOutputBytes = (LiveWhiteWords+Area)*sizeof(u32);
+// Keep regular probes and capture companions intact until all rows qualify.
+constexpr u32 PaneBlackWords = LiveWhiteWords+Area;
+constexpr u32 PaneWhiteWords = PaneBlackWords+Area;
+constexpr u32 PaneInputWords = PaneWhiteWords+Area;
+constexpr u32 PaneMetadataWords = PaneInputWords+2*Area;
+constexpr u32 NativeOutputBytes = (PaneMetadataWords+6*Area)*sizeof(u32);
 constexpr u32 LiveEndpointRecording = 1u<<6;
 constexpr u32 LiveAffineOBJ = 1u<<17;
 constexpr u32 OrdinaryLayerRecording = 1u<<3;
@@ -68,6 +73,7 @@ constexpr u32 MaskedEdgeArtwork = 1u<<24;
 constexpr u32 MaskedEdgeBackground = 1u<<23;
 constexpr u32 MaskedEdgeSprite = 1u<<14;
 constexpr u32 HybridBitmapStack = 1u<<15;
+constexpr u32 OrderedCoverage = 1u<<2;
 constexpr u32 FractionalBackgroundShift = 4; // One bit per BG, including text BG0 and BG1.
 constexpr u32 FractionalTextBackground = 1u<<18;
 constexpr u32 OpaqueBackgroundUnderlay = 1u<<31; // BG artwork offset flag
@@ -354,7 +360,12 @@ void main()
 )";
 }
 
-enum class VulkanScanoutProgram { Native, Enhanced, Spline36, CachedArtwork };
+enum class VulkanScanoutProgram { Native, Enhanced, Spline36, CachedArtwork, CachedArtworkNoText };
+
+inline constexpr bool IsCachedScanout(VulkanScanoutProgram program)
+{
+    return program == VulkanScanoutProgram::CachedArtwork || program == VulkanScanoutProgram::CachedArtworkNoText;
+}
 
 inline std::string ScanoutShader(VulkanScanoutProgram program = VulkanScanoutProgram::Native,bool independentLCD = false,
                                  bool supersample = false)
@@ -379,6 +390,7 @@ inline std::string ScanoutShader(VulkanScanoutProgram program = VulkanScanoutPro
         "u, MaskedEdgeBackground=" + std::to_string(VulkanScanoutLayout::MaskedEdgeBackground) +
         "u, MaskedEdgeSprite=" + std::to_string(VulkanScanoutLayout::MaskedEdgeSprite) +
         "u, HybridBitmapStack=" + std::to_string(VulkanScanoutLayout::HybridBitmapStack) +
+        "u, OrderedCoverage=" + std::to_string(VulkanScanoutLayout::OrderedCoverage) +
         "u, FractionalBackgroundShift=" + std::to_string(VulkanScanoutLayout::FractionalBackgroundShift) +
         "u, FractionalTextBackground=" + std::to_string(VulkanScanoutLayout::FractionalTextBackground) +
         "u, OpaqueBackgroundUnderlay=" + std::to_string(VulkanScanoutLayout::OpaqueBackgroundUnderlay) +
@@ -395,7 +407,8 @@ inline std::string ScanoutShader(VulkanScanoutProgram program = VulkanScanoutPro
     {
         source += "#define SCANOUT_ENHANCED\n";
         if (independentLCD) source += "#define SCANOUT_NATIVE_LCD\n";
-        if (program==VulkanScanoutProgram::CachedArtwork) source += "#define SCANOUT_ARTWORK\n";
+        if (IsCachedScanout(program)) source += "#define SCANOUT_ARTWORK\n";
+        if (program==VulkanScanoutProgram::CachedArtworkNoText) source += "#define OMIT_FRACTIONAL_TEXT\n";
         if (supersample) source += "#define SCANOUT_ARTWORK_SUPERSAMPLE\n";
         if (program==VulkanScanoutProgram::Spline36) source += "#define SCANOUT_INLINE_FILTER\n";
     }
@@ -407,6 +420,10 @@ inline std::string ScanoutShader(VulkanScanoutProgram program = VulkanScanoutPro
             "u, HybridRows=" + std::to_string(HybridRowsWords) +
             "u, HybridMetadata=" + std::to_string(HybridMetadataWords) +
             "u, HybridBlack=" + std::to_string(HybridBlackWords) +
+            "u, PaneInput=" + std::to_string(PaneInputWords) +
+            "u, PaneMetadata=" + std::to_string(PaneMetadataWords) +
+            "u, PaneBlack=" + std::to_string(PaneBlackWords) +
+            "u, PaneWhite=" + std::to_string(PaneWhiteWords) +
             "u, LiveBlack=" + std::to_string(LiveBlackWords) +
             "u, LiveWhite=" + std::to_string(LiveWhiteWords) +
             "u, LiveEndpointRecording=" + std::to_string(LiveEndpointRecording) +
@@ -1180,6 +1197,12 @@ uint diagnosticScene(uint color,uint tag,uint mode,bool live,bool filtered)
     return packed(uvec3(round(rgb*255.0))>>2u,RGB6Shift)|0xff000000u;
 }
 struct TextArtworkUnderlay { NativeLayerPair Pair; uint Layer; uint NativeText; float Coverage; };
+#ifdef SCANOUT_ARTWORK
+// Private to this invocation. Retain all visible operands until the final
+// coverage decision instead of losing layers below the native top pair.
+uvec4 orderedColors;
+vec4 orderedWeights;
+#endif
 bool hasSpriteSamples(uint y,uint engine)
 {
 #ifdef SCANOUT_ARTWORK
@@ -1207,6 +1230,9 @@ NativeLayerPair collectLayers(uint y,uint engine,uint x,bool includeOBJ,out uint
     // The supersampling path decides OBJ ownership separately at each tap.
     // Otherwise the winning layer decides how to resolve coverage below.
     directionMask=(e.stackOptions&AffineArtworkSupersample)==0u;
+    orderedColors=uvec4(0u);
+    orderedWeights=vec4(1.0);
+#ifndef OMIT_FRACTIONAL_TEXT
     // Resolve only the front eligible text plane fractionally. Its lower
     // companions (including other filtered text) remain ordinary operands.
     uint textLayer=4u,textKey=26u;
@@ -1217,11 +1243,13 @@ NativeLayerPair collectLayers(uint y,uint engine,uint x,bool includeOBJ,out uint
             // select the lower operand of a semitransparent sprite.
             bool neutral=(e.blend&192u)==0u || ((e.blend&128u)!=0u && (e.factors&0x1f0000u)==0u);
             if ((e.layers&mask&(1u<<layer))!=0u && (neutral || (e.blend&(0x101u<<layer))==0u) &&
-                e.bg[layer].type<=1u && (e.bg[layer].artwork&OpaqueBackgroundUnderlay)==0u && key<textKey) {
+                e.bg[layer].type<=1u && e.bg[layer].artwork!=0xffffffffu &&
+                (e.bg[layer].artwork&OpaqueBackgroundUnderlay)==0u && key<textKey) {
                 textLayer=layer;
                 textKey=key;
             }
         }
+#endif
 #endif
     for (uint layer=0u;layer<4u;layer++) {
         if ((e.layers & mask & (1u<<layer))==0u) continue;
@@ -1229,12 +1257,16 @@ NativeLayerPair collectLayers(uint y,uint engine,uint x,bool includeOBJ,out uint
         uint footprint;
         uint color=sampleBackground(y,engine,layer,x,coverage,footprint,centered,directionMask);
 #ifdef SCANOUT_ARTWORK
+        if ((e.stackOptions&OrderedCoverage)!=0u) {
+            orderedColors[layer]=color;
+            if (color!=0u) orderedWeights[layer]=clamp(coverage,0.0,1.0);
+        }
         if (coverage>0.0 && coverage<1.0) {
             if (layer==2u) bg2Edge=footprint;
             if (layer==3u) bg3Edge=footprint;
         }
 #endif
-#ifdef SCANOUT_ARTWORK
+#if defined(SCANOUT_ARTWORK) && !defined(OMIT_FRACTIONAL_TEXT)
         if ((e.stackOptions&FractionalTextBackground)!=0u) {
             if (layer==textLayer) {
                 under.Layer=layer;
@@ -1301,6 +1333,7 @@ uint resolveArtworkBackground(NativeLayerPair layers,uint scene,float coverage,u
 
 uint composeArtwork(NativeLayerPair under,float underCoverage,uint mask,uint y,uint engine,uint x,ivec2 phase,uvec3 first,uvec3 second);
 
+#ifndef OMIT_FRACTIONAL_TEXT
 uint completeTextArtworkEndpoint(NativeLayerPair bg,float coverage,uint mask,uint y,uint engine,uint x,uvec3 sprite)
 {
     if ((e.stackOptions&AffineArtworkCoverage)!=0u && uintBitsToFloat(sprite.z)<1.0)
@@ -1351,6 +1384,7 @@ uint resolveTextArtwork(TextArtworkUnderlay under,uint mask,uint y,uint engine,u
         ivec4(ivec3(rgb6(covered)),0),coverage).rgb),RGB6Shift)|0xff000000u;
 }
 #endif
+#endif
 #ifdef SCANOUT_ARTWORK
 uint composeArtwork(NativeLayerPair under,float underCoverage,uint mask,uint y,uint engine,uint x,ivec2 phase,uvec3 first,uvec3 second)
 {
@@ -1387,6 +1421,84 @@ uint composeArtwork(NativeLayerPair under,float underCoverage,uint mask,uint y,u
     color+=vec3(underlay)*remaining;
     return packed(uvec3(clamp(color+0.5,0.0,63.0)),RGB6Shift)|0xff000000u;
 }
+// A completed scene only depends on its first two visible backgrounds.
+// Accumulate their joint coverage in priority order. Choices behind the
+// second winner sum to one, including when artwork exposes the BG pair.
+uint resolveOrderedLayers(uint y,uint engine,uint x,uint mask,uint raster,bool fractionalOBJ)
+{
+    const uint backdropSlot=16u;
+    const uint emptySlot=17u;
+    uint backdrop=paletteColor(y,engine,0u,32u);
+    uvec4 colors=orderedColors;
+    vec4 weights=orderedWeights;
+    NativeLayerPair bg3D=insert3D(NativeLayerPair(backdrop,0u,26u,27u),mask,y,engine,raster);
+    if (bg3D.FirstKey<26u) {
+        // Raster replaces BG0. Its alpha belongs to the native color effect.
+        colors.x=bg3D.First;
+        weights.x=1.0;
+    }
+    bool hasOBJ=(e.layers&mask&16u)!=0u && hasSpriteSamples(y,engine);
+    uvec3 obj=uvec3(0u);
+    if (hasOBJ) obj=mosaicObject(y,engine,x,false);
+    bool artwork=hasOBJ && fractionalOBJ;
+    bool secondTargets=(e.blend&0x3f00u)!=0u;
+    bool plain=!artwork && (e.blend&192u)==0u &&
+        (!secondTargets || (bg3D.FirstKey==26u && LayerTagSpecial(obj.x>>24u)==0u));
+
+    // One bit per (priority, BG number). The low bit wins ties. Keep
+    // native order keys for inserting OBJ, which wins a tie with any BG.
+    uint live=1u<<backdropSlot;
+    for (uint i=0u;i<4u;++i)
+        if ((colors[i]>>24u)!=0u) live|=1u<<((e.cnt[i]&3u)*4u+i);
+
+    float remaining=1.0;
+    vec3 sum=vec3(0);
+    while (live!=0u && remaining>0.0) {
+        uint slot=uint(findLSB(live));
+        live&=live-1u;
+        uint i=slot&3u;
+        uint first=slot==backdropSlot?backdrop:colors[i];
+        uint key=slot==backdropSlot?26u:LayerOrderKey(i,slot>>2u);
+        float coverage=slot==backdropSlot?1.0:weights[i];
+        float weight=remaining*coverage;
+        remaining*=1.0-coverage;
+
+        NativeLayerPair front=NativeLayerPair(first,0u,key,27u);
+        if (!artwork && hasOBJ) front=InsertNativeLayer(front,obj.x,4u,obj.y&3u);
+        if (plain) {
+            sum+=weight*vec3(rgb6(front.First));
+            continue;
+        }
+        // A sprite in front already fixes both operands. Fractional artwork
+        // also needs the original BG pair for the uncovered part of the edge.
+        bool needsSecond=artwork || (front.FirstKey==key && secondTargets &&
+            ((e.blend&192u)==64u || LayerTagSpecial(first>>24u)!=0u));
+        uint tail=needsSecond?live:0u;
+        for (;;) {
+            uint next=tail==0u?emptySlot:uint(findLSB(tail));
+            uint j=next&3u;
+            float secondCoverage=next>=backdropSlot?1.0:weights[j];
+            NativeLayerPair pair=front;
+            if (next<emptySlot) {
+                uint secondKey=next==backdropSlot?26u:LayerOrderKey(j,next>>2u);
+                if (secondKey<pair.SecondKey) {
+                    pair.Second=next==backdropSlot?backdrop:colors[j];
+                    pair.SecondKey=secondKey;
+                }
+            }
+            uint color;
+            if (artwork)
+                color=composeArtwork(pair,1.0,mask,y,engine,x,ivec2(0),obj,objectBehind[engine][x]);
+            else color=completeLayers(pair,mask,y,engine,1.0,0u);
+            sum+=weight*secondCoverage*vec3(rgb6(color));
+            if (secondCoverage==1.0) break;
+            weight*=1.0-secondCoverage;
+            tail&=tail-1u;
+        }
+    }
+    return packed(uvec3(clamp(sum+0.5,0.0,63.0)),RGB6Shift)|0xff000000u;
+}
+
 #endif
 #ifndef SCANOUT_ENHANCED
 void storeOrdinaryPair(uint plane,uint y,uint x,NativeLayerPair pair,uint mask,uint engine)
@@ -1564,7 +1676,8 @@ void main() {
 #endif
             raw=texelFetch(raster,sampleAt,0).r;
 #ifdef SCANOUT_NATIVE_LCD
-            rawLCD=rasterState.independentLCD!=0u ? texelFetch(lcdRaster,ivec2(sx,row.y),0).r : raw;
+            ivec2 lcdAt=textureSize(lcdRaster,0).x==256 ? ivec2(sx,row.y) : sampleAt;
+            rawLCD=rasterState.independentLCD!=0u ? texelFetch(lcdRaster,lcdAt,0).r : raw;
 #endif
         }
         uint captureColor=raw;
@@ -1575,7 +1688,8 @@ void main() {
             uint pixel=0xffffffffu;
 #ifndef SCANOUT_ENHANCED
             uint unbright=0u, filteredInput=0u, sceneTag=32u;
-            uint black=0u, white=0u;
+            uint black=0u, white=0u, paneUnder=0u;
+            uvec3 paneLayers=uvec3(0u);
             uvec3 metadata=uvec3(0);
             bool live=false, resolvedVisible=false;
             uint moviePixel=e.mode==2u ? e.movieControl : 0u;
@@ -1676,6 +1790,13 @@ void main() {
                     uint tag=pair.First>>24u;
                     bool affineOwner=LayerTagMask(tag)==16u && (mosaicObject(y,engine,x,false).y&32u)!=0u;
 #ifdef SCANOUT_ARTWORK
+                    if ((e.stackOptions&OrderedCoverage)!=0u && !captureEngine && e.layerOutput==0u) {
+#ifdef SCANOUT_NATIVE_LCD
+                        scene=resolveOrderedLayers(y,engine,x,mask,rawLCD,fractionalOBJ);
+#else
+                        scene=resolveOrderedLayers(y,engine,x,mask,raw,fractionalOBJ);
+#endif
+                    } else {
                     if (backgroundCoverage<1.0 && e.bg[0].type==6u && (mask&e.layers&1u)!=0u && (raw>>24u)!=0u) {
                         // A partially covered BG can be either side of a 3D
                         // blend. Resolve the uncovered endpoint without it,
@@ -1707,8 +1828,11 @@ void main() {
                         NativeLayerPair under=insert3D(backgrounds,mask,y,engine,raw);
                         scene=composeArtwork(under,underCoverage,mask,y,engine,x,ivec2(0),objectRow[engine][x],objectBehind[engine][x]);
                     }
+#ifndef OMIT_FRACTIONAL_TEXT
                     if (!captureEngine && textUnder.Layer<4u)
                         scene=resolveTextArtwork(textUnder,mask,y,engine,x,scene);
+#endif
+                    }
                     if (windowWeight<255u) {
                         uint backdrop=paletteColor(y,engine,0u,32u);
                         scene=packed(uvec3(ResolvePresentationCoverage(ivec4(ivec3(rgb6(backdrop)),0),
@@ -1728,7 +1852,7 @@ void main() {
 #ifdef SCANOUT_ARTWORK
                         // The Hybrid foreground companion consumes RGB only.
                         // Its spare alpha bits carry both silhouettes for the
-                        // late LCD patch, without touching LCD or capture data.
+                        // ordered Hybrid resolve, without touching LCD or capture data.
                         if ((e.stackOptions&ForegroundPaneMask)!=0u) {
                             uint owners=affineOwner ? 1u : 0u;
                             if (gl_WorkGroupID.x==0u && nativePaneAffineOwner(y,engine,x)) owners|=2u;
@@ -1816,6 +1940,18 @@ void main() {
                             if ((src.hybrid&1u)!=0u && row.y==y) {
                                 live=true;
                                 resolvedVisible=(color>>24u)!=0u;
+                                // The CPU checks an opaque tiled pane, neutral layer effects
+                                // and ordinary OBJ. Exclude only a winning affine sample.
+                                uint secondLayer=LayerTagMask(pair.Second>>24u);
+                                if ((e.stackOptions&ForegroundPaneMask)!=0u &&
+                                    LayerTagMask(pair.First>>24u)==16u && (secondLayer&14u)!=0u &&
+                                    (mosaicObject(y,engine,x,centeredLCD).y&32u)!=0u)
+                                {
+                                    paneUnder=brightnessBGRA(pair.Second,0u)|0xff000000u;
+                                    NativeLayerPair exposed=NativeLayerPair(pair.Second,paletteColor(y,engine,0u,32u),pair.SecondKey,26u);
+                                    paneLayers=uvec3(NativeRGBA8(exposed.First),NativeRGBA8(exposed.Second),
+                                        NativeLayerMetadata(exposed,mask,e.blend,e.factors));
+                                }
                                 scanoutEndpoints(pair,LayerOrderKey(0u,e.cnt[0]&3u),mask,e.blend,e.factors,
                                     coverage,src.resolve3D,scene,black,white);
                                 metadata=uvec3(NativeRGBA8(only2D.First),NativeRGBA8(only2D.Second),
@@ -1975,6 +2111,18 @@ void main() {
                     words[HybridBlack+i]=blackPixel;
                     uint whitePixel=probes ? brightnessBGRA(white,0u)&0xfffcfcfcu : blackPixel;
                     words[HybridWhite+i]=whitePixel;
+                    // An all-row decision is made only after scanout. Keep
+                    // guest data, normal fallback and layer metadata untouched.
+                    if ((src.hybrid&1u)!=0u) {
+                        words[PaneInput+i]=(paneUnder!=0u ? paneUnder : finalColor)&0xfffcfcfcu;
+                        for (uint j=0u;j<3u;++j)
+                            words[PaneMetadata+i*3u+j]=paneUnder!=0u ? paneLayers[j] : metadata[j];
+                    }
+                    if (live && (src.hybrid&1u)!=0u) {
+                        uint k=y*256u+x;
+                        words[PaneBlack+k]=paneUnder!=0u ? (paneUnder&0xfffcfcfcu) : blackPixel;
+                        words[PaneWhite+k]=paneUnder!=0u ? (paneUnder&0xfffcfcfcu) : whitePixel;
+                    }
                     if (live && captureEngine && (src.hybrid&LiveEndpointRecording)!=0u) {
                         // A sprite-free probe pair prevents the filter from
                         // spreading the original jagged silhouette past its edge.
@@ -2040,7 +2188,7 @@ void main() {
 #endif
 }
 )")))));
-    return program==VulkanScanoutProgram::CachedArtwork ?
+    return IsCachedScanout(program) ?
         WithResolvedOrdinaryOBJ(WithVulkanResolvedOBJFetch(std::move(source))) : source;
 }
 }

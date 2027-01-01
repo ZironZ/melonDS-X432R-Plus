@@ -27,8 +27,7 @@
 #version 430 core
 #ifndef VULKAN_ARTCNN
 #define ARTCNN_BIAS_LAST false
-#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
-#ifdef GL_EXT_shader_explicit_arithmetic_types_float16
+#ifdef MELONDS_CNN_FP16
 #   define V4 f16vec4
 #   define M4 f16mat4
 #   define F float16_t
@@ -312,8 +311,8 @@ void main() {
         result2 += bias2;
         result3 += bias3;
     }
-    imageStore(out_image, output_base + ivec2(0, 0), max(result0, V4(0.0)));
-    imageStore(out_image, output_base + ivec2(1, 0), max(result1, V4(0.0)));
-    imageStore(out_image, output_base + ivec2(0, 1), max(result2, V4(0.0)));
-    imageStore(out_image, output_base + ivec2(1, 1), max(result3, V4(0.0)));
+    imageStore(out_image, output_base + ivec2(0, 0), max(vec4(result0), 0.0));
+    imageStore(out_image, output_base + ivec2(1, 0), max(vec4(result1), 0.0));
+    imageStore(out_image, output_base + ivec2(0, 1), max(vec4(result2), 0.0));
+    imageStore(out_image, output_base + ivec2(1, 1), max(vec4(result3), 0.0));
 }

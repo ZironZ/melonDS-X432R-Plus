@@ -27,6 +27,7 @@
 #include <QSignalBlocker>
 #include <QTimer>
 #include <QSpinBox>
+#include <QSlider>
 #include <QStyle>
 #include <QFormLayout>
 #include <QStandardItemModel>
@@ -195,8 +196,8 @@ void SetFinalUpscale3DFilterCombo(QComboBox* combo, int filterIndex)
 
 void PopulateAnisotropyCombo(QComboBox* combo)
 {
-    static const int levels[] = {1, 2, 4, 8, 16};
-    for (int i = 0; i < 5; i++)
+    static const int levels[] = {1, melonDS::RendererSettings::TextureFilterSettings::Trilinear, 2, 4, 8, 16};
+    for (int i = 0; i < int(std::size(levels)); i++)
         combo->setItemData(i, levels[i]);
 }
 
@@ -244,7 +245,7 @@ void SetLayoutVisible(QLayout* layout, bool visible)
     }
 }
 
-void SetCompactGridOptions(QGridLayout* layout, std::initializer_list<std::pair<QWidget*, bool>> options, int columns)
+bool SetCompactGridOptions(QGridLayout* layout, std::initializer_list<std::pair<QWidget*, bool>> options, int columns)
 {
     for (const auto& option : options)
     {
@@ -261,6 +262,7 @@ void SetCompactGridOptions(QGridLayout* layout, std::initializer_list<std::pair<
         layout->addWidget(option.first, visibleIndex / columns, visibleIndex % columns);
         visibleIndex++;
     }
+    return visibleIndex > 0;
 }
 
 void CopyWhatsThis(QWidget* target, const QWidget* source)
@@ -411,20 +413,20 @@ void VideoSettingsDialog::setEnabled()
     const bool textureAdvanced=textureControls&&ui->cbAdvancedVideoSettings->isChecked();
     const bool vulkanTextureScaling=vulkanEnhanced&&ui->cb3DTextureScaling->isChecked();
     const bool alphaMipControls=glSettings||vulkanTextures;
-    bool anisotropicFiltering = textureControls && (ReadAnisotropyCombo(ui->cbx3DTextureAnisotropy) > 1);
-    bool alphaAwareFiltering = alphaMipControls && anisotropicFiltering && ui->cb3DTextureFilterMipmapAlphaHandling->isChecked();
+    bool textureFiltering = textureControls && (ReadAnisotropyCombo(ui->cbx3DTextureAnisotropy) != 1);
+    bool alphaAwareFiltering = alphaMipControls && textureFiltering && ui->cb3DTextureFilterMipmapAlphaHandling->isChecked();
     const int sourceMipScale=std::min(vulkanScale(), melonDS::RendererSettings::MaxVulkanTextureScale);
-    const bool vulkanSourceMips=vulkanTextureScaling&&(sourceMipScale>1 && (sourceMipScale&(sourceMipScale-1))==0)&&anisotropicFiltering;
+    const bool vulkanSourceMips=vulkanTextureScaling&&(sourceMipScale>1 && (sourceMipScale&(sourceMipScale-1))==0)&&textureFiltering;
     const bool vulkanSourceMipAlpha=vulkanSourceMips&&ui->cb3DTextureScalingSourceMips->isChecked();
     bool textureScalingVisible = textureControls && ui->cb3DTextureScaling->isChecked();
     const bool textureScalingActive = textureScalingVisible && (glSettings || vulkanEnhanced);
     auto textureScalingAlgorithm = melonDS::RendererSettings::GetScaleAlgorithm(ReadScaleAlgorithmCombo(ui->cbx3DTextureScalingAlgorithm));
-    bool spriteUVInsetApplicable = (glSettings||vulkanEnhanced) && (anisotropicFiltering || textureScalingVisible || vulkanTextureScaling);
-    bool smart2DFilteringApplicable = textureControls && (anisotropicFiltering || textureScalingVisible || vulkanTextureScaling);
+    bool spriteUVInsetApplicable = (glSettings||vulkanEnhanced) && (textureFiltering || textureScalingVisible || vulkanTextureScaling);
+    bool smart2DFilteringApplicable = textureControls && (textureFiltering || textureScalingVisible || vulkanTextureScaling);
     bool edgeExtendApplicable = (glSettings && textureScalingVisible)||vulkanTextureScaling;
     bool spriteUVInsetVisible = textureAdvanced && spriteUVInsetApplicable;
     bool smart2DFilteringVisible = textureAdvanced && smart2DFilteringApplicable;
-    bool translucentTextureGuardApplicable = textureControls && anisotropicFiltering;
+    bool translucentTextureGuardApplicable = textureControls && textureFiltering;
     bool translucentTextureGuardVisible = textureAdvanced && translucentTextureGuardApplicable;
     bool highRes3D = ui->cbxGLResolution->currentIndex() > 0;
     bool gpuTextureAlgorithm = glSettings && ui->cb3DTextureScaling->isChecked();
@@ -441,18 +443,23 @@ void VideoSettingsDialog::setEnabled()
     }
     ui->cbSoftwareThreaded->setEnabled(softwareRenderer);
     ui->cbxGLResolution->setEnabled(textureControls);
-    ui->cbBetterPolygons->setEnabled(renderer == renderer3D_OpenGL);
+    ui->cbBetterPolygons->setVisible(renderer == renderer3D_OpenGL);
+    if (experimentalUpscalingGroup)
+        experimentalUpscalingGroup->setVisible(textureAdvanced);
     ui->cbReadable3DTextureCache->setVisible(advancedSettings);
     ui->cbReadable3DTextureCache->setEnabled(renderer == renderer3D_OpenGL);
     setControlToolTip(ui->cbReadable3DTextureCache, tr("Classic OpenGL stores cached textures as RGBA8 for inspection. This option applies only to that renderer."));
     ui->cbx3DTextureAnisotropy->setEnabled(textureControls);
     ui->lbl3DTextureAnisotropy->setEnabled(textureControls);
+    const bool afEnabled = textureControls && ReadAnisotropyCombo(ui->cbx3DTextureAnisotropy) > 1;
+    ui->cbxAFImplementation->setEnabled(afEnabled);
+    ui->lblAFImplementation->setEnabled(afEnabled);
     ui->cb3DTexture2DAtlasProtection->setVisible(true);
     ui->cb3DTexture2DAtlasProtection->setEnabled(smart2DFilteringApplicable);
     ui->cbxComputeHiResCoords->setVisible(true);
-    SetLayoutVisible(ui->horizontalLayout3DTextureFilterMipDepth, textureAdvanced && anisotropicFiltering);
-    ui->cb3DTextureFilterBinaryAlphaHandling->setVisible(textureAdvanced && anisotropicFiltering);
-    ui->cb3DTextureFilterMipmapAlphaHandling->setVisible(textureAdvanced && alphaMipControls && anisotropicFiltering);
+    SetLayoutVisible(ui->horizontalLayout3DTextureFilterMipDepth, textureAdvanced && textureFiltering);
+    ui->cb3DTextureFilterBinaryAlphaHandling->setVisible(textureAdvanced && textureFiltering);
+    ui->cb3DTextureFilterMipmapAlphaHandling->setVisible(textureAdvanced && alphaMipControls && textureFiltering);
     ui->cb3DTextureFilterMipmapTopologyHandling->setVisible(textureAdvanced && alphaAwareFiltering);
     ui->cb3DTextureFilterMipmapSubrectHandling->setVisible(textureAdvanced && alphaAwareFiltering);
     ui->cb3DTextureFilterSmart2D->setVisible(smart2DFilteringVisible);
@@ -460,10 +467,10 @@ void VideoSettingsDialog::setEnabled()
     ui->cb3DTextureFilterSpriteUVInset->setVisible(spriteUVInsetVisible);
     ui->cb3DHighPrecisionTextureCoordinates->setVisible(
         textureAdvanced && (renderer == renderer3D_OpenGLCompute || vulkanTextures));
-    ui->cbx3DTextureFilterMipDepth->setEnabled(anisotropicFiltering);
-    ui->lbl3DTextureFilterMipDepth->setEnabled(anisotropicFiltering);
-    ui->cb3DTextureFilterBinaryAlphaHandling->setEnabled(anisotropicFiltering);
-    ui->cb3DTextureFilterMipmapAlphaHandling->setEnabled(alphaMipControls && anisotropicFiltering);
+    ui->cbx3DTextureFilterMipDepth->setEnabled(textureFiltering);
+    ui->lbl3DTextureFilterMipDepth->setEnabled(textureFiltering);
+    ui->cb3DTextureFilterBinaryAlphaHandling->setEnabled(textureFiltering);
+    ui->cb3DTextureFilterMipmapAlphaHandling->setEnabled(alphaMipControls && textureFiltering);
     ui->cb3DTextureFilterMipmapTopologyHandling->setEnabled(alphaAwareFiltering);
     ui->cb3DTextureFilterMipmapSubrectHandling->setEnabled(alphaAwareFiltering);
     ui->cb3DTextureFilterSmart2D->setEnabled(smart2DFilteringApplicable);
@@ -478,15 +485,16 @@ void VideoSettingsDialog::setEnabled()
     SetCompactGridOptions(ui->gridLayout3DTextureScalingOptions, {
         {ui->cb3DTextureScalingLegacyAlphaHandling, (advancedSettings && textureScalingVisible)||
             (textureAdvanced&&vulkanTextureScaling)},
-        {ui->cb3DTextureScalingQualityAlphaHandling, (advancedSettings && textureScalingVisible)||
-            (textureAdvanced&&vulkanTextures&&(vulkanTextureScaling||alphaAwareFiltering||vulkanSourceMipAlpha))},
-        {ui->cb3DTextureScalingNativeMipFloor, textureAdvanced && (textureScalingVisible||vulkanTextureScaling) && anisotropicFiltering},
-        {ui->cb3DTextureScalingSourceMips, (advancedSettings && textureScalingVisible && anisotropicFiltering)||
-            (textureAdvanced&&vulkanTextureScaling&&anisotropicFiltering)},
+        {ui->cb3DTextureScalingNativeMipFloor, textureAdvanced && (textureScalingVisible||vulkanTextureScaling) && textureFiltering},
+        {ui->cb3DTextureScalingSourceMips, (advancedSettings && textureScalingVisible && textureFiltering)||
+            (textureAdvanced&&vulkanTextureScaling&&textureFiltering)},
         {ui->cb3DHighPrecisionTextureCoordinates, textureAdvanced && (renderer == renderer3D_OpenGLCompute || vulkanTextures)},
         {ui->cb3DTextureFilterSpriteUVInset, spriteUVInsetVisible},
     }, 1);
     if (artifactOptionsLayout)
+    {
+        // The other edge controls require a subset of the same texture enhancements.
+        artifactGroup->setVisible(smart2DFilteringApplicable);
         SetCompactGridOptions(artifactOptionsLayout, {
             {ui->cb3DTexture2DAtlasProtection, true},
             {ui->cb3DTextureScalingAlphaXBRZ, !textureAdvanced},
@@ -494,22 +502,22 @@ void VideoSettingsDialog::setEnabled()
             {ui->cb3DTextureScalingEdgeExtendUnusedMargins, advancedSettings||(textureAdvanced&&vulkanTextureScaling)},
             {ui->reconstruction3DOptions, advancedSettings||(textureAdvanced&&vulkanTextureScaling)},
         }, 1);
+    }
     ui->cbx3DTextureScalingAlgorithm->setEnabled(textureScalingActive);
     ui->lbl3DTextureScalingAlgorithm->setEnabled(textureScalingActive);
     ui->cb3DTextureScalingFrequentChangePolicy->setEnabled(
         (glSettings && ui->cb3DTextureScaling->isChecked()) || vulkanTextureScaling);
     ui->cb3DTextureScalingDeferred->setEnabled(textureScalingActive);
     ui->cb3DTextureScalingNativeMipFloor->setEnabled(
-        textureControls && (textureScalingVisible||vulkanTextureScaling) && anisotropicFiltering);
+        textureControls && (textureScalingVisible||vulkanTextureScaling) && textureFiltering);
     ui->cb3DTextureScalingSourceMips->setEnabled(
-        (glSettings && ui->cb3DTextureScaling->isChecked() && anisotropicFiltering)||vulkanSourceMips);
+        (glSettings && ui->cb3DTextureScaling->isChecked() && textureFiltering)||vulkanSourceMips);
     ui->cb3DTextureScalingEdgeExtendUnusedMargins->setEnabled(edgeExtendApplicable);
     ui->cbReconstructCompatible3D->setEnabled((glSettings && ui->cb3DTextureScaling->isChecked())||
-        (vulkanTextureScaling&&!ui->cb3DTextureScalingSourceMips->isChecked()));
+        (vulkanTextureScaling&&!vulkanSourceMipAlpha));
     ui->cbReconstructCompatible3DEdgeContext->setEnabled(ui->cbReconstructCompatible3D->isEnabled() && ui->cbReconstructCompatible3D->isChecked());
     ui->cbReconstructCompatible3DFractionalAlpha->setEnabled(ui->cbReconstructCompatible3D->isEnabled() && ui->cbReconstructCompatible3D->isChecked());
     ui->cb3DTextureScalingLegacyAlphaHandling->setEnabled((glSettings && ui->cb3DTextureScaling->isChecked() && gpuTextureAlgorithm)||vulkanTextureScaling);
-    ui->cb3DTextureScalingQualityAlphaHandling->setEnabled(false);
     ui->cb3DTextureScalingAlphaXBRZ->setEnabled(textureScalingActive);
     if (textureAlphaRow) textureAlphaRow->setVisible(textureAdvanced && textureScalingVisible);
     if (textureAlphaCombo) textureAlphaCombo->setEnabled(textureScalingActive);
@@ -527,21 +535,22 @@ void VideoSettingsDialog::setEnabled()
     updateTabVisibility(ui->cbAdvancedVideoSettings->isChecked());
 }
 
-void VideoSettingsDialog::setAffineControlsVisible(bool hybrid, bool enabled, bool advanced)
+void VideoSettingsDialog::setAffineControlsVisible(bool active, bool advanced)
 {
+    const bool showDetails = active && advanced && ui->cbWholeScene2DScaleHybridStrictAffineHighRes->isChecked();
     SetCompactGridOptions(affineBasicLayout, {
-        {ui->cbWholeScene2DScaleHybridStrictAffineHighRes, hybrid},
-        {ui->cbWholeScene2DScaleHybridStrictAffineSourceEnhancement, advanced && enabled && hybrid},
+        {ui->cbWholeScene2DScaleHybridStrictAffineHighRes, active},
+        {ui->cbWholeScene2DScaleHybridStrictAffineSourceEnhancement, advanced && active},
     }, 1);
     SetCompactGridOptions(affineAssemblyLayout, {
-        {ui->cbWholeScene2DScaleHybridStrictAffineConnectedSources, advanced && enabled && hybrid},
-        {ui->cbWholeScene2DScaleHybridStrictAffineOpaqueAssemblies, advanced && enabled && hybrid},
+        {ui->cbWholeScene2DScaleHybridStrictAffineConnectedSources, showDetails},
+        {ui->cbWholeScene2DScaleHybridStrictAffineOpaqueAssemblies, showDetails},
     }, 1);
-    affineGroup->setVisible(hybrid);
-    affineGroup->setEnabled(enabled);
-    affineAssemblyGroup->setVisible(advanced);
-    affineReconstructionGroup->setVisible(advanced);
-    affineEdgeGroup->setVisible(advanced);
+    affineGroup->setVisible(active);
+    affineGroup->setEnabled(active);
+    affineAssemblyGroup->setVisible(showDetails);
+    affineReconstructionGroup->setVisible(showDetails);
+    affineEdgeGroup->setVisible(showDetails);
 }
 
 void VideoSettingsDialog::syncScreenScalingControls(int renderer)
@@ -582,6 +591,11 @@ void VideoSettingsDialog::syncScreenScalingControls(int renderer)
     const bool hybridActive = active && wholeSceneHybridMode;
     const bool native3D = ui->cbWholeScene2DScaleFinalUpscaleRender3DNative->isChecked();
     const bool supportsNative3D = Settings::SupportsNative3DProducer(mode);
+    if (ssao)
+    {
+        ssao->setEnabled(hardware);
+        updateSSAOStrengthVisibility();
+    }
     const bool showFinalUpscaleRender3DNative =
         wholeSceneEnabled && (wholeSceneFinalMode || (advancedSettings && supportsNative3D));
     const bool wholeSceneFinal3DResolve = active && supportsNative3D && scale > 1 && !native3D;
@@ -596,14 +610,15 @@ void VideoSettingsDialog::syncScreenScalingControls(int renderer)
 
     if (cutsceneGroup)
     {
-        cutsceneGroup->setVisible(ui->cbAdvancedVideoSettings->isChecked());
-        cutsceneGroup->setEnabled(hybridActive && scale > 1);
+        const bool cutscenesAvailable = hybridActive && scale > 1;
+        cutsceneGroup->setVisible(advancedSettings && cutscenesAvailable);
+        cutsceneGroup->setEnabled(cutscenesAvailable);
     }
     ui->cbWholeScene2DScale->setEnabled(hardware);
     SetLayoutVisible(ui->horizontalLayoutWholeScene2DScaleMode, wholeSceneEnabled);
     SetLayoutVisible(ui->horizontalLayoutWholeScene2DScaleAlgorithm, wholeSceneEnabled);
     SetLayoutVisible(ui->horizontalLayoutWholeScene2DScaleFragmentationFallback, advancedSettings && wholeSceneEnabled);
-    setAffineControlsVisible(hardware && wholeSceneHybridMode, hybridActive, advancedSettings);
+    setAffineControlsVisible(hybridActive, advancedSettings);
     SetCompactGridOptions(compatibilityLayout, {
         {ui->cbWholeScene2DScaleExactFinalFallback, advancedSettings && wholeSceneEnabled && wholeSceneLegacyMode},
         {ui->cbWholeScene2DScaleForegroundOverlay, advancedSettings && wholeSceneEnabled && wholeSceneLegacyMode},
@@ -614,7 +629,7 @@ void VideoSettingsDialog::syncScreenScalingControls(int renderer)
                                                  wholeSceneAlgorithm == Settings::GLScaleAlgorithm::Spline36},
     }, 1);
     ui->cbWholeScene2DScaleFinalUpscaleRender3DNative->setVisible(showFinalUpscaleRender3DNative);
-    SetCompactGridOptions(ui->gridLayoutWholeScene2DScaleOptions, {
+    const bool hasScreenDiagnostics = SetCompactGridOptions(ui->gridLayoutWholeScene2DScaleOptions, {
         {ui->cbWholeScene2DScaleDebugTint, advancedSettings && wholeSceneEnabled},
         {ui->cbWholeScene2DScaleFinalUpscale3DCoverageAware, advancedSettings && wholeSceneFinal3DResolve},
         {ui->cbWholeScene2DScaleFinalUpscale3DRepresentativeSemantics, advancedSettings && wholeSceneFinal3DResolve},
@@ -630,7 +645,7 @@ void VideoSettingsDialog::syncScreenScalingControls(int renderer)
         {ui->cbWholeScene2DScaleHybridStrictAffineTopTextBG, advancedSettings && wholeSceneEnabled && wholeSceneHybridMode},
     }, 1);
     compatibilityGroup->setVisible(wholeSceneEnabled && (advancedSettings || wholeSceneFinalMode));
-    experimentsGroup->setVisible(advancedSettings);
+    experimentsGroup->setVisible(hasScreenDiagnostics || !ui->cbReadable3DTextureCache->isHidden());
     SetLayoutVisible(ui->horizontalLayoutWholeScene2DScaleFinalUpscale3DFilter, advancedSettings && wholeSceneFinal3DResolve);
     ui->cbxWholeScene2DScaleMode->setEnabled(wholeSceneEnabled);
     ui->lblWholeScene2DScaleMode->setEnabled(wholeSceneEnabled);
@@ -780,6 +795,7 @@ VideoSettingsDialog::VideoSettingsDialog(QWidget* parent) : QDialog(parent), ui(
 
     CopyWhatsThis(ui->label_3, ui->cbxGLResolution);
     CopyWhatsThis(ui->lbl3DTextureAnisotropy, ui->cbx3DTextureAnisotropy);
+    CopyWhatsThis(ui->lblAFImplementation, ui->cbxAFImplementation);
     CopyWhatsThis(ui->lbl3DTextureFilterMipDepth, ui->cbx3DTextureFilterMipDepth);
     CopyWhatsThis(ui->lbl3DTextureScalingAlgorithm, ui->cbx3DTextureScalingAlgorithm);
     CopyWhatsThis(ui->lblWholeScene2DScaleMode, ui->cbxWholeScene2DScaleMode);
@@ -1065,6 +1081,11 @@ VideoSettingsDialog::VideoSettingsDialog(QWidget* parent) : QDialog(parent), ui(
 
     oldRenderer = cfg.GetInt("3D.Renderer");
     oldVulkanHighResolutionCapture = cfg.GetBool("3D.Vulkan.HighResolutionCapture");
+    oldCNNHalf = cfg.GetBool("3D.GL.CNNHalf");
+    oldSSAO = cfg.GetBool("3D.SSAO");
+    oldSSAOStrength = cfg.GetInt("3D.SSAOStrengthPercent");
+    oldCuNNyVectors = cfg.GetBool("3D.GL.CuNNyVectors");
+    oldGPUProfiling = cfg.GetBool("3D.Vulkan.GPUProfiling");
     oldDisplayMethod = cfg.GetInt("Screen.DisplayMethod");
     oldVSync = cfg.GetBool("Screen.VSync");
     oldVSyncInterval = cfg.GetInt("Screen.VSyncInterval");
@@ -1074,6 +1095,7 @@ VideoSettingsDialog::VideoSettingsDialog(QWidget* parent) : QDialog(parent), ui(
     oldReadable3DTextureCache = cfg.GetBool("3D.GL.ReadableTextureCache");
     oldHighPrecisionTextureCoordinates = cfg.GetBool("3D.GL.TextureScalingHighPrecisionCoordinates");
     oldTextureFilter.Anisotropy = cfg.GetInt("3D.GL.TextureAnisotropy");
+    oldTextureFilter.Implementation = cfg.GetInt("3D.GL.AFImplementation");
     oldTextureFilter.BinaryAlphaHandling = cfg.GetBool("3D.GL.TextureFilterBinaryAlphaHandling");
     oldTextureFilter.TopologyAwareMipHandling = cfg.GetBool("3D.GL.TextureFilterMipmapPremultipliedAlphaHandling");
     oldTextureFilter.MipmapSubrectHandling = cfg.GetBool("3D.GL.TextureFilterMipmapSubrectHandling");
@@ -1173,6 +1195,23 @@ VideoSettingsDialog::VideoSettingsDialog(QWidget* parent) : QDialog(parent), ui(
 
     ui->cbSoftwareThreaded->setChecked(oldSoftThreaded);
     ui->cbVulkanHighResolutionCapture->setChecked(oldVulkanHighResolutionCapture);
+    ui->cbCNNHalf->setChecked(oldCNNHalf);
+    ui->cbCuNNyVectors->setChecked(oldCuNNyVectors);
+    ui->cbCuNNyVectors->setEnabled(oldCNNHalf);
+    connect(ui->cbCNNHalf, &QCheckBox::toggled, ui->cbCuNNyVectors, &QWidget::setEnabled);
+    connect(ui->cbCuNNyVectors, &QCheckBox::toggled, this, [this](bool enabled) {
+        emuInstance->getGlobalConfig().SetBool("3D.GL.CuNNyVectors", enabled);
+        emit updateVideoSettings(false);
+    });
+    connect(ui->cbCNNHalf, &QCheckBox::toggled, this, [this](bool enabled) {
+        emuInstance->getGlobalConfig().SetBool("3D.GL.CNNHalf", enabled);
+        emit updateVideoSettings(false);
+    });
+    ui->cbGPUProfiling->setChecked(oldGPUProfiling);
+    connect(ui->cbGPUProfiling, &QCheckBox::toggled, this, [this](bool enabled) {
+        emuInstance->getGlobalConfig().SetBool("3D.Vulkan.GPUProfiling", enabled);
+        emit updateVideoSettings(false);
+    });
     connect(ui->cbVulkanHighResolutionCapture, &QCheckBox::toggled, this, [this](bool enabled) {
         emuInstance->getGlobalConfig().SetBool("3D.Vulkan.HighResolutionCapture", enabled);
         setEnabled();
@@ -1185,6 +1224,7 @@ VideoSettingsDialog::VideoSettingsDialog(QWidget* parent) : QDialog(parent), ui(
     ui->cbBetterPolygons->setChecked(oldGLBetterPolygons != 0);
     ui->cbReadable3DTextureCache->setChecked(oldReadable3DTextureCache != 0);
     SetAnisotropyCombo(ui->cbx3DTextureAnisotropy, oldTextureFilter.Anisotropy);
+    ui->cbxAFImplementation->setCurrentIndex(oldTextureFilter.Implementation);
     ui->cb3DTextureFilterBinaryAlphaHandling->setChecked(oldTextureFilter.BinaryAlphaHandling != 0);
     ui->cb3DTextureFilterMipmapTopologyHandling->setChecked(oldTextureFilter.TopologyAwareMipHandling != 0);
     ui->cb3DTextureFilterMipmapSubrectHandling->setChecked(oldTextureFilter.MipmapSubrectHandling != 0);
@@ -1209,7 +1249,6 @@ VideoSettingsDialog::VideoSettingsDialog(QWidget* parent) : QDialog(parent), ui(
     ui->cbReconstructCompatible3DEdgeContext->setChecked(oldTextureScaling.ReconstructCompatible3DEdgeContext != 0);
     ui->cbReconstructCompatible3DFractionalAlpha->setChecked(oldTextureScaling.ReconstructCompatible3DFractionalAlpha != 0);
     ui->cb3DTextureScalingLegacyAlphaHandling->setChecked(oldTextureScaling.LegacyAlphaHandling != 0);
-    ui->cb3DTextureScalingQualityAlphaHandling->setChecked(oldTextureScaling.QualityAlphaHandling != 0);
     {
         QSignalBlocker blocker(ui->cb3DTextureScalingAlphaXBRZ);
         ui->cb3DTextureScalingAlphaXBRZ->setChecked(oldTextureScaling.Alpha == 3);
@@ -1473,6 +1512,11 @@ void VideoSettingsDialog::on_VideoSettingsDialog_rejected()
     auto& cfg = emuInstance->getGlobalConfig();
     cfg.SetInt("3D.Renderer", oldRenderer);
     cfg.SetBool("3D.Vulkan.HighResolutionCapture", oldVulkanHighResolutionCapture);
+    cfg.SetBool("3D.GL.CNNHalf", oldCNNHalf);
+    cfg.SetBool("3D.SSAO", oldSSAO);
+    cfg.SetInt("3D.SSAOStrengthPercent", oldSSAOStrength);
+    cfg.SetBool("3D.GL.CuNNyVectors", oldCuNNyVectors);
+    cfg.SetBool("3D.Vulkan.GPUProfiling", oldGPUProfiling);
     cfg.SetInt("Screen.DisplayMethod", oldDisplayMethod);
     cfg.SetBool("Screen.VSync", oldVSync);
     cfg.SetInt("Screen.VSyncInterval", oldVSyncInterval);
@@ -1483,6 +1527,7 @@ void VideoSettingsDialog::on_VideoSettingsDialog_rejected()
     cfg.SetBool("3D.GL.TextureScalingHighPrecisionCoordinates", oldHighPrecisionTextureCoordinates);
     cfg.SetBool("3D.GL.AdvancedVideoSettings", oldAdvancedVideoSettings);
     cfg.SetInt("3D.GL.TextureAnisotropy", oldTextureFilter.Anisotropy);
+    cfg.SetInt("3D.GL.AFImplementation", oldTextureFilter.Implementation);
     cfg.SetBool("3D.GL.TextureFilterBinaryAlphaHandling", oldTextureFilter.BinaryAlphaHandling);
     cfg.SetBool("3D.GL.TextureFilterMipmapPremultipliedAlphaHandling", oldTextureFilter.TopologyAwareMipHandling);
     cfg.SetBool("3D.GL.TextureFilterMipmapSubrectHandling", oldTextureFilter.MipmapSubrectHandling);
@@ -1579,6 +1624,7 @@ void VideoSettingsDialog::applyRecommendedDefaults()
     cfg.SetBool("3D.GL.MSAA", false);
 
     cfg.SetInt("3D.GL.TextureAnisotropy", 4);
+    cfg.SetInt("3D.GL.AFImplementation", 0);
     cfg.SetInt("3D.GL.TextureFilterMipDepth",
                melonDS::RendererSettings::GetTextureFilterMipDepthIndex(TextureFilterMipDepth::Min32));
     cfg.SetBool("3D.GL.TextureFilterBinaryAlphaHandling", true);
@@ -1586,6 +1632,10 @@ void VideoSettingsDialog::applyRecommendedDefaults()
     cfg.SetBool("3D.GL.TextureFilterMipmapPremultipliedAlphaHandling", false);
     cfg.SetBool("3D.GL.TextureFilterMipmapSubrectHandling", false);
 
+    cfg.SetBool("3D.GL.CNNHalf", false);
+    cfg.SetBool("3D.SSAO", false);
+    cfg.SetInt("3D.SSAOStrengthPercent", melonDS::RendererSettings::DefaultSSAOStrength);
+    cfg.SetBool("3D.GL.CuNNyVectors", false);
     cfg.SetBool("3D.GL.TextureScaling", false);
     cfg.SetBool("3D.GL.TextureScalingLegacyAlphaHandling", false);
     cfg.SetBool("3D.GL.TextureScalingQualityAlphaHandling", false);
@@ -1602,6 +1652,7 @@ void VideoSettingsDialog::applyRecommendedDefaults()
     if (vulkan)
     {
         cfg.SetBool("3D.Vulkan.HighResolutionCapture", true);
+        cfg.SetBool("3D.Vulkan.GPUProfiling", false);
     }
     cfg.SetBool("3D.GL.WholeScene2DScaleSourceBoundaryGuard", false);
     cfg.SetInt("3D.GL.WholeScene2DScaleFragmentationFallback",
@@ -1652,6 +1703,11 @@ void VideoSettingsDialog::applyRecommendedDefaults()
     setComboIndex(affineAlphaCombo, affineAlphaCombo->findData(5));
     setComboIndex(affineSamplingCombo, affineSamplingCombo->findData(0));
     setComboIndex(ui->cbxGLResolution, 3);
+    setChecked(ui->cbCNNHalf,false);
+    setChecked(ssao, false);
+    ssaoStrength->setValue(melonDS::RendererSettings::DefaultSSAOStrength);
+    setChecked(ui->cbCuNNyVectors,false);
+    ui->cbCuNNyVectors->setEnabled(false);
     setChecked(ui->cbGLMSAA,false);
     setChecked(ui->cbxComputeHiResCoords,true);
     if(!vulkan){
@@ -1659,11 +1715,14 @@ void VideoSettingsDialog::applyRecommendedDefaults()
         setChecked(ui->cbReadable3DTextureCache,false);
     }else{
         setChecked(ui->cbVulkanHighResolutionCapture,true);
+        setChecked(ui->cbGPUProfiling,false);
     }
 
     {
         QSignalBlocker blocker(ui->cbx3DTextureAnisotropy);
         SetAnisotropyCombo(ui->cbx3DTextureAnisotropy, 4);
+        QSignalBlocker implementationBlocker(ui->cbxAFImplementation);
+        ui->cbxAFImplementation->setCurrentIndex(0);
     }
     {
         QSignalBlocker blocker(ui->cbx3DTextureFilterMipDepth);
@@ -1679,7 +1738,6 @@ void VideoSettingsDialog::applyRecommendedDefaults()
     applyTexture2DAtlasProtection(false);
     setChecked(ui->cb3DTextureScaling, false);
     setChecked(ui->cb3DTextureScalingLegacyAlphaHandling, false);
-    setChecked(ui->cb3DTextureScalingQualityAlphaHandling, false);
     setTextureAlpha(0);
     setChecked(ui->cb3DTextureScalingFrequentChangePolicy, true);
     setChecked(ui->cb3DTextureScalingDeferred, false);
@@ -1828,6 +1886,12 @@ void VideoSettingsDialog::on_cbReadable3DTextureCache_stateChanged(int state)
     emit updateVideoSettings(false);
 }
 
+void VideoSettingsDialog::on_cbxAFImplementation_currentIndexChanged(int idx)
+{
+    emuInstance->getGlobalConfig().SetInt("3D.GL.AFImplementation", idx);
+    emit updateVideoSettings(false);
+}
+
 void VideoSettingsDialog::on_cbx3DTextureAnisotropy_currentIndexChanged(int idx)
 {
     Q_UNUSED(idx);
@@ -1948,14 +2012,6 @@ void VideoSettingsDialog::on_cb3DTextureScalingLegacyAlphaHandling_stateChanged(
     auto& cfg = emuInstance->getGlobalConfig();
     cfg.SetBool("3D.GL.TextureScalingLegacyAlphaHandling", (state != 0));
     setEnabled();
-
-    emit updateVideoSettings(false);
-}
-
-void VideoSettingsDialog::on_cb3DTextureScalingQualityAlphaHandling_stateChanged(int state)
-{
-    auto& cfg = emuInstance->getGlobalConfig();
-    cfg.SetBool("3D.GL.TextureScalingQualityAlphaHandling", (state != 0));
 
     emit updateVideoSettings(false);
 }

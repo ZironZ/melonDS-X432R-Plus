@@ -9,6 +9,7 @@
 #include "RendererBackend.h"
 #include <QFormLayout>
 #include <QLabel>
+#include <QSlider>
 #include <QScrollArea>
 #include <QSignalBlocker>
 #include <QStandardItemModel>
@@ -170,8 +171,8 @@ void VideoSettingsDialog::setupTabbedLayout(QGroupBox* widescreenGroup)
     };
     auto* general = page(tr("General"), "videoGeneralPage",
         tr("Choose your renderer, resolution, display timing, and final image settings."));
-    auto* textures = page(tr("3D textures"), "videoTexturesPage",
-        tr("Filter angled surfaces, upscale textures, and reduce texture-edge artifacts. These options also affect 2D artwork drawn using 3D."));
+    auto* textures = page(tr("3D"), "videoTexturesPage",
+        tr("Adjust texture filtering, texture upscaling and scene lighting."));
     auto* screen = page(tr("2D && screen"), "videoScreenPage",
         tr("Improve text, sprites, menus, and mixed 2D/3D scenes."));
     auto* widescreen = page(tr("Widescreen"), "videoWidescreenPage",
@@ -334,8 +335,8 @@ void VideoSettingsDialog::setupTabbedLayout(QGroupBox* widescreenGroup)
         ui->verticalLayoutTextureScaling->addWidget(control);
     }
 
-    auto* artifacts = new QGroupBox(tr("Seams and transparent edges"));
-    auto* artifactLayout = new QVBoxLayout(artifacts);
+    artifactGroup = new QGroupBox(tr("Seams and transparent edges"));
+    auto* artifactLayout = new QVBoxLayout(artifactGroup);
     artifactOptionsLayout = new QGridLayout;
     artifactLayout->addLayout(artifactOptionsLayout);
     for (QWidget* control : std::initializer_list<QWidget*>{ui->cb3DTexture2DAtlasProtection,
@@ -343,7 +344,7 @@ void VideoSettingsDialog::setupTabbedLayout(QGroupBox* widescreenGroup)
             ui->cb3DTextureScalingEdgeExtendUnusedMargins, ui->reconstruction3DOptions})
         artifactOptionsLayout->addWidget(control);
     Hint(tr("Try these for lines, halos, or blocky cutout edges. They may cost performance and will not fix every game."), artifactLayout);
-    textures->addWidget(artifacts);
+    textures->addWidget(artifactGroup);
     advancedTextureGroup = new QGroupBox(tr("Advanced texture controls"));
     auto* advancedTextures = new QVBoxLayout(advancedTextureGroup);
     textureAlphaRow = new QWidget;
@@ -363,6 +364,52 @@ void VideoSettingsDialog::setupTabbedLayout(QGroupBox* widescreenGroup)
     MoveLayout(ui->verticalLayoutTextureScaling, ui->gridLayout3DTextureScalingOptions, advancedTextures);
     ui->gridLayout3DTextureScalingOptions->setContentsMargins(0, 0, 0, 0);
     textures->addWidget(advancedTextureGroup);
+
+    auto* lighting = new QGroupBox(tr("Lighting"));
+    auto* lightingLayout = new QVBoxLayout(lighting);
+    ssao = new QCheckBox(tr("Screen space ambient occlusion (SSAO, experimental)"));
+    ssao->setObjectName("cbSSAO");
+    ssao->setChecked(oldSSAO);
+    ssao->setToolTip(tr("Adds contact shadows to live 3D scenes on hardware renderers. "
+                        "Enable Advanced settings and SSAO to adjust the strength below. "
+                        "Some display capture paths may disable shading. Some artwork drawn in 3D may also be shaded."));
+    lightingLayout->addWidget(ssao);
+
+    ssaoStrengthRow = new QWidget;
+    auto* strengthRow = new QHBoxLayout(ssaoStrengthRow);
+    strengthRow->setContentsMargins(0, 0, 0, 0);
+    auto* strengthLabel = new QLabel(tr("SSAO strength"));
+    ssaoStrength = new QSlider(Qt::Horizontal);
+    ssaoStrength->setObjectName("sliderSSAOStrength");
+    ssaoStrength->setRange(0, melonDS::RendererSettings::MaxSSAOStrength);
+    ssaoStrength->setValue(oldSSAOStrength);
+    ssaoStrength->setTracking(false); // Apply renderer settings once when the drag ends.
+    ssaoStrength->setToolTip(tr("Lower the strength if shadows look too dark around small objects. "
+                                "0% disables shading. 100% is the default. 400% gives four times that strength."));
+    strengthLabel->setBuddy(ssaoStrength);
+    auto* percent = new QLabel;
+    percent->setMinimumWidth(percent->fontMetrics().horizontalAdvance(tr("%1%").arg(ssaoStrength->maximum())));
+    percent->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    const auto showPercent = [percent](int value) { percent->setText(tr("%1%").arg(value)); };
+    showPercent(oldSSAOStrength);
+    connect(ssaoStrength, &QSlider::sliderMoved, this, showPercent);
+    connect(ssaoStrength, &QSlider::valueChanged, this, showPercent);
+    connect(ssaoStrength, &QSlider::valueChanged, this, [this](int value) {
+        auto& cfg = emuInstance->getGlobalConfig();
+        if (cfg.GetInt("3D.SSAOStrengthPercent") == value) return;
+        cfg.SetInt("3D.SSAOStrengthPercent", value);
+        emit updateVideoSettings(false);
+    });
+    strengthRow->addWidget(strengthLabel);
+    strengthRow->addWidget(ssaoStrength, 1);
+    strengthRow->addWidget(percent);
+    lightingLayout->addWidget(ssaoStrengthRow);
+    textures->addWidget(lighting);
+    connect(ssao, &QCheckBox::toggled, this, [this](bool enabled) {
+        updateSSAOStrengthVisibility();
+        emuInstance->getGlobalConfig().SetBool("3D.SSAO", enabled);
+        emit updateVideoSettings(false);
+    });
 
     screen->addWidget(ui->groupBoxWholeScene2DScaling);
     addAlgorithmHelp(ui->cbxWholeScene2DScaleAlgorithm, ui->lblWholeScene2DScaleAlgorithm);
@@ -412,12 +459,19 @@ void VideoSettingsDialog::setupTabbedLayout(QGroupBox* widescreenGroup)
     rendererOptions->addWidget(ui->cbxComputeHiResCoords);
     compatibility->addWidget(rendererCompatibility);
     general->addWidget(ui->groupBox_2);
+    experimentalUpscalingGroup = new QGroupBox(tr("Experimental neural upscaling"));
+    auto* upscalingOptions = new QVBoxLayout(experimentalUpscalingGroup);
+    upscalingOptions->addWidget(ui->cbCNNHalf);
+    upscalingOptions->addWidget(ui->cbCuNNyVectors);
+    experiments->addWidget(experimentalUpscalingGroup);
+
     experiments->addWidget(experimentsGroup);
     experimentsGroup->setTitle(tr("Rendering and diagnostics"));
     vulkanSceneGroup = new QGroupBox(tr("Vulkan"));
     vulkanSceneGroup->setObjectName("groupVulkanScene");
     auto* vulkanOptions = new QVBoxLayout(vulkanSceneGroup);
     vulkanOptions->addWidget(ui->cbVulkanHighResolutionCapture);
+    vulkanOptions->addWidget(ui->cbGPUProfiling);
     experiments->addWidget(vulkanSceneGroup);
 
     // Use one description for hover and '?' help, including label buddies.
@@ -435,6 +489,11 @@ void VideoSettingsDialog::setupTabbedLayout(QGroupBox* widescreenGroup)
     ui->scrollAreaOpenGLRenderer->hide();
     setMinimumSize(540, 480);
     resize(700, 700);
+}
+
+void VideoSettingsDialog::updateSSAOStrengthVisibility()
+{
+    ssaoStrengthRow->setVisible(ui->cbAdvancedVideoSettings->isChecked() && ssao->isEnabled() && ssao->isChecked());
 }
 
 void VideoSettingsDialog::updateTabVisibility(bool advanced)

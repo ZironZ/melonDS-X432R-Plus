@@ -43,6 +43,75 @@ POLICY_TEST(SlantedSkyFillsItsWedgeWithoutFoldingNeighboringHaze)
     }
 }
 
+POLICY_TEST(SlantedSceneryContinuesAcrossNativeBoundary)
+{
+    for (int width : {320, 342, 512})
+    for (bool right : {false, true})
+    for (bool wBuffer : {false, true})
+    {
+        constexpr int full = 256 * 16;
+        const int margin = full * (width - 256) / (2 * width);
+        const auto x = [right](int distance) { return right ? full - distance : distance; };
+        Vertex vertices[4]{};
+        Polygon panel{};
+        panel.NumVertices = 4;
+        panel.WBuffer = wBuffer;
+        Polygon* panels[]{&panel};
+        for (unsigned i=0; i<4; ++i)
+        {
+            auto& v = vertices[i];
+            v.HiresPosition[0] = x(i==0 ? margin-64 : 2000);
+            v.HiresPosition[1] = i<2 ? 320 : 1280;
+            v.Position[3] = panel.FinalW[i] = i<2 ? 240 : 288;
+            v.TexCoords[0] = i<2 ? -110 : 110;
+            v.FinalColor[0] = i<2 ? 0 : 220;
+            panel.FinalZ[i] = i<2 ? 1000 : 1220;
+            panel.Vertices[i] = &v;
+        }
+
+        WideScenery scenery;
+        for (int offset : {-1, 0, 1, 64, 0, -1})
+        {
+            vertices[3].HiresPosition[0] = x(margin + offset);
+            scenery.Build(panels, 1, width);
+            CHECK_EQ(scenery.list.size(), 2u);
+            CHECK_EQ(vertices[3].HiresPosition[0], x(margin + offset));
+            CHECK_EQ(vertices[3].TexCoords[0], 110);
+            if (scenery.list.size()!=2) continue;
+            CHECK(scenery.list.front() == &panel);
+            const auto& strip = *scenery.list.back();
+            CHECK_EQ(strip.NumVertices, offset>0 ? 5u : 4u);
+            int cuts = 0;
+            bool midpoint = false;
+            for (unsigned i=0; i<strip.NumVertices; ++i)
+            {
+                const auto& v = *strip.Vertices[i];
+                const int distance = x(v.HiresPosition[0]);
+                CHECK(distance >= 0 && distance * width <= full * (width - 256) / 2);
+                if (distance != margin) continue;
+                ++cuts;
+                if (offset == 64 && v.HiresPosition[1] == 800)
+                {
+                    midpoint = true;
+                    // Halfway in screen space is 5/11 along this edge in 3D.
+                    CHECK_EQ(v.TexCoords[0], -10);
+                    CHECK_EQ(v.FinalColor[0], 100);
+                    CHECK_EQ(strip.FinalW[i], 262);
+                    CHECK_EQ(strip.FinalZ[i], wBuffer ? 1100 : 1110);
+                }
+            }
+            CHECK_EQ(cuts, offset>0 ? 2 : offset==0 ? 1 : 0);
+            if (offset == 64) CHECK(midpoint);
+        }
+
+        // An end well inside the picture must still fail the layer test.
+        vertices[3].HiresPosition[0] = x(margin + 400);
+        WideScenery interior;
+        interior.Build(panels, 1, width);
+        CHECK_EQ(interior.list.size(), 1u);
+    }
+}
+
 POLICY_TEST(CommunityCatalogPreservesPublishedProgramsAndRatioCapabilities)
 {
     CHECK_EQ(std::size(WideGamePatches::CommunityProfiles),542u);

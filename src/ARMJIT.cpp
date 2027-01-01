@@ -232,8 +232,16 @@ INSTANTIATE_SLOWMEM(1)
 
 ARMJIT::~ARMJIT() noexcept
 {
-    JitEnableWrite();
-    ResetBlockCache();
+    // Unmap fastmem views before ~ARMJIT_Memory releases the host reservation,
+    // without touching NDS::ARM9 (already destroyed) or clearing discarded caches.
+    Memory.Reset();
+
+    for (const auto& it : RestoreCandidates)
+        delete it.second;
+    for (const auto& it : JitBlocks9)
+        delete it.second;
+    for (const auto& it : JitBlocks7)
+        delete it.second;
 }
 
 void ARMJIT::Reset() noexcept
@@ -475,7 +483,7 @@ ARMJIT::ARMJIT(melonDS::NDS& nds, std::optional<JITArgs> jit) noexcept :
         MaxBlockSize(jit.has_value() ? std::clamp(jit->MaxBlockSize, 1u, 32u) : 32),
         LiteralOptimizations(jit.has_value() ? jit->LiteralOptimizations : false),
         BranchOptimizations(jit.has_value() ? jit->BranchOptimizations : false),
-        FastMemory((jit.has_value() ? jit->FastMemory : false) && ARMJIT_Memory::IsFastMemSupported())
+        FastMemory(Memory.CanUseFastMem() && jit.has_value() && jit->FastMemory)
 {}
 
 void ARMJIT::RetireJitBlock(JitBlock* block) noexcept
@@ -494,7 +502,7 @@ void ARMJIT::RetireJitBlock(JitBlock* block) noexcept
 
 void ARMJIT::SetJITArgs(JITArgs args) noexcept
 {
-    args.FastMemory = args.FastMemory && ARMJIT_Memory::IsFastMemSupported();
+    args.FastMemory = args.FastMemory && Memory.CanUseFastMem();
     args.MaxBlockSize = std::clamp(args.MaxBlockSize, 1u, 32u);
 
     if (MaxBlockSize != args.MaxBlockSize
@@ -511,7 +519,7 @@ void ARMJIT::SetJITArgs(JITArgs args) noexcept
 
 void ARMJIT::SetMaxBlockSize(int size) noexcept
 {
-    SetJITArgs(JITArgs{static_cast<unsigned>(size), LiteralOptimizations, LiteralOptimizations, FastMemory});
+    SetJITArgs(JITArgs{static_cast<unsigned>(size), LiteralOptimizations, BranchOptimizations, FastMemory});
 }
 
 void ARMJIT::SetLiteralOptimizations(bool enabled) noexcept

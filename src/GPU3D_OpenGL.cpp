@@ -18,9 +18,12 @@
 
 #include "GPU_OpenGL.h"
 #include "WideMelon.h"
+#include "GLTextureAF.h"
+#include "SSAOShader.h"
 #include "GPU3D_Texture2DPolicy.h"
 #include "GPU3D_TextureBoundsPolicy.h"
 #include "GPU3D_TextureMarginPolicy.h"
+#include "GPU3D_TextureSamplingPolicy.h"
 
 #include <algorithm>
 #include <assert.h>
@@ -58,122 +61,6 @@ u64 ElapsedUS(std::chrono::steady_clock::time_point start)
 #include "OpenGL_shaders/3DFinalPassEdgeFS.h"
 #include "OpenGL_shaders/3DFinalPassFogFS.h"
 
-static bool AddUniqueTexcoord(s16 value, s16 values[4], int& count)
-{
-    for (int i = 0; i < count; i++)
-    {
-        if (values[i] == value)
-            return true;
-    }
-    if (count >= 2)
-        return false;
-
-    values[count++] = value;
-    return true;
-}
-
-static bool AddUniquePositionCoord(s32 value, s32 values[4], int& count)
-{
-    for (int i = 0; i < count; i++)
-    {
-        if (values[i] == value)
-            return true;
-    }
-    if (count >= 2)
-        return false;
-
-    values[count++] = value;
-    return true;
-}
-
-static bool BuildSpriteUVInsetBounds(const Polygon* poly, u32 texWidth, u32 texHeight,
-                                     TextureSpriteUVInsetBounds& bounds)
-{
-    bounds = {};
-    if (poly->Type == 1 || poly->NumVertices != 4)
-        return false;
-    if (((poly->TexParam >> 16) & 0xF) != 0)
-        return false;
-    if (((poly->TexParam >> 30) & 0x3) != 0)
-        return false;
-
-    s32 uniqueX[4] = {};
-    s32 uniqueY[4] = {};
-    int uniqueXCount = 0;
-    int uniqueYCount = 0;
-    s16 uniqueU[4] = {};
-    s16 uniqueV[4] = {};
-    int uniqueUCount = 0;
-    int uniqueVCount = 0;
-    const s32 maxTexU = static_cast<s32>(texWidth << 4);
-    const s32 maxTexV = static_cast<s32>(texHeight << 4);
-    s32 minU = 0x7FFFFFFF, minV = 0x7FFFFFFF;
-    s32 maxU = -0x7FFFFFFF, maxV = -0x7FFFFFFF;
-
-    for (u32 i = 0; i < poly->NumVertices; i++)
-    {
-        const Vertex* vtx = poly->Vertices[i];
-        if (!AddUniquePositionCoord(vtx->FinalPosition[0], uniqueX, uniqueXCount) ||
-            !AddUniquePositionCoord(vtx->FinalPosition[1], uniqueY, uniqueYCount))
-            return false;
-
-        const s32 u = vtx->TexCoords[0];
-        const s32 v = vtx->TexCoords[1];
-        if (u < 0 || v < 0 || u > maxTexU || v > maxTexV)
-            return false;
-        if (!AddUniqueTexcoord(static_cast<s16>(u), uniqueU, uniqueUCount) ||
-            !AddUniqueTexcoord(static_cast<s16>(v), uniqueV, uniqueVCount))
-            return false;
-
-        minU = std::min(minU, u);
-        minV = std::min(minV, v);
-        maxU = std::max(maxU, u);
-        maxV = std::max(maxV, v);
-    }
-
-    if (uniqueXCount != 2 || uniqueYCount != 2 ||
-        uniqueUCount != 2 || uniqueVCount != 2)
-        return false;
-    if (maxU - minU < 32 || maxV - minV < 32)
-        return false;
-
-    bounds.Valid = true;
-    bounds.U0 = static_cast<u16>(minU);
-    bounds.V0 = static_cast<u16>(minV);
-    bounds.U1 = static_cast<u16>(maxU);
-    bounds.V1 = static_cast<u16>(maxV);
-    return true;
-}
-
-static bool IsLargeTranslucentTextureDraw(const Polygon* poly)
-{
-    if (poly->Type == 1 || poly->NumVertices < 3)
-        return false;
-    if (!poly->Translucent && (((poly->Attr >> 16) & 0x1F) == 31))
-        return false;
-
-    s32 minX = 0x7FFFFFFF, minY = 0x7FFFFFFF;
-    s32 maxX = -0x7FFFFFFF, maxY = -0x7FFFFFFF;
-    for (u32 i = 0; i < poly->NumVertices; i++)
-    {
-        const Vertex* vtx = poly->Vertices[i];
-        const s32 x = static_cast<s32>(vtx->FinalPosition[0]);
-        const s32 y = static_cast<s32>(vtx->FinalPosition[1]);
-        minX = std::min(minX, x);
-        minY = std::min(minY, y);
-        maxX = std::max(maxX, x);
-        maxY = std::max(maxY, y);
-    }
-
-    const s32 width = maxX - minX;
-    const s32 height = maxY - minY;
-    const s64 area = static_cast<s64>(width) * static_cast<s64>(height);
-    return (width >= 80 && height >= 40) ||
-           (width >= 160 && height >= 24) ||
-           (width >= 40 && height >= 80) ||
-           (area >= 4096 && (width >= 64 || height >= 64));
-}
-
 static u32 PackTextureCoords(s32 u, s32 v, const TextureSamplingBounds& bounds)
 {
     if (TextureBoundsRemapCoordinates(bounds))
@@ -202,12 +89,10 @@ bool GLRenderer3D::BuildRenderShader(bool wbuffer)
     std::string shaderdefs;
     if (wbuffer)
         shaderdefs += "#define WBuffer\n";
-    if (TextureFilter.Anisotropy > 1)
+    if (TextureFilter.Filtered())
     {
         shaderdefs += "#define FILTERABLE_TEXTURE_CACHE\n";
-        shaderdefs += "#define TEXTURE_ANISOTROPY ";
-        shaderdefs += std::to_string(TextureFilter.Anisotropy);
-        shaderdefs += "\n";
+        shaderdefs += TextureAF::ManualShader(ManualTaps);
     }
 
     char shadername[32];
@@ -256,6 +141,8 @@ bool GLRenderer3D::BuildRenderShader(bool wbuffer)
     if (BinaryAlphaTextureULoc[(int)wbuffer] >= 0)
         glUniform1i(BinaryAlphaTextureULoc[(int)wbuffer], 0);
 
+    RenderModeLocations[(int)wbuffer] = glGetUniformLocation(prog, "uRenderMode");
+    WideMaskScaleULoc[(int)wbuffer] = glGetUniformLocation(prog, "uWideMaskScale");
     RenderShader[(int)wbuffer] = prog;
 
     return true;
@@ -268,8 +155,8 @@ void GLRenderer3D::UseRenderShader(bool wbuffer)
     glUseProgram(RenderShader[flags]);
     CurShaderID = flags;
 
-    RenderModeULoc = glGetUniformLocation(RenderShader[flags], "uRenderMode");
-    glUniform1f(glGetUniformLocation(RenderShader[flags], "uWideMaskScale"), ScaleFactor);
+    RenderModeULoc = RenderModeLocations[flags];
+    glUniform1f(WideMaskScaleULoc[flags], ScaleFactor);
 }
 
 void SetupDefaultTexParams(GLuint tex)
@@ -514,6 +401,8 @@ GLRenderer3D::~GLRenderer3D()
     glDeleteProgram(ClearShaderBitmap);
     glDeleteProgram(FinalPassEdgeShader);
     glDeleteProgram(FinalPassFogShader);
+    glDeleteProgram(SSAOShaderProgram);
+    glDeleteFramebuffers(1, &SSAOFramebuffer);
 
     for (int i = 0; i < 2; i++)
     {
@@ -551,19 +440,26 @@ void GLRenderer3D::SetRenderSettings(int scale, bool betterpolygons, bool readab
     const int textureScaleFactor = textureScaling.Enabled ? scale : 1;
     const bool scaleChanged = scale != ScaleFactor;
     bool textureCacheChanged = readableTextureCache != ReadableTextureCache;
-    bool textureAnisotropyChanged = textureFilter.Anisotropy != TextureFilter.Anisotropy;
+    bool textureAnisotropyChanged = textureFilter.Anisotropy != TextureFilter.Anisotropy ||
+        textureFilter.Implementation != TextureFilter.Implementation;
     bool textureScaleChanged = textureScaleFactor != TextureScaleFactor;
     bool textureFilterChanged = textureFilter != TextureFilter;
     bool textureScalingChanged = textureScaling != TextureScaling;
     bool msaaChanged = msaa != MSAA;
 
-    if (!scaleChanged && betterpolygons == BetterPolygons && !textureScaleChanged && !textureCacheChanged &&
+    if (SSAO == (Parent.ShadedTex3D != 0) && !scaleChanged && betterpolygons == BetterPolygons && !textureScaleChanged && !textureCacheChanged &&
         !textureFilterChanged && !textureScalingChanged && !msaaChanged)
         return;
 
     // TODO set it for 2D renderer
     //CurGLCompositor.SetScaleFactor(scale);
     ScaleFactor = scale;
+    SSAO = Parent.ShadedTex3D != 0 && PrepareSSAO();
+    if (!SSAO && SSAOFramebuffer)
+    {
+        glDeleteFramebuffers(1, &SSAOFramebuffer);
+        SSAOFramebuffer = 0;
+    }
     BetterPolygons = betterpolygons;
     ReadableTextureCache = readableTextureCache;
     MSAA = msaa;
@@ -577,6 +473,7 @@ void GLRenderer3D::SetRenderSettings(int scale, bool betterpolygons, bool readab
 
     if (textureAnisotropyChanged)
     {
+        ManualTaps = OpenGL::SelectAF(textureFilter, false, DriverAnisotropy);
         for (GLuint& shader : RenderShader)
         {
             if (shader != 0)
@@ -619,7 +516,7 @@ void GLRenderer3D::SetRenderSettings(int scale, bool betterpolygons, bool readab
     glBindTexture(GL_TEXTURE_2D, DepthBufferTex);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, ScreenW, ScreenH, 0, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, NULL);
     glBindTexture(GL_TEXTURE_2D, AttrBufferTex);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, ScreenW, ScreenH, 0, GL_RGB, GL_UNSIGNED_BYTE, NULL);
+    glTexImage2D(GL_TEXTURE_2D, 0, SSAO ? GL_RGBA8 : GL_RGB, ScreenW, ScreenH, 0, GL_RGB, GL_UNSIGNED_BYTE, NULL);
 
     GLenum fbassign[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
 
@@ -644,7 +541,7 @@ void GLRenderer3D::SetRenderSettings(int scale, bool betterpolygons, bool readab
         glTexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, MSAASamples, GL_DEPTH24_STENCIL8, ScreenW, ScreenH, GL_TRUE);
 
         glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, MSAAAttrBufferTex);
-        glTexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, MSAASamples, GL_RGB8, ScreenW, ScreenH, GL_TRUE);
+        glTexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, MSAASamples, SSAO ? GL_RGBA8 : GL_RGB8, ScreenW, ScreenH, GL_TRUE);
 
         glBindFramebuffer(GL_FRAMEBUFFER, MainMSAAFramebuffer);
         glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, MSAAColorBufferTex, 0);
@@ -713,7 +610,8 @@ void GLRenderer3D::SetupPolygon(GLRenderer3D::RendererPolygon* rp, Polygon* poly
 
 u32* GLRenderer3D::SetupVertex(const Polygon* poly, int vid, const Vertex* vtx, u32 vtxattr, u32 texlayer, u32 texwidth, u32 texheight,
                                bool forceNearestTexture, const TextureSamplingBounds& texBounds,
-                               const TextureSpriteUVInsetBounds& spriteUVInsetBounds, u32* vptr) const
+                               const TextureSpriteUVInsetBounds& spriteUVInsetBounds,
+                               const std::array<s32, 2>& uvOffset, u32* vptr) const
 {
     u32 z = poly->FinalZ[vid];
     u32 w = poly->FinalW[vid];
@@ -787,7 +685,7 @@ u32* GLRenderer3D::SetupVertex(const Polygon* poly, int vid, const Vertex* vtx, 
               ((vtx->FinalColor[2] >> 1) << 16) |
               (alpha << 24);
 
-    *vptr++ = PackTextureCoords(vtx->TexCoords[0], vtx->TexCoords[1], texBounds);
+    *vptr++ = PackTextureCoords(vtx->TexCoords[0] + uvOffset[0], vtx->TexCoords[1] + uvOffset[1], texBounds);
 
     *vptr++ = vtxattr | (zshift << 16);
     *vptr++ = texlayer;
@@ -864,6 +762,13 @@ void GLRenderer3D::BuildPolygons(GLRenderer3D::RendererPolygon* polygons, int np
                                                       edgeExtendCandidates, edgeExtendCandidateMap);
         AddRenderFrameTiming(RenderFrameTiming.EdgeExtendAccumulate, ElapsedUS(edgeExtendPhaseStart));
     }
+    SpriteUnusedRepeatTextureMap unusedRepeatMap;
+    if (TextureFilter.Filtered() && TexEnable)
+    {
+        unusedRepeatMap.reserve(npolys);
+        for (int i = 0; i < npolys; i++)
+            AccumulateSpriteUnusedRepeatPolygon(polygons[i].PolyData, TexEnable, unusedRepeatMap);
+    }
 
     for (int i = 0; i < npolys; i++)
     {
@@ -900,7 +805,7 @@ void GLRenderer3D::BuildPolygons(GLRenderer3D::RendererPolygon* polygons, int np
         {
             const u32 texWidth = TextureWidth(texparam);
             const u32 texHeight = TextureHeight(texparam);
-            if (TextureFilter.MipmapSubrectHandling && TextureFilter.Anisotropy > 1 && TextureFilter.MipmapAlphaHandling)
+            if (TextureFilter.MipmapSubrectHandling && TextureFilter.Filtered() && TextureFilter.MipmapAlphaHandling)
                 BuildSafeTextureSamplingBounds(poly, texWidth, texHeight, samplingBounds);
             if (!samplingBounds.Valid && TextureScaling.EdgeExtendUnusedMargins && TextureScaleFactor > 1)
             {
@@ -913,7 +818,7 @@ void GLRenderer3D::BuildPolygons(GLRenderer3D::RendererPolygon* polygons, int np
 
         if (atlas.key && !movie.texture && groupIndex < 0 && !nativeTexture &&
             !samplingBounds.Valid && transitionMask == TransitionMasks.end())
-            texparam = atlas.ArtworkParam(*poly, TextureFilter.Anisotropy > 1 ? TextureScaleFactor : 0,
+            texparam = atlas.ArtworkParam(*poly, TextureFilter.Filtered() ? TextureScaleFactor : 0,
                 RendererSettings::GetTextureFilterMipMinDimension(TextureFilter.MipDepth),
                 MovieTextureAtlas::Gradients::FragmentQuad, !WideMelon::Enabled()) & ~0xC00F0000;
         u32 alpha = (polyattr >> 16) & 0x1F;
@@ -1046,18 +951,33 @@ void GLRenderer3D::BuildPolygons(GLRenderer3D::RendererPolygon* polygons, int np
             BuildSpriteUVInsetBounds(poly, TextureWidth(texparam), TextureHeight(texparam), spriteUVInsetBounds);
         const bool translucentTextureGuard =
             TextureFilter.TranslucentTextureFilteringGuard &&
-            TextureFilter.Anisotropy > 1 &&
+            TextureFilter.Filtered() &&
             textypeForBounds == 6 &&
             IsLargeTranslucentTextureDraw(poly);
         const bool forceNearestTexture =
             canClassifySpriteTexture &&
             ((TextureFilter.Smart2DFiltering && spriteTexture) || nativeTexture ||
              translucentTextureGuard);
+        const u8 unusedRepeatClampMask =
+            canClassifySpriteTexture && !movie.texture && TextureFilter.Filtered() &&
+            !forceNearestTexture && !nativeTexture && !poly->IsShadowMask &&
+            texparam == (poly->TexParam & ~0xC00F0000u) &&
+            transitionMask == TransitionMasks.end()
+            ? SpriteUnusedRepeatClampMask(poly, TextureWidth(poly->TexParam), TextureHeight(poly->TexParam), unusedRepeatMap)
+            : 0;
+        rp->TexRepeat = ((poly->TexParam >> 16) & 0xF) & ~static_cast<u32>(unusedRepeatClampMask);
         rp->DisableMSAA = canClassifySpriteTexture && translucentTextureGuard;
         if (!TextureFilter.SpriteUVInset)
         {
             spriteUVInsetBounds = {};
         }
+        const std::array<s32, 2> uvOffset =
+            TextureFilter.Filtered() && TexEnable && textypeForBounds &&
+            !forceNearestTexture && !poly->IsShadowMask &&
+            TransitionMasks.find(poly) == TransitionMasks.end() &&
+            !TextureBoundsRemapCoordinates(samplingBounds) &&
+            curtexid != static_cast<GLuint>(-1) && curtexid != static_cast<GLuint>(-2)
+            ? ConstantBoundaryTexcoordOffset(poly) : std::array<s32, 2>{0, 0};
 
         // assemble vertices
         if (poly->Type == 1) // line
@@ -1080,7 +1000,7 @@ void GLRenderer3D::BuildPolygons(GLRenderer3D::RendererPolygon* polygons, int np
                 lasty = vtx->FinalPosition[1];
 
                 vptr = SetupVertex(poly, j, vtx, vtxattr, curtexlayer, curtexwidth, curtexheight, forceNearestTexture,
-                                   vertexSamplingBounds, spriteUVInsetBounds, vptr);
+                                   vertexSamplingBounds, spriteUVInsetBounds, uvOffset, vptr);
 
                 IndexBuffer[iidx++] = vidx;
                 rp->NumIndices++;
@@ -1099,7 +1019,7 @@ void GLRenderer3D::BuildPolygons(GLRenderer3D::RendererPolygon* polygons, int np
                 Vertex* vtx = poly->Vertices[j];
 
                 vptr = SetupVertex(poly, j, vtx, vtxattr, curtexlayer, curtexwidth, curtexheight, forceNearestTexture,
-                                   vertexSamplingBounds, spriteUVInsetBounds, vptr);
+                                   vertexSamplingBounds, spriteUVInsetBounds, uvOffset, vptr);
                 vidx++;
             }
 
@@ -1122,7 +1042,7 @@ void GLRenderer3D::BuildPolygons(GLRenderer3D::RendererPolygon* polygons, int np
                     Vertex* vtx = poly->Vertices[j];
 
                     vptr = SetupVertex(poly, j, vtx, vtxattr, curtexlayer, curtexwidth, curtexheight, forceNearestTexture,
-                                       vertexSamplingBounds, spriteUVInsetBounds, vptr);
+                                       vertexSamplingBounds, spriteUVInsetBounds, uvOffset, vptr);
 
                     if (j >= 2)
                     {
@@ -1209,7 +1129,13 @@ void GLRenderer3D::BuildPolygons(GLRenderer3D::RendererPolygon* polygons, int np
                           ((u32)cB << 16) |
                           (alpha << 24);
 
-                *vptr++ = PackTextureCoords(static_cast<s32>(cS), static_cast<s32>(cT), vertexSamplingBounds);
+                const s32 centerU = uvOffset[0] != 0
+                    ? static_cast<s32>(poly->Vertices[0]->TexCoords[0]) + uvOffset[0]
+                    : static_cast<s32>(cS);
+                const s32 centerV = uvOffset[1] != 0
+                    ? static_cast<s32>(poly->Vertices[0]->TexCoords[1]) + uvOffset[1]
+                    : static_cast<s32>(cT);
+                *vptr++ = PackTextureCoords(centerU, centerV, vertexSamplingBounds);
 
                 *vptr++ = vtxattr | (zshift << 16);
                 *vptr++ = curtexlayer;
@@ -1233,7 +1159,7 @@ void GLRenderer3D::BuildPolygons(GLRenderer3D::RendererPolygon* polygons, int np
                     Vertex* vtx = poly->Vertices[j];
 
                     vptr = SetupVertex(poly, j, vtx, vtxattr, curtexlayer, curtexwidth, curtexheight, forceNearestTexture,
-                                       vertexSamplingBounds, spriteUVInsetBounds, vptr);
+                                       vertexSamplingBounds, spriteUVInsetBounds, uvOffset, vptr);
 
                     if (j >= 1)
                     {
@@ -1290,6 +1216,8 @@ void GLRenderer3D::SetupPolygonTexture(const RendererPolygon* poly) const
     {
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D_ARRAY, poly->TexID);
+        if (DriverAnisotropy > 0)
+            glTexParameterf(GL_TEXTURE_2D_ARRAY, 0x84FE, DriverAnisotropy);
     }
 
     GLint repeatS, repeatT;
@@ -1307,7 +1235,7 @@ void GLRenderer3D::SetupPolygonTexture(const RendererPolygon* poly) const
     glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, repeatS);
     glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, repeatT);
 
-    if (TextureFilter.Anisotropy > 1 && BinaryAlphaTextureULoc[CurShaderID] >= 0)
+    if (TextureFilter.Filtered() && BinaryAlphaTextureULoc[CurShaderID] >= 0)
         glUniform1i(BinaryAlphaTextureULoc[CurShaderID],
                     (TextureFilter.BinaryAlphaHandling && poly->BinaryAlphaTexture) ? 1 : 0);
 }
@@ -1390,6 +1318,86 @@ int GLRenderer3D::RenderPolygonEdgeBatch(int i) const
     return numpolys;
 }
 
+// Classic already interpolates Z in hardware and writes perspective-correct
+// W to the depth attachment. Sample it after MSAA resolve, fog and edges.
+bool GLRenderer3D::PrepareSSAO()
+{
+    if (!SSAOShaderProgram)
+    {
+        const std::string source = std::string(R"(#version 140
+uniform sampler2D ColorBuffer;
+uniform sampler2D DepthBuffer;
+uniform sampler2D AttrBuffer;
+uniform uint UseWBuffer;
+uniform uint ClearDepth;
+uniform int RasterScale;
+uniform float SSAOStrength;
+#define OutputWidth (textureSize(ColorBuffer, 0).x)
+#define OutputHeight (textureSize(ColorBuffer, 0).y)
+out vec4 oColor;
+
+float readSSAODepth(ivec2 p)
+{
+    float z = texelFetch(DepthBuffer, p, 0).r * 16777216.0;
+    return abs(z - float(ClearDepth)) <= 1.0 ? float(ClearDepth) : z;
+}
+)") + SSAOShader::Lighting + R"(
+void main()
+{
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    oColor = texelFetch(ColorBuffer, p, 0);
+    // Attribute alpha is zero only for fully opaque geometry. Reject mixed
+    // MSAA samples and blended pixels even over an opaque destination.
+    if (oColor.a < 1.0 || texelFetch(AttrBuffer, p, 0).a > 0.0) return;
+    float z = readSSAODepth(p);
+    if (z > 0.0 && z != float(ClearDepth))
+        oColor.rgb *= ssaoLight(p, z);
+}
+)";
+        if (!OpenGL::CompileVertexFragmentProgram(SSAOShaderProgram, k3DFinalPassVS,
+                source.c_str(), "SSAO", {{"vPosition", 0}}, {{"oColor", 0}}))
+            return false;
+        glUseProgram(SSAOShaderProgram);
+        glUniform1i(glGetUniformLocation(SSAOShaderProgram, "ColorBuffer"), 0);
+        glUniform1i(glGetUniformLocation(SSAOShaderProgram, "DepthBuffer"), 1);
+        glUniform1i(glGetUniformLocation(SSAOShaderProgram, "AttrBuffer"), 2);
+        SSAOWBufferLoc = glGetUniformLocation(SSAOShaderProgram, "UseWBuffer");
+        SSAOClearDepthLoc = glGetUniformLocation(SSAOShaderProgram, "ClearDepth");
+        SSAOScaleLoc = glGetUniformLocation(SSAOShaderProgram, "RasterScale");
+        SSAOStrengthLoc = glGetUniformLocation(SSAOShaderProgram, "SSAOStrength");
+    }
+    if (!SSAOFramebuffer) glGenFramebuffers(1, &SSAOFramebuffer);
+    glBindFramebuffer(GL_FRAMEBUFFER, SSAOFramebuffer);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                           WideMelon::Enabled() ? Parent.ShadedWideTex3D : Parent.ShadedTex3D, 0);
+    glDrawBuffer(GL_COLOR_ATTACHMENT0);
+    return glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+}
+
+void GLRenderer3D::DrawSSAO()
+{
+    glBindFramebuffer(GL_FRAMEBUFFER, SSAOFramebuffer);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_SCISSOR_TEST);
+    glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glUseProgram(SSAOShaderProgram);
+    glUniform1ui(SSAOWBufferLoc, GPU3D.RenderNumPolygons && GPU3D.RenderPolygonRAM[0]->WBuffer);
+    glUniform1ui(SSAOClearDepthLoc, ((GPU3D.RenderClearAttr2 & 0x7FFF) << 9) | 0x1FF);
+    glUniform1i(SSAOScaleLoc, ScaleFactor);
+    glUniform1f(SSAOStrengthLoc, Parent.SSAOStrength);
+    glActiveTexture(GL_TEXTURE2);
+    glBindTexture(GL_TEXTURE_2D, AttrBufferTex);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, DepthBufferTex);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, ColorBufferTex);
+    glBindVertexArray(ClearVertexArrayID);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    Parent.Shaded3DReady = true;
+}
+
 void GLRenderer3D::ResolveMSAAFramebuffer()
 {
     if (!MSAAActive)
@@ -1446,7 +1454,7 @@ void GLRenderer3D::RenderSceneChunk(int y, int h)
     glUniform1i(RenderModeULoc, RenderMode_Opaque);
     glLineWidth(1.0);
 
-    glColorMaski(1, GL_TRUE, GL_TRUE, fogenable, GL_FALSE);
+    glColorMaski(1, GL_TRUE, GL_TRUE, fogenable, SSAO);
 
     glDepthFunc(GL_LESS);
     glDepthMask(GL_TRUE);
@@ -1572,7 +1580,7 @@ void GLRenderer3D::RenderSceneChunk(int y, int h)
 
                         glDisable(GL_BLEND);
                         glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-                        glColorMaski(1, GL_TRUE, GL_TRUE, fogenable, GL_FALSE);
+                        glColorMaski(1, GL_TRUE, GL_TRUE, fogenable, SSAO);
 
                         // set stencil to the polygon's ID
                         glStencilFunc(GL_ALWAYS, polyid, 0xFF);
@@ -1598,7 +1606,7 @@ void GLRenderer3D::RenderSceneChunk(int y, int h)
 
                         glEnable(GL_BLEND);
                         glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-                        glColorMaski(1, GL_FALSE, GL_FALSE, transfog, GL_FALSE);
+                        glColorMaski(1, GL_FALSE, GL_FALSE, transfog, SSAO);
 
                         // draw where shadow mask has previously been rendered (stencil=0xFE)
                         // when passing, set it to (polyID | 0x40)
@@ -1615,7 +1623,7 @@ void GLRenderer3D::RenderSceneChunk(int y, int h)
                     else
                     {
                         glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-                        glColorMaski(1, GL_FALSE, GL_FALSE, transfog, GL_FALSE);
+                        glColorMaski(1, GL_FALSE, GL_FALSE, transfog, SSAO);
 
                         // draw on either background (0xFF) or shadowmask (0xFE)
                         // when passing, set it to (polyID | 0x40)
@@ -1684,7 +1692,7 @@ void GLRenderer3D::RenderSceneChunk(int y, int h)
 
                     glDisable(GL_BLEND);
                     glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-                    glColorMaski(1, GL_TRUE, GL_TRUE, fogenable, GL_FALSE);
+                    glColorMaski(1, GL_TRUE, GL_TRUE, fogenable, SSAO);
 
                     // set stencil to polyID
                     glStencilFunc(GL_ALWAYS, polyid, 0xFF);
@@ -1719,7 +1727,7 @@ void GLRenderer3D::RenderSceneChunk(int y, int h)
 
                     glEnable(GL_BLEND);
                     glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-                    glColorMaski(1, GL_FALSE, GL_FALSE, transfog, GL_FALSE);
+                    glColorMaski(1, GL_FALSE, GL_FALSE, transfog, SSAO);
 
                     // render where bit7 is set (ie. shadow mask)
                     // set bit6 and replace polyID
@@ -1736,7 +1744,7 @@ void GLRenderer3D::RenderSceneChunk(int y, int h)
                 {
                     glEnable(GL_BLEND);
                     glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-                    glColorMaski(1, GL_FALSE, GL_FALSE, transfog, GL_FALSE);
+                    glColorMaski(1, GL_FALSE, GL_FALSE, transfog, SSAO);
 
                     // render where polyID and bit6 do not match
                     // set bit6 and set polyID
@@ -1975,18 +1983,8 @@ void GLRenderer3D::AppendRenderFrameTimingCSVRow(std::string& row) const
 void GLRenderer3D::UploadShaderConfig()
 {
     glBindBuffer(GL_UNIFORM_BUFFER, ShaderConfigUBO);
-    // Every byte is replaced. Invalidation lets the driver give this frame
-    // fresh storage instead of waiting for earlier draws using the old data.
-    void* data = glMapBufferRange(GL_UNIFORM_BUFFER, 0, sizeof(ShaderConfig),
-                                  GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT);
-    if (data)
-    {
-        memcpy(data, &ShaderConfig, sizeof(ShaderConfig));
-        if (glUnmapBuffer(GL_UNIFORM_BUFFER) == GL_TRUE)
-            return;
-    }
-    // A failed map or corrupted mapping must never leave stale uniforms.
-    glBufferData(GL_UNIFORM_BUFFER, sizeof(ShaderConfig), &ShaderConfig, GL_STREAM_DRAW);
+    // Mapping even an invalidated buffer can stall on queued draws.
+    glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(ShaderConfig), &ShaderConfig);
 }
 
 void GLRenderer3D::RenderFrame()
@@ -2245,6 +2243,8 @@ void GLRenderer3D::RenderFrame()
         AddRenderFrameTiming(RenderFrameTiming.MSAAResolveOnly, ElapsedUS(phaseStart));
     }
 
+    Parent.Shaded3DReady = false;
+    if (SSAO) DrawSSAO();
     Texcache.FinishDebugFrameTextureCapture();
     if (WideMelon::Enabled())
     {
@@ -2252,13 +2252,23 @@ void GLRenderer3D::RenderFrame()
         // center. The wider texture is presentation-only outside this point.
         const int left = (ScreenW - 256 * ScaleFactor) / 2;
         glDisable(GL_SCISSOR_TEST);
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, MainFramebuffer);
-        glReadBuffer(GL_COLOR_ATTACHMENT0);
+        const int top = (ScreenH - 192 * ScaleFactor) / 2;
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, NativeCenterFB);
         glDrawBuffer(GL_COLOR_ATTACHMENT0);
-        const int top = (ScreenH - 192 * ScaleFactor) / 2;
-        glBlitFramebuffer(left, top, left + 256 * ScaleFactor, top + 192 * ScaleFactor,
-                          0, 0, 256 * ScaleFactor, 192 * ScaleFactor, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        const auto copyCenter = [&](GLuint framebuffer)
+        {
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
+            glReadBuffer(GL_COLOR_ATTACHMENT0);
+            glBlitFramebuffer(left, top, left + 256 * ScaleFactor, top + 192 * ScaleFactor,
+                              0, 0, 256 * ScaleFactor, 192 * ScaleFactor, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        };
+        copyCenter(MainFramebuffer);
+        if (SSAO)
+        {
+            glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, Parent.ShadedTex3D, 0);
+            copyCenter(SSAOFramebuffer);
+            glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, NativeCenterTex, 0);
+        }
     }
 
 }

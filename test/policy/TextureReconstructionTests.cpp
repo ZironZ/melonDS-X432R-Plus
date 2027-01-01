@@ -278,6 +278,118 @@ POLICY_TEST(TranslucentTextureGuardSharesConservativeGLDrawBounds)
     q.P.Attr=15u<<16;CHECK(IsLargeTranslucentTextureDraw(&q.P));
     q.P.Type=1;CHECK(!IsLargeTranslucentTextureDraw(&q.P));
 }
+POLICY_TEST(ConstantBoundaryTexcoordOffsetCentersExactConstantBoundariesOnly)
+{
+    CHECK(ConstantBoundaryTexcoordOffset(nullptr) == (std::array<s32, 2>{0, 0}));
+
+    // Blathers' wing triangle: varying U, constant V = 16 (256 in 12.4).
+    std::array<Vertex, 4> v{};
+    Polygon poly{};
+    poly.NumVertices = 3;
+    for (u32 i = 0; i < 4; ++i) poly.Vertices[i] = &v[i];
+    v[0].TexCoords[0] = 32 * 16; v[0].TexCoords[1] = 16 * 16;
+    v[1].TexCoords[0] = 58 * 16 + 8; v[1].TexCoords[1] = 16 * 16;
+    v[2].TexCoords[0] = 56 * 16 + 8; v[2].TexCoords[1] = 16 * 16;
+    CHECK(ConstantBoundaryTexcoordOffset(&poly) == (std::array<s32, 2>{0, 8}));
+
+    // Constant U = 32, varying V -> center U only.
+    v[0].TexCoords[0] = 32 * 16; v[0].TexCoords[1] = 16 * 16;
+    v[1].TexCoords[0] = 32 * 16; v[1].TexCoords[1] = 24 * 16;
+    v[2].TexCoords[0] = 32 * 16; v[2].TexCoords[1] = 32 * 16;
+    CHECK(ConstantBoundaryTexcoordOffset(&poly) == (std::array<s32, 2>{8, 0}));
+
+    // Both U and V constant on native texel boundaries -> center both.
+    for (u32 i = 0; i < 3; ++i) { v[i].TexCoords[0] = 32 * 16; v[i].TexCoords[1] = 16 * 16; }
+    CHECK(ConstantBoundaryTexcoordOffset(&poly) == (std::array<s32, 2>{8, 8}));
+
+    // Constant non-boundary coordinates (e.g., 48.25 and 28.25) stay untouched.
+    for (u32 i = 0; i < 3; ++i) { v[i].TexCoords[0] = 48 * 16 + 4; v[i].TexCoords[1] = 28 * 16 + 4; }
+    CHECK(ConstantBoundaryTexcoordOffset(&poly) == (std::array<s32, 2>{0, 0}));
+
+    // Negative and extreme s16 boundary coordinates never overflow s16.
+    for (s16 coord : {static_cast<s16>(-32768), static_cast<s16>(-16), static_cast<s16>(0), static_cast<s16>(32752)})
+    {
+        for (u32 i = 0; i < 3; ++i) { v[i].TexCoords[0] = coord; v[i].TexCoords[1] = coord + 1; }
+        const auto off = ConstantBoundaryTexcoordOffset(&poly);
+        CHECK(off == (std::array<s32, 2>{8, 0}));
+        CHECK(static_cast<s32>(coord) + off[0] >= -32768 && static_cast<s32>(coord) + off[0] <= 32767);
+        CHECK(((static_cast<s32>(coord) + off[0]) >> 4) == (static_cast<s32>(coord) >> 4));
+    }
+
+    // Varying on both axes stays untouched.
+    Quad q(20, 30, 8, 16);
+    CHECK(ConstantBoundaryTexcoordOffset(&q.P) == (std::array<s32, 2>{0, 0}));
+}
+POLICY_TEST(SpriteUnusedRepeatClampMaskClampsOnlyUnusedPartialPeriodRepeatAxes)
+{
+    auto makeGlobeQuad = [](s32 x0, s32 x1, s32 y0, s32 y1, s16 u0, s16 u1, s16 v0, s16 v1, u32 wrapBits)
+    {
+        Quad q(x0, y0, 0, 0);
+        // 32x32 A3I5 texture (log2(32/8)=2 -> bits 20..22 = 2, bits 23..25 = 2, format 1 = A3I5)
+        q.P.TexParam = (1u << 26) | (2u << 23) | (2u << 20) | ((wrapBits & 0xFu) << 16) | 0x08A4u;
+        q.P.TexPalette = 0x8;
+        q.V[0].FinalPosition[0] = x0; q.V[0].FinalPosition[1] = y0; q.V[0].TexCoords[0] = u0; q.V[0].TexCoords[1] = v0;
+        q.V[1].FinalPosition[0] = x1; q.V[1].FinalPosition[1] = y0; q.V[1].TexCoords[0] = u1; q.V[1].TexCoords[1] = v0;
+        q.V[2].FinalPosition[0] = x1; q.V[2].FinalPosition[1] = y1; q.V[2].TexCoords[0] = u1; q.V[2].TexCoords[1] = v1;
+        q.V[3].FinalPosition[0] = x0; q.V[3].FinalPosition[1] = y1; q.V[3].TexCoords[0] = u0; q.V[3].TexCoords[1] = v1;
+        return q;
+    };
+
+    // MPH opening globe layout: 32x32 repeating texture, partial period touching 0
+    Quad topUpper = makeGlobeQuad(68, 128, 92, 152, 0, 384, 0, 384, 0x3);
+    Quad topLower = makeGlobeQuad(68, 128, 152, 192, 0, 384, 128, 384, 0x3);
+    Quad bottomQuad = makeGlobeQuad(68, 128, 0, 20, 0, 384, 0, 129, 0x3);
+    SpriteUnusedRepeatTextureMap map;
+    AccumulateSpriteUnusedRepeatPolygon(&topUpper.P, true, map);
+    AccumulateSpriteUnusedRepeatPolygon(&topLower.P, true, map);
+    AccumulateSpriteUnusedRepeatPolygon(&bottomQuad.P, true, map);
+    CHECK(SpriteUnusedRepeatClampMask(&topUpper.P, 32, 32, map) == 0x3);
+    CHECK(SpriteUnusedRepeatClampMask(&topLower.P, 32, 32, map) == 0x1);
+    CHECK(SpriteUnusedRepeatClampMask(&bottomQuad.P, 32, 32, map) == 0x3);
+
+    // BuildSpriteUVInsetBounds must remain unaffected for repeating textures
+    TextureSpriteUVInsetBounds insetBounds;
+    CHECK(!BuildSpriteUVInsetBounds(&topUpper.P, 32, 32, insetBounds));
+
+    // Upper-boundary partial period [8, 32] clamps too when 0 is never touched
+    Quad upperTouch = makeGlobeQuad(68, 128, 92, 152, 128, 512, 128, 384, 0x3);
+    SpriteUnusedRepeatTextureMap upperMap;
+    AccumulateSpriteUnusedRepeatPolygon(&upperTouch.P, true, upperMap);
+    CHECK(SpriteUnusedRepeatClampMask(&upperTouch.P, 32, 32, upperMap) == 0x1);
+
+    // Full-period [0, 32] tiled quad must NOT be clamped
+    Quad fullPeriod = makeGlobeQuad(0, 32, 0, 32, 0, 512, 0, 384, 0x3);
+    SpriteUnusedRepeatTextureMap fullMap;
+    AccumulateSpriteUnusedRepeatPolygon(&fullPeriod.P, true, fullMap);
+    CHECK(SpriteUnusedRepeatClampMask(&fullPeriod.P, 32, 32, fullMap) == 0x2);
+
+    // Split tiled quads reaching both 0 and maxTex on S in the same frame disallow S
+    Quad splitA = makeGlobeQuad(0, 16, 0, 20, 0, 256, 0, 129, 0x3);
+    Quad splitB = makeGlobeQuad(16, 32, 0, 20, 256, 512, 0, 129, 0x3);
+    SpriteUnusedRepeatTextureMap splitMap;
+    AccumulateSpriteUnusedRepeatPolygon(&splitA.P, true, splitMap);
+    AccumulateSpriteUnusedRepeatPolygon(&splitB.P, true, splitMap);
+    CHECK(SpriteUnusedRepeatClampMask(&splitA.P, 32, 32, splitMap) == 0x2);
+    CHECK(SpriteUnusedRepeatClampMask(&splitB.P, 32, 32, splitMap) == 0x2);
+
+    // Out-of-range scrolling draw of same texture in frame disallows that axis
+    Quad scroller = makeGlobeQuad(0, 64, 0, 20, -16, 384, 0, 129, 0x3);
+    AccumulateSpriteUnusedRepeatPolygon(&scroller.P, true, map);
+    CHECK(SpriteUnusedRepeatClampMask(&topUpper.P, 32, 32, map) == 0x2);
+
+    // Mirrored repeat axes are never overridden
+    Quad mirrored = makeGlobeQuad(68, 128, 92, 152, 0, 384, 0, 384, 0x7); // S mirrored repeat, T plain repeat
+    SpriteUnusedRepeatTextureMap mirrorMap;
+    AccumulateSpriteUnusedRepeatPolygon(&mirrored.P, true, mirrorMap);
+    CHECK(SpriteUnusedRepeatClampMask(&mirrored.P, 32, 32, mirrorMap) == 0x2);
+
+    // Non-axis-aligned / rotated quad is rejected
+    Quad rotated = makeGlobeQuad(68, 128, 92, 152, 0, 384, 0, 384, 0x3);
+    rotated.V[2].FinalPosition[0] = 130;
+    SpriteUnusedRepeatTextureMap rotMap;
+    AccumulateSpriteUnusedRepeatPolygon(&rotated.P, true, rotMap);
+    CHECK(SpriteUnusedRepeatClampMask(&rotated.P, 32, 32, rotMap) == 0x0);
+}
 POLICY_TEST(TextureReconstructionConnectsScreenNeighborsNotAtlasNeighbors)
 {
     Quad a(0,0,32,8), b(8,0,0,32), c(32,0,40,8);

@@ -13,13 +13,13 @@ static VulkanReconstructionSource ForegroundSource(RendererSettings::GLScaleAlgo
     return input;
 }
 
-bool VulkanNativeLayerUpscale::PreservesUniformBackdrop() const
+bool VulkanNativeLayerUpscale::PreservesUniformBackdrop(RendererSettings::GLScaleAlgorithm algorithm)
 {
-    // The ordinary product has an opaque top and a transparent second operand.
-    // ArtCNN's luma reconstruction can change a flat colour after RGB6 conversion.
+    // Only use a hard patch boundary for filters with verified flat colours.
+    // ArtCNN luma reconstruction can shift a constant input after RGB6 conversion.
     using Filter = RendererSettings::GLScaleAlgorithm;
-    return Algorithm == Filter::Spline36 || Algorithm == Filter::XBRZ ||
-           Algorithm == Filter::NNEDI3 || Algorithm == Filter::CuNNy4x32;
+    return algorithm == Filter::Spline36 || algorithm == Filter::XBRZ ||
+           algorithm == Filter::NNEDI3 || algorithm == Filter::CuNNy4x32;
 }
 
 VulkanNativeLayerUpscale::~VulkanNativeLayerUpscale(){

@@ -54,6 +54,10 @@ public:
                            bool highPrecisionTextureCoordinates, bool msaa,
                            const RendererSettings::TextureFilterSettings& textureFilter,
                            const RendererSettings::TextureScalingSettings& textureScaling);
+    void SetSharedScalePrograms(const TexcacheOpenGLLoader::SharedScalePrograms& shared)
+    {
+        Texcache.SetSharedScalePrograms(shared);
+    }
 
     void RenderFrame() override;
     void RestartFrame() override;
@@ -74,6 +78,7 @@ private:
     bool LastRenderFrameSkipped = false;
 
     GLuint ShaderInterpXSpans[2] {};
+    GLint SetupCountULoc[2] {};
     GLuint ShaderBinCombined {};
     GLuint ShaderDepthBlend[2] {};
     GLuint ShaderRasteriseNoTexture[2] {};
@@ -176,6 +181,7 @@ private:
         u32 TransitionMaskMode;
         float TransitionMaskBounds[4];
         float TransitionMaskUVScale[2];
+        u32 CaptureParam;
     };
 
     int TileSize {};
@@ -192,8 +198,7 @@ private:
 
     static constexpr int UniformIdxCurVariant = 0;
     static constexpr int UniformIdxTextureSize = 1;
-    static constexpr int UniformIdxTexIsCapture = 2;
-    static constexpr int UniformIdxCaptureYOffset = 3;
+    static constexpr int UniformIdxCapturePages = 6;
     static constexpr int UniformIdxBinaryAlphaTexture = 4;
     static constexpr int UniformIdxReconstructionTexelScale = 5;
 
@@ -239,9 +244,11 @@ private:
     int ScaleFactor = -1;
     int MaxWorkTiles {};
     bool HiresCoordinates {};
+    bool SSAO = false;
     bool HighPrecisionTextureCoordinates = true;
     bool MSAA = false;
     RendererSettings::TextureFilterSettings TextureFilter {};
+    int ManualTaps = 0;
     RendererSettings::TextureScalingSettings TextureScaling {};
 
     int ShaderStepIdx = 0;
@@ -250,11 +257,12 @@ private:
 
     void DeleteShaders();
 
-    void SetupAttrs(SpanSetupY* span, Polygon* poly, int from, int to, const TextureSamplingBounds& texBounds);
+    void SetupAttrs(SpanSetupY* span, Polygon* poly, int from, int to, const TextureSamplingBounds& texBounds,
+                    const std::array<s32, 2>& uvOffset);
     void SetupYSpan(RenderPolygon* rp, SpanSetupY* span, Polygon* poly, int from, int to, int side, s32 positions[10][2],
-                    const TextureSamplingBounds& texBounds);
+                    const TextureSamplingBounds& texBounds, const std::array<s32, 2>& uvOffset);
     void SetupYSpanDummy(RenderPolygon* rp, SpanSetupY* span, Polygon* poly, int vertex, int side, s32 positions[10][2],
-                         const TextureSamplingBounds& texBounds);
+                         const TextureSamplingBounds& texBounds, const std::array<s32, 2>& uvOffset);
 
     bool CompileShader(GLuint& shader, const std::string& source, const std::initializer_list<const char*>& defines);
 };

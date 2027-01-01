@@ -1907,7 +1907,7 @@ QJsonObject EvaluatePerceptualSignatureAssertion(const QJsonObject& assertion,
         if (distance < nearestDistance)
         {
             nearestDistance = distance;
-            nearestIds = {prototype.value("id").toString()};
+            nearestIds = QStringList{prototype.value("id").toString()};
         }
         else if (distance == nearestDistance)
         {
@@ -2140,7 +2140,7 @@ QJsonObject EvaluatePerceptualSequenceAssertion(const QJsonObject& assertion,
             if (distance < nearestDistance)
             {
                 nearestDistance = distance;
-                nearestIds = {id};
+                nearestIds = QStringList{id};
             }
             else if (distance == nearestDistance)
             {

@@ -19,7 +19,8 @@ class WideScenery
     struct Bounds { int left=INT_MAX, right=INT_MIN, top=INT_MAX, bottom=INT_MIN, nearW=INT_MAX, farW=0; };
     struct Ends { int left, right; unsigned sides = 0; };
     struct Decision { Bounds bounds; u32 texture, vertices; int side, contrary; bool shown; };
-    struct Strip { Polygon polygon; Vertex vertices[4]; };
+    // Clipping one corner of a quad against the native view yields a pentagon.
+    struct Strip { Polygon polygon; Vertex vertices[5]; };
     std::vector<Decision> previous;
     std::deque<Strip> strips;
 
@@ -241,34 +242,76 @@ class WideScenery
         return true;
     }
 
-    void AddStrips(Polygon& original, const Polygon& extended, int edge, int limit, unsigned budget)
+    // Intersect a projected strip edge with the margin boundary. Screen Y and
+    // projected Z are linear, while W, texture coordinates and colors follow
+    // the same perspective interpolation as the continued panel.
+    static void Intersect(Polygon& p, unsigned i, const Polygon& from, unsigned a,
+                          const Polygon& to, unsigned b, int limit)
+    {
+        auto& v = *p.Vertices[i];
+        const auto& u = *to.Vertices[b];
+        const int x = v.HiresPosition[0];
+        const double t = double(limit - x) / (u.HiresPosition[0] - x);
+        const double wa = std::max(1, from.FinalW[a]), wb = std::max(1, to.FinalW[b]);
+        const double w = 1.0 / ((1.0 - t) / wa + t / wb);
+        const double perspective = t * w / wb;
+        auto mix = [](int x, int y, double f) { return s32(std::lround(x + (y - x) * f)); };
+
+        v.HiresPosition[0] = limit;
+        v.HiresPosition[1] = mix(v.HiresPosition[1], u.HiresPosition[1], t);
+        p.FinalZ[i] = mix(from.FinalZ[a], to.FinalZ[b], p.WBuffer ? perspective : t);
+        p.FinalW[i] = s32(std::lround(w));
+        for (int k=0; k<2; ++k)
+            v.TexCoords[k] = s16(mix(v.TexCoords[k], u.TexCoords[k], perspective));
+        for (int k=0; k<3; ++k)
+            v.FinalColor[k] = mix(v.FinalColor[k], u.FinalColor[k], perspective);
+    }
+
+    void AddStrips(const Polygon& original, const Polygon& extended, int edge, int limit, unsigned budget)
     {
         for (u32 a=0; a<original.NumVertices && strips.size()<budget; ++a)
         {
             const u32 b=(a+1)%original.NumVertices;
             const auto* av=original.Vertices[a]; const auto* bv=original.Vertices[b];
             const int ax=av->HiresPosition[0], bx=bv->HiresPosition[0];
-            if (edge ? std::min(ax,bx)<limit : std::max(ax,bx)>limit) continue;
+            // Continue can select a slanted end with one corner inside the DS
+            // view. Keep its outside portion instead of dropping the whole strip.
+            if (edge ? std::max(ax,bx)<limit : std::min(ax,bx)>limit) continue;
             if (extended.Vertices[a]->HiresPosition[0]!=edge || extended.Vertices[b]->HiresPosition[0]!=edge ||
                 (ax==edge && bx==edge) || av->HiresPosition[1]==bv->HiresPosition[1]) continue;
             // Traverse the common edge in reverse so the new face has the old winding.
             auto& strip=strips.emplace_back();
             auto& p=strip.polygon;
-            p=original; p.NumVertices=4; p.UnclippedSource.Valid=false;
+            p=original; p.NumVertices=0; p.UnclippedSource.Valid=false;
             const u32 indices[]={b,a,a,b};
-            p.VTop=p.VBottom=0;
-            for (unsigned i=0;i<4;++i)
+            const int xs[]={bx,ax,edge,edge};
+            for (unsigned j=0; j<4; ++j)
             {
-                const auto& src=i<2 ? original : extended;
-                unsigned k=indices[i];
+                const auto& src = j<2 ? original : extended;
+                const unsigned k = indices[j];
+                const unsigned next = (j+1)%4;
+                const int x = xs[j], nx = xs[next];
+                auto append = [&]() {
+                    const unsigned i = p.NumVertices++;
+                    p.Vertices[i] = &strip.vertices[i];
+                    strip.vertices[i] = *src.Vertices[k];
+                    p.FinalW[i] = src.FinalW[k];
+                    p.FinalZ[i] = src.FinalZ[k];
+                    return i;
+                };
+                if (edge ? x>=limit : x<=limit) append();
+                // An endpoint on the boundary is already included exactly once.
+                if ((x<limit && nx>limit) || (x>limit && nx<limit))
+                    Intersect(p, append(), src, k, next<2 ? original : extended, indices[next], limit);
+            }
+            p.VTop=p.VBottom=0;
+            for (unsigned i=0; i<p.NumVertices; ++i)
+            {
                 auto& v=strip.vertices[i];
-                v=*src.Vertices[k];
                 v.HiresPosition[1]=std::clamp(v.HiresPosition[1],0,192*16);
                 v.FinalPosition[0]=v.HiresPosition[0]/16;
                 v.FinalPosition[1]=v.HiresPosition[1]/16;
                 v.NativeSourceValid=false;
-                p.Vertices[i]=&v;
-                p.FinalW[i]=src.FinalW[k]; p.FinalZ[i]=src.FinalZ[k];
                 if (v.FinalPosition[1]<p.Vertices[p.VTop]->FinalPosition[1]) p.VTop=i;
                 const auto* bot=p.Vertices[p.VBottom]->FinalPosition;
                 if (v.FinalPosition[1]>bot[1] || (v.FinalPosition[1]==bot[1] && v.FinalPosition[0]>bot[0])) p.VBottom=i;
@@ -301,7 +344,9 @@ public:
             }
             farW=std::max(farW,r.farW);
         }
-        const int dsLeft=(Full-Full*256/width)/2;
+        // Round the margin down so neither cut can reach into the native
+        // picture after conversion to raster pixels (e.g. 342-wide at 16:9).
+        const int dsLeft = Full * (width - 256) / (2 * width);
         std::vector<Ends> ends(count);
         for (unsigned i=0; i<count; ++i)
         {

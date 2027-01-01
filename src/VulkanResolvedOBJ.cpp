@@ -1,16 +1,12 @@
 // Copyright 2026 ZironZ
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "VulkanResolvedOBJ.h"
-#include "VulkanScanoutOBJShader.h"
 #include "WholeSceneScalePolicy.h"
 #include <cassert>
 namespace melonDS {
 VulkanResolvedOBJ::~VulkanResolvedOBJ(){
     Mask.reset();RGB.reset();const auto device=Context.GetDevice();
-    if(Prepass)vkDestroyPipeline(device,Prepass,nullptr);
-    if(Layout)vkDestroyPipelineLayout(device,Layout,nullptr);
     if(Pool)vkDestroyDescriptorPool(device,Pool,nullptr);
-    if(SetLayout)vkDestroyDescriptorSetLayout(device,SetLayout,nullptr);
     Vulkan::DestroyBuffer(device,Output);Vulkan::DestroyBuffer(device,Native);
 }
 bool VulkanResolvedOBJ::InitScanout(VkDescriptorBufferInfo inputs){
@@ -34,33 +30,26 @@ bool VulkanResolvedOBJ::InitScanout(VkDescriptorBufferInfo inputs){
         if(!Mask->Init(native,GetInfo()))return false;
     }
     constexpr u32 count=3;
-    VkDescriptorSetLayoutBinding bindings[count];
-    for(u32 i=0;i<count;++i)bindings[i]={i,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
-    const VkDescriptorSetLayoutCreateInfo si{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,nullptr,0,count,bindings};
-    if(vkCreateDescriptorSetLayout(device,&si,nullptr,&SetLayout)!=VK_SUCCESS)return false;
-    const VkPushConstantRange constants{VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(u32)};
-    const VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,nullptr,0,1,&SetLayout,1,&constants};
-    if(vkCreatePipelineLayout(device,&li,nullptr,&Layout)!=VK_SUCCESS)return false;
+    Program=Context.GetArtworkPipeline(Vulkan::ArtworkPipelineKey::OrdinaryOBJ(Scale));
+    if(!Program.Pipeline)return false;
     const VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,count};
     const VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,nullptr,0,1,1,&ps};
     if(vkCreateDescriptorPool(device,&pi,nullptr,&Pool)!=VK_SUCCESS)return false;
-    const VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,nullptr,Pool,1,&SetLayout};
+    const VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,nullptr,Pool,1,&Program.SetLayout};
     if(vkAllocateDescriptorSets(device,&ai,&Set)!=VK_SUCCESS)return false;
     const VkDescriptorBufferInfo infos[]{native,GetInfo(),inputs};VkWriteDescriptorSet writes[count];
     for(u32 i=0;i<count;++i)writes[i]={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,Set,i,0,1,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,nullptr,&infos[i],nullptr};
     vkUpdateDescriptorSets(device,count,writes,0,nullptr);
-    Prepass = Vulkan::CreateSizedComputePipeline(Context, Layout,
-        ScanoutOrdinaryOBJShader(), "ScanoutOrdinaryOBJ", std::array{Scale});
-    return Prepass!=VK_NULL_HANDLE;
+    return true;
 }
 void VulkanResolvedOBJ::Record(VkCommandBuffer command,u32 firstPlane,u32 count){
     assert(count&&firstPlane+count<=3);
     const VkMemoryBarrier reuse{VK_STRUCTURE_TYPE_MEMORY_BARRIER,nullptr,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_TRANSFER_READ_BIT,
         VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT};
     vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&reuse,0,nullptr,0,nullptr);
-    vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,Prepass);
-    vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_COMPUTE,Layout,0,1,&Set,0,nullptr);
-    vkCmdPushConstants(command,Layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(firstPlane),&firstPlane);
+    vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,Program.Pipeline);
+    vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_COMPUTE,Program.Layout,0,1,&Set,0,nullptr);
+    vkCmdPushConstants(command,Program.Layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(firstPlane),&firstPlane);
     vkCmdDispatch(command,32,24,count);
     const VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER,nullptr,VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT};
     vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&ready,0,nullptr,0,nullptr);

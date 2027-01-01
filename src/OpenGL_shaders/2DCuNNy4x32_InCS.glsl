@@ -17,8 +17,7 @@
 
 // Generated from CuNNy-4x32-NVL.glsl, pass: CuNNy-4x32 : in (3x32).
 #version 430 core
-#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
-#ifdef GL_EXT_shader_explicit_arithmetic_types_float16
+#ifdef MELONDS_CNN_FP16
 #	define V4 f16vec4
 #	define M4 f16mat4
 #	define F float16_t
@@ -197,28 +196,20 @@ void main() {
 	r6 += M3x4(6.775e-02, 1.294e-02, -3.371e-03, 3.430e-02, -4.094e-02, -1.050e-03, -1.162e-02, -8.909e-02, -3.599e-02, -2.983e-03, 2.349e-02, 1.662e-04) * s0_2_2;
 	r7 += M3x4(2.783e-01, -3.269e-02, 1.755e-01, 4.552e-02, 5.603e-01, 1.678e-02, 3.672e-01, 1.147e-01, 2.385e-01, 4.311e-04, 7.414e-02, 1.702e-02) * s0_2_2;
 	r0 += V4(-3.044e-02, 2.204e-01, 3.578e-03, -1.818e-05);
-	r0 = clamp(r0, V4(0.0), V4(1.0));
-	imageStore(out_image, opos + ivec2(0, 0), vec4(r0));
+	imageStore(out_image, opos + ivec2(0, 0), clamp(vec4(r0), 0.0, 1.0));
 	r1 += V4(-1.833e-04, -9.983e-03, 5.587e-04, 2.900e-03);
-	r1 = clamp(r1, V4(0.0), V4(1.0));
-	imageStore(out_image, opos + ivec2(1, 0), vec4(r1));
+	imageStore(out_image, opos + ivec2(1, 0), clamp(vec4(r1), 0.0, 1.0));
 	r2 += V4(2.285e-03, -5.204e-03, -5.944e-05, 1.765e-02);
-	r2 = clamp(r2, V4(0.0), V4(1.0));
-	imageStore(out_image, opos + ivec2(0, 1), vec4(r2));
+	imageStore(out_image, opos + ivec2(0, 1), clamp(vec4(r2), 0.0, 1.0));
 	r3 += V4(1.785e-03, 2.391e-02, 1.660e-03, -1.521e-03);
-	r3 = clamp(r3, V4(0.0), V4(1.0));
-	imageStore(out_image, opos + ivec2(1, 1), vec4(r3));
+	imageStore(out_image, opos + ivec2(1, 1), clamp(vec4(r3), 0.0, 1.0));
 	r4 += V4(3.657e-03, 1.430e-04, -9.372e-05, -3.161e-02);
-	r4 = clamp(r4, V4(0.0), V4(1.0));
-	imageStore(out_image, opos + ivec2(2, 0), vec4(r4));
+	imageStore(out_image, opos + ivec2(2, 0), clamp(vec4(r4), 0.0, 1.0));
 	r5 += V4(1.693e-03, 1.077e-02, 1.514e-02, -6.223e-01);
-	r5 = clamp(r5, V4(0.0), V4(1.0));
-	imageStore(out_image, opos + ivec2(3, 0), vec4(r5));
+	imageStore(out_image, opos + ivec2(3, 0), clamp(vec4(r5), 0.0, 1.0));
 	r6 += V4(-4.067e-03, -1.788e-02, 1.321e-02, -2.569e-02);
-	r6 = clamp(r6, V4(0.0), V4(1.0));
-	imageStore(out_image, opos + ivec2(2, 1), vec4(r6));
+	imageStore(out_image, opos + ivec2(2, 1), clamp(vec4(r6), 0.0, 1.0));
 	r7 += V4(-5.985e-04, 9.972e-02, 1.096e-02, 6.194e-03);
-	r7 = clamp(r7, V4(0.0), V4(1.0));
-	imageStore(out_image, opos + ivec2(3, 1), vec4(r7));
+	imageStore(out_image, opos + ivec2(3, 1), clamp(vec4(r7), 0.0, 1.0));
 }
 

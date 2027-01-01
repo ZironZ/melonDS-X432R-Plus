@@ -1034,6 +1034,8 @@ void ScreenPanelGL::initOpenGL()
 
     screenShaderScreenSizeULoc = glGetUniformLocation(screenShaderProgram, "uScreenSize");
     screenShaderTransformULoc = glGetUniformLocation(screenShaderProgram, "uTransform");
+    screenShaderContentWidthULoc = glGetUniformLocation(screenShaderProgram, "uContentWidth");
+    screenShaderContentHeightULoc = glGetUniformLocation(screenShaderProgram, "uContentHeight");
     screenShaderSharpenAmountULoc = glGetUniformLocation(screenShaderProgram, "uSharpenAmount");
     screenShaderLCDGhostingModeULoc = glGetUniformLocation(screenShaderProgram, "uLCDGhostingMode");
     screenShaderLCDGhostingHistorySlotsULoc = glGetUniformLocation(screenShaderProgram, "uLCDGhostingHistorySlots");
@@ -1480,9 +1482,9 @@ void ScreenPanelGL::drawScreen()
 
         for (int i = 0; i < numScreens; i++)
         {
-            glUniform1f(glGetUniformLocation(screenShaderProgram, "uContentWidth"),
+            glUniform1f(screenShaderContentWidthULoc,
                 WideMelon::ContentWidth(screenKind[i]));
-            glUniform1f(glGetUniformLocation(screenShaderProgram, "uContentHeight"), WideMelon::ContentHeight(screenKind[i]));
+            glUniform1f(screenShaderContentHeightULoc, WideMelon::ContentHeight(screenKind[i]));
             glUniformMatrix2x3fv(screenShaderTransformULoc, 1, GL_TRUE, screenMatrix[i]);
             glDrawArrays(GL_TRIANGLES, screenKind[i] == 0 ? 0 : 2 * 3, 2 * 3);
         }

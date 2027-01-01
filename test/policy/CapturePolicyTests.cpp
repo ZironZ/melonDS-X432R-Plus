@@ -9,6 +9,7 @@
 #include "PolicyTestHarness.h"
 #include "WholeSceneCapturePolicy.h"
 #include "DisplayCaptureLayout.h"
+#include "ComputeCaptureTexture.h"
 
 using namespace melonDS;
 
@@ -1035,4 +1036,46 @@ POLICY_TEST(SourceAFullProductPresentationProof)
     inputs.FullProductEventAccepted = false;
     CHECK_EQ(ProveSourceAFullProductPresentation(inputs),
              SourceAFullProductPresentationProof::None);
+}
+
+
+POLICY_TEST(ComputeCaptureHonorsPageOwnershipAndDeclaredExtent)
+{
+    ComputeCaptureMap map;
+    constexpr u32 page=DisplayCaptureLayout::BlockBytes;
+    map.Blocks[4]=1u<<8;
+    map.Blocks[5]=1u<<9;
+    map.Full=1u<<4;
+    map.Packed=1u<<5;
+    CHECK_EQ(map.Descriptor(4),0x28u);
+    CHECK_EQ(map.Descriptor(5),0x19u);
+    const auto mixed=map.Resolve(4*page+8,256,64);
+    CHECK(mixed.Enhanced);
+    CHECK(!mixed.NeedsNative);
+    CHECK_EQ(mixed.Publish,0u);
+    CHECK_EQ(mixed.Blocks,3u<<8);
+    CHECK(map.Resolve(4*page+8,256,128).NeedsNative);
+    map.Blocks[4]|=1u;
+    CHECK_EQ(map.Descriptor(4),0u);
+    const auto alias=map.Resolve(4*page,128,256);
+    CHECK(alias.Enhanced);
+    CHECK(alias.NeedsNative);
+    CHECK_EQ(alias.Publish,257u);
+}
+
+POLICY_TEST(ComputeCaptureWrapDoesNotAliasTheLastPage)
+{
+    ComputeCaptureMap map;
+    map.Blocks[15]=1u<<15;
+    map.Blocks[0]=1;
+    map.Full=0x8001u;
+    const auto wrap=map.Resolve(0x7fff8,8,8);
+    CHECK(wrap.Enhanced);
+    CHECK(!wrap.NeedsNative);
+    CHECK_EQ(wrap.Blocks,0x8001u);
+    CHECK_EQ(map.Resolve(0,1024,1024).Blocks,0x8001u);
+    CHECK(map.Resolve(0,1024,1024).NeedsNative);
+    map.Full=1;
+    CHECK_EQ(map.Resolve(0x7fff8,8,8).Publish,0x8000u);
+    CHECK_EQ(map.Descriptor(0),0x20u);
 }

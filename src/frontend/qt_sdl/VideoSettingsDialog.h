@@ -31,6 +31,7 @@ class QGroupBox;
 class QGridLayout;
 class QTabWidget;
 class QSpinBox;
+class QSlider;
 class QLabel;
 
 class VideoSettingsDialog : public QDialog
@@ -80,6 +81,7 @@ private slots:
     void on_cbBetterPolygons_stateChanged(int state);
     void on_cbReadable3DTextureCache_stateChanged(int state);
     void on_cbx3DTextureAnisotropy_currentIndexChanged(int idx);
+    void on_cbxAFImplementation_currentIndexChanged(int idx);
     void on_cb3DTextureFilterBinaryAlphaHandling_stateChanged(int state);
     void on_cb3DTextureFilterMipmapTopologyHandling_stateChanged(int state);
     void on_cb3DTextureFilterMipmapSubrectHandling_stateChanged(int state);
@@ -101,7 +103,6 @@ private slots:
     void on_cbReconstructCompatible3DEdgeContext_stateChanged(int state);
     void on_cbReconstructCompatible3DFractionalAlpha_stateChanged(int state);
     void on_cb3DTextureScalingLegacyAlphaHandling_stateChanged(int state);
-    void on_cb3DTextureScalingQualityAlphaHandling_stateChanged(int state);
     void on_cb3DTextureScalingAlphaXBRZ_stateChanged(int state);
     void setTextureAlpha(int value);
     void on_cbWholeScene2DScale_stateChanged(int state);
@@ -145,7 +146,7 @@ private:
     bool computeShadersAvailable = true;
     void syncScreenScalingControls(int renderer);
     void updateScreenModeHelp(bool postOnly);
-    void setAffineControlsVisible(bool hybrid, bool enabled, bool advanced);
+    void setAffineControlsVisible(bool active, bool advanced);
     int vulkanScale() const;
     QComboBox* widescreenCombo = nullptr;
     QComboBox* widescreenMethodCombo = nullptr;
@@ -175,6 +176,7 @@ private:
     void applyRecommendedDefaults();
     void setupEnhancementSections();
     void setupTabbedLayout(QGroupBox* widescreenGroup);
+    void updateSSAOStrengthVisibility();
     void updateTabVisibility(bool advanced);
     QTabWidget* settingsTabs = nullptr;
     QWidget* compatibilityPage = nullptr;
@@ -185,7 +187,9 @@ private:
     QCheckBox* cutsceneTextures = nullptr;
     int oldCutsceneScaler = 0;
     bool oldCutsceneTextures = true;
+    QGroupBox* artifactGroup = nullptr;
     QGroupBox* advancedTextureGroup = nullptr;
+    QGroupBox* experimentalUpscalingGroup = nullptr;
     QGroupBox* presentationGroup = nullptr;
     QGroupBox* vulkanSceneGroup = nullptr;
     QGridLayout* artifactOptionsLayout = nullptr;
@@ -208,6 +212,14 @@ private:
 
     int oldRenderer;
     bool oldVulkanHighResolutionCapture;
+    bool oldCNNHalf;
+    bool oldSSAO = false;
+    QCheckBox* ssao = nullptr;
+    int oldSSAOStrength = 0;
+    QWidget* ssaoStrengthRow = nullptr;
+    QSlider* ssaoStrength = nullptr;
+    bool oldCuNNyVectors;
+    bool oldGPUProfiling;
     int oldDisplayMethod;
     int oldVSync;
     int oldVSyncInterval;
@@ -221,6 +233,7 @@ private:
     struct TextureFilterSnapshot
     {
         int Anisotropy;
+        int Implementation;
         int BinaryAlphaHandling;
         int TopologyAwareMipHandling;
         int MipmapSubrectHandling;

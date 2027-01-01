@@ -25,10 +25,8 @@ private:
     VulkanArtworkPreparation Preparation;
     std::unique_ptr<VulkanNativeReconstruction> Neural;
     Vulkan::Buffer RGB;
-    VkDescriptorSetLayout SetLayout=VK_NULL_HANDLE;
+    Vulkan::Context::ArtworkPipeline Program;
     VkDescriptorPool Pool=VK_NULL_HANDLE;
     VkDescriptorSet Set=VK_NULL_HANDLE;
-    VkPipelineLayout Layout=VK_NULL_HANDLE;
-    VkPipeline Copy=VK_NULL_HANDLE;
 };
 }

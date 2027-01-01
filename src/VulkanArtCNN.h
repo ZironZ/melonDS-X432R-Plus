@@ -4,6 +4,8 @@
 #pragma once
 
 #include <array>
+#include <memory>
+#include "VulkanCNN.h"
 
 #include "VulkanNativeReconstruction.h"
 
@@ -27,6 +29,8 @@ public:
 private:
     enum Plane { YUVA, Conv0, Work0, Work1, Packed, Luma, Chroma, RGBA, PlaneCount };
     const Vulkan::Context& Context;
+    // Keep issued queries alive until the model retires, even if profiling is toggled off.
+    mutable std::unique_ptr<Vulkan::CNNProfile> Profile;
     const u32 Scale;
     const bool Denoise;
     const u32 PassCount;

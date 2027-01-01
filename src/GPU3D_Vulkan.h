@@ -42,7 +42,6 @@
 namespace melonDS
 {
 struct VulkanTextureMemory;
-struct VulkanMipArray;
 struct TexcacheMipChain;
 struct WideTransitionMaskScene;
 class VulkanTextureScaler;
@@ -52,6 +51,13 @@ class VulkanRenderer3D : public Renderer3D
 {
 public:
     int MovieScaler = 0;
+    int WarmupCutsceneMode = 0;
+    int WarmupFinalArtCNN = -1;
+    bool WarmupCuNNyScreen = false;
+    bool WarmupCuNNyLayers = false;
+    int WarmupArtworkArtCNN = -1;
+    u32 WarmupArtworkScale = 0;
+    std::vector<Vulkan::ArtworkPipelineKey> WarmupArtwork;
     struct TextureCacheLimits
     {
         u64 Texels = TextureRetentionTexels;
@@ -92,7 +98,8 @@ public:
                             bool smart2DFiltering=false,bool spriteUVInset=false,
                             const RendererSettings::TextureFilterSettings& filter={},
                             const RendererSettings::TextureScalingSettings& sourcePolicy={},
-                            bool hiresCoordinates=true, bool highPrecisionTexcoords=true);
+                            bool hiresCoordinates=true, bool highPrecisionTexcoords=true, float ssaoStrength=0.0f,
+                            bool native3DForLCD=false);
     void SetCaptureTextureSource(const VulkanCaptureTextureSource& source) { CaptureTextures = source; }
     void SetNativePresentationEnabled(bool enabled) { NativePresentationEnabled = enabled; }
     // A sampled native image can still require the exact CPU/guest copy.
@@ -103,6 +110,7 @@ public:
         if(ForceDSAntiAliasing==enabled)return;
         ForceDSAntiAliasing=enabled;
         NativeReuseValid=false;
+        if(NativeLighting)NativeLighting->SetForceDSAntiAliasing(enabled);
         if(ScaledRaster)ScaledRaster->SetForceDSAntiAliasing(enabled);
     }
     void SetDeferredTextureScaling(bool enabled) { DeferredTextureScaling = enabled; }
@@ -120,11 +128,12 @@ public:
     // Packed RGB6/A5 in R32_UINT, queued into SHADER_READ_ONLY_OPTIMAL on the
     // emulation queue. GPU consumers may follow on that queue without a CPU wait.
     // The view is valid until the next scale change or renderer destruction.
-    std::optional<RasterImage> GetScaledRasterImage() const;
-    std::optional<RasterImage> GetNativePresentationRaster() const;
+    std::optional<RasterImage> GetScaledRasterImage(bool forCapture = false) const;
+    std::optional<RasterImage> GetNativePresentationRaster(bool forCapture = true) const;
     bool HasTransparentRaster() const
     {
-        return FrameValid && TransparentRaster &&
+        const auto& native = NativeRaster();
+        return native.FrameValid && native.TransparentRaster &&
             (!ScaledRaster || (ScaledRaster->FrameValid && ScaledRaster->TransparentRaster));
     }
     struct ExpandedRasterImage
@@ -133,13 +142,19 @@ public:
         VkExtent2D View;
         VkRect2D NativeCenter;
     };
-    std::optional<ExpandedRasterImage> GetExpandedRasterImage(bool native = false) const;
+    std::optional<ExpandedRasterImage> GetExpandedRasterImage(bool native = false, bool forCapture = true) const;
     const u32* ReadNativeRaster();
     bool ReadRasterRGBA(int& width, int& height, std::vector<u32>& rgba);
     bool ReadExpandedRasterRGBA(int& width,int& height,std::vector<u32>& rgba);
     TextureCacheStats GetTextureCacheStats() const;
     struct RasterFrameStats { u64 Rendered = 0, Reused = 0, Deferred = 0, ReadbackCopies = 0; };
-    RasterFrameStats GetRasterFrameStats() const { return RasterStats; }
+    RasterFrameStats GetRasterFrameStats() const
+    {
+        if (!NativeLighting) return RasterStats;
+        const auto& lit = NativeLighting->RasterStats;
+        return {RasterStats.Rendered + lit.Rendered, RasterStats.Reused + lit.Reused,
+                RasterStats.Deferred + lit.Deferred, RasterStats.ReadbackCopies + lit.ReadbackCopies};
+    }
     RasterFrameStats GetPresentationRasterFrameStats() const { return ScaledRaster?ScaledRaster->RasterStats:RasterFrameStats{}; }
     // External owners must finish raster readers before retiring capture inputs.
     bool WaitForRendering();
@@ -214,8 +229,9 @@ private:
     struct TexturePromotionState
     {
         u32 RawParam = 0, Palette = 0, Scale = 1, Uses = 0;
-        u64 FirstSeenFrame = 0;
-        bool Queued = false;
+        u64 FirstSeenFrame = 0, RetryFrame = 0;
+        u32 Failures = 0;
+        bool Queued = false, ExceedsLimits = false;
     };
 
     struct TextureImage
@@ -232,10 +248,6 @@ private:
 
     struct TextureResource : TextureImage
     {
-        ~TextureResource();
-        bool NeedsMipRegeneration() const;
-        VulkanMipArray* MipArray = nullptr;
-        u64 CustomMipBatch = 0;
         u64 ContentRevision = 0;
         TextureSourceSnapshot Source;
         bool InactiveSource = false;
@@ -265,6 +277,7 @@ private:
         u16 Width;
         u16 Height;
         u8 BlendMode;
+        u8 ClampWrapMask = 0;
         bool UsesTexture;
         bool Native2D = false;
         bool CaptureTexture = false;
@@ -296,9 +309,24 @@ private:
     const bool PresentationRaster;
     const VkExtent2D ViewExtent;
     bool Expanded()const{return ViewExtent.width!=NativeWidth||ViewExtent.height!=NativeHeight;}
+    // Each set has a full raster and, in Expanded view, its DS center.
+    // The optional LCD set follows the unmodified capture set.
+    bool SSAO = false;
+    float SSAOStrength = 0.0f;
+    u32 OutputsPerSet() const { return Expanded() ? 2 : 1; }
+    u32 OutputCount() const { return OutputsPerSet() * (SSAO ? 2 : 1); }
+    u32 OutputIndex(bool center, bool forCapture) const
+    {
+        return (SSAO && !forCapture ? OutputsPerSet() : 0) + (center && Expanded() ? 1 : 0);
+    }
     const ComputeRasterLayout Layout;
-    // Separate presentation producer, including 1x texture filtering.
+    // Separate presentation producer, including 1x filtering or lighting.
     std::unique_ptr<VulkanRenderer3D> ScaledRaster;
+    // Alternative native pipelines and outputs. Only one native raster runs,
+    // with the same texture cache regardless of which pipelines are active.
+    std::unique_ptr<VulkanRenderer3D> NativeLighting;
+    VulkanRenderer3D& NativeRaster() { return NativeLighting && NativeLighting->FrameValid ? *NativeLighting : *this; }
+    const VulkanRenderer3D& NativeRaster() const { return NativeLighting && NativeLighting->FrameValid ? *NativeLighting : *this; }
     int RequestedScale = 1;
     bool RequestedCaptureTextures = false;
     bool RequestedTextureScaling = false;
@@ -311,7 +339,7 @@ private:
     bool SourceMipScaling = false;
     bool EdgeExtendUnusedMargins = false;
     bool ReconstructCompatible3D = false, ReconstructionEdgeContext = false, ReconstructionFractionalAlpha = false;
-    bool FilteredTextures()const{return PresentationRaster&&TextureFilter.Anisotropy>1;}
+    bool FilteredTextures()const{return PresentationRaster&&TextureFilter.Filtered();}
     u64 Native2DDraws = 0;
     bool DeferredTextureScaling = false;
     bool FrequentChangePolicy = false, ResetChangePolicy = false;
@@ -342,12 +370,13 @@ private:
     bool BatchHasScaler = false, BatchHasMips = false;
     bool TextureUploadFailed = false;
     bool TextureUploadPending = false;
-    VkImage ColorImage = VK_NULL_HANDLE;
-    VkImage CenterImage = VK_NULL_HANDLE;
-    VkDeviceMemory CenterMemory = VK_NULL_HANDLE;
-    VkImageView CenterView = VK_NULL_HANDLE;
-    VkDeviceMemory ColorMemory = VK_NULL_HANDLE;
-    VkImageView ColorView = VK_NULL_HANDLE;
+    struct RasterOutput
+    {
+        VkImage Image{};
+        VkDeviceMemory Memory{};
+        VkImageView View{};
+    };
+    std::array<RasterOutput, 4> Outputs{};
     Buffer Readback;
     bool SubmissionPending = false;
     bool NativePresentationEnabled = false;
@@ -486,9 +515,9 @@ private:
     void RecordColorBarrier(VkImageLayout oldLayout, VkPipelineStageFlags sourceStage, VkAccessFlags sourceAccess,
                             VkImageLayout newLayout, VkPipelineStageFlags destStage, VkAccessFlags destAccess);
     void RecordColorReadback();
-    bool SubmitFrame(bool bitmapClear);
+    bool SubmitFrame(bool bitmapClear, const VulkanRenderer3D& owner);
     bool PrepareRasterFrame(VulkanRenderer3D& textureSource,const WideTransitionMaskScene& scene);
-    void RenderRasterFrame();
+    void RenderRasterFrame(const VulkanRenderer3D& owner);
     static std::optional<RasterTextureBinding> ReusableTextureBinding(const Variant& variant);
     bool RasterTexturesUnchanged() const;
     void RecordRasterTextureBindings();
@@ -526,11 +555,14 @@ private:
     u64 CurrentTextureFrame()const;
     TextureResource* GetReconstructedTexture(const TextureReconstructionGroup& group,u32 scale,bool filtered);
     void ResetTextureReconstruction();
-    void SetupAttrs(SpanSetupY* span, Polygon* polygon, int from, int to,const TextureSamplingBounds& bounds);
+    void SetupAttrs(SpanSetupY* span, Polygon* polygon, int from, int to,const TextureSamplingBounds& bounds,
+                    const std::array<s32, 2>& uvOffset);
     void SetupYSpan(RenderPolygon* renderPolygon, SpanSetupY* span, Polygon* polygon,
-                      int from, int to, int side, s32 positions[10][2],const TextureSamplingBounds& bounds);
+                      int from, int to, int side, s32 positions[10][2],const TextureSamplingBounds& bounds,
+                      const std::array<s32, 2>& uvOffset);
     void SetupYSpanDummy(RenderPolygon* renderPolygon, SpanSetupY* span, Polygon* polygon,
-                           int vertex, int side, s32 positions[10][2],const TextureSamplingBounds& bounds);
+                           int vertex, int side, s32 positions[10][2],const TextureSamplingBounds& bounds,
+                           const std::array<s32, 2>& uvOffset);
     void DestroyResources();
 };
 

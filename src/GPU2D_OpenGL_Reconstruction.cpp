@@ -17,7 +17,9 @@
 */
 
 #include <algorithm>
+#include "CuNNyShaderMath.h"
 #include "GPU_OpenGL.h"
+#include "OpenGLProgramBatch.h"
 #include "GPU2D_OpenGL.h"
 #include "GPU2D_OpenGL_Internal.h"
 
@@ -57,12 +59,63 @@ extern const char* k2DSpline36FS;
 
 using GL2D::glDefaultTexParams;
 using GL2D::SetUniform1iIfPresent;
-using GL2D::SetUniform2iIfPresent;
 using Platform::Log;
 using Platform::LogLevel;
 
 namespace
 {
+const char* CNNHalfExtension()
+{
+    if (!glGetStringi) return nullptr;
+    GLint count = 0;
+    glGetIntegerv(GL_NUM_EXTENSIONS, &count);
+    for (GLint i = 0; i < count; ++i)
+    {
+        const auto* ext = reinterpret_cast<const char*>(glGetStringi(GL_EXTENSIONS, i));
+        if (ext && (!strcmp(ext, "GL_EXT_shader_explicit_arithmetic_types_float16") ||
+                    !strcmp(ext, "GL_AMD_gpu_shader_half_float")))
+            return ext;
+    }
+    return nullptr;
+}
+
+// Keep the precision in the source used for program binary cache keys. A failed
+// batch releases all its handles before we retry the entire model at FP32.
+template<typename Submit>
+bool BuildCNNPrograms(bool requestHalf, const char* model, Submit submit)
+{
+    const auto build = [&](const char* extension) {
+        OpenGL::ProgramBatch batch;
+        const auto add = [&](GLuint& output, std::string source, const std::string& name,
+                             bool expandHalfProducts = false) {
+            if (extension)
+            {
+                if (expandHalfProducts)
+                    source = CuNNyShaders::ExpandHalfProducts(source);
+                const auto version = source.find("#version");
+                const auto end = source.find('\n', version);
+                if (end == std::string::npos) return false;
+                source.insert(end + 1, std::string("#extension ") + extension +
+                    " : require\n#define MELONDS_CNN_FP16 1\n");
+            }
+            return batch.AddCompute(output, source, name);
+        };
+        return submit(batch, add) && batch.Finish();
+    };
+
+    if (requestHalf)
+    {
+        const char* extension = CNNHalfExtension();
+        if (extension && build(extension))
+        {
+            Log(LogLevel::Info, "OpenGL: %s FP16 ready (%s)\n", model, extension);
+            return true;
+        }
+        Log(LogLevel::Info, "OpenGL: %s FP16 %s, using FP32\n", model, extension ? "failed" : "unavailable");
+    }
+    return build(nullptr);
+}
+
 const char* kArtCNNModelLabels[RendererSettings::GLArtCNNModelCount] = {
     "C4F16DN",
     "C4F16",
@@ -133,13 +186,6 @@ void SetUniform1fIfPresent(GLuint shader, const char* name, GLfloat value)
     const GLint loc = glGetUniformLocation(shader, name);
     if (loc >= 0)
         glUniform1f(loc, value);
-}
-
-void SetUniform2fIfPresent(GLuint shader, const char* name, GLfloat x, GLfloat y)
-{
-    const GLint loc = glGetUniformLocation(shader, name);
-    if (loc >= 0)
-        glUniform2f(loc, x, y);
 }
 
 void SetUniform4fIfPresent(GLuint shader, const char* name, GLfloat x, GLfloat y, GLfloat z, GLfloat w)
@@ -238,29 +284,6 @@ void SetNNEDI3ComputeProgramDefaults(GLuint shader)
     SetUniform1iIfPresent(shader, "uAlphaOnly", false);
 }
 
-void SetArtCNNSizeUniform(GLuint shader, const char* sizeName, const char* pointName, GLfloat width, GLfloat height)
-{
-    SetUniform2fIfPresent(shader, sizeName, width, height);
-    SetUniform2fIfPresent(shader, pointName, 1.0f / width, 1.0f / height);
-}
-
-void SetArtCNNComputeSizeUniforms(GLuint shader, int nativeWidth, int nativeHeight)
-{
-    const GLfloat width = (GLfloat)nativeWidth;
-    const GLfloat height = (GLfloat)nativeHeight;
-    const GLfloat width2x = width * 2.0f;
-    const GLfloat height2x = height * 2.0f;
-
-    SetArtCNNSizeUniform(shader, "LUMA_size", "LUMA_pt", width, height);
-    SetArtCNNSizeUniform(shader, "conv2d_size", "conv2d_pt", width2x, height2x);
-    SetArtCNNSizeUniform(shader, "conv2d_1_size", "conv2d_1_pt", width2x, height2x);
-    SetArtCNNSizeUniform(shader, "conv2d_2_size", "conv2d_2_pt", width2x, height2x);
-    SetArtCNNSizeUniform(shader, "conv2d_3_size", "conv2d_3_pt", width2x, height2x);
-    SetArtCNNSizeUniform(shader, "conv2d_4_size", "conv2d_4_pt", width2x, height2x);
-    SetArtCNNSizeUniform(shader, "conv2d_5_size", "conv2d_5_pt", width2x, height2x);
-    SetArtCNNSizeUniform(shader, "conv2d_6_size", "conv2d_6_pt", width, height);
-}
-
 void BindTextureUnit(int unit, GLuint texture)
 {
     glActiveTexture(GL_TEXTURE0 + unit);
@@ -325,8 +348,7 @@ bool GLReconstructionScratch::EnsureReconstructionScratch(ReconstructionScratch 
         return true;
     }
 
-    GLint maxTextureSize = 0;
-    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTextureSize);
+    const GLint maxTextureSize = Parent.MaxTextureSize();
     if (width > maxTextureSize || height > maxTextureSize)
         return false;
 
@@ -382,7 +404,7 @@ bool GLReconstructionScratch::EnsureResultTexture(int width, int height)
 bool GLReconstructionScratch::EnsureAlphaTextures(int width, int height, int scale)
 {
     if (width <= 0 || height <= 0 || (scale != 2 && scale != 4)) return false;
-    GLint maximum = 0; glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maximum);
+    const GLint maximum = Parent.MaxTextureSize();
     if (width > maximum / scale || height > maximum / scale) return false;
     for (int i = 0; i < 3; ++i)
     {
@@ -397,6 +419,7 @@ bool GLReconstructionScratch::EnsureAlphaTextures(int width, int height, int sca
 
 GLReconstructionPrograms::~GLReconstructionPrograms()
 {
+    glDeleteTextures(1,&SpriteCoverageTexture);
     glDeleteProgram(LocalizedAffinePatchShader);
     glDeleteProgram(Spline36RowShader);
     glDeleteProgram(Spline36ColumnShader);
@@ -417,13 +440,34 @@ GLReconstructionPrograms::~GLReconstructionPrograms()
     }
 }
 
+void GLReconstructionPrograms::BindSpriteCoverage(const LocalizedArtworkCoverage& coverage,
+                                                   LocalizedArtworkCoverage::Padding padding)
+{
+    if (!SpriteCoverageTexture)
+    {
+        glGenTextures(1,&SpriteCoverageTexture);
+        glBindTexture(GL_TEXTURE_2D,SpriteCoverageTexture);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+        glTexImage2D(GL_TEXTURE_2D,0,GL_R32UI,LocalizedArtworkCoverage::Width,LocalizedArtworkCoverage::Height,
+                     0,GL_RED_INTEGER,GL_UNSIGNED_INT,nullptr);
+        SpriteCoverageCells.resize(LocalizedArtworkCoverage::Area);
+    }
+    else glBindTexture(GL_TEXTURE_2D,SpriteCoverageTexture);
+    coverage.Rasterize(SpriteCoverageCells.data(),padding);
+    glTexSubImage2D(GL_TEXTURE_2D,0,0,0,LocalizedArtworkCoverage::Width,LocalizedArtworkCoverage::Height,
+                    GL_RED_INTEGER,GL_UNSIGNED_INT,SpriteCoverageCells.data());
+}
+
 GLuint GLReconstructionPrograms::GetLocalizedAffinePatch()
 {
     if (!LocalizedAffinePatchAttempted)
     {
         LocalizedAffinePatchAttempted = true;
         OpenGL::CompileVertexFragmentProgram(LocalizedAffinePatchShader,
-            k2DFullscreenPassVS, R"glsl(#version 140
+            k2DFullscreenPassVS, std::string("#version 140\n")+LocalizedArtworkCoverageGLSL+R"glsl(
+uniform usampler2D uCoverage;
+uniform int uCoverageScale;
 uniform sampler2D uStrictImage;
 uniform sampler2D uMarkerImage;
 uniform ivec4 uRect;
@@ -447,7 +491,10 @@ float PatchCoverage(ivec2 p, ivec4 rect)
 void main()
 {
     ivec2 p=ivec2(gl_FragCoord.xy);
-    float coverage=max(PatchCoverage(p,uRect),PatchCoverage(p,uMarkerRect));
+    float coverage=PatchCoverage(p,uRect);
+    if (uCoverageScale>0)
+        coverage=artworkCoverage(texelFetch(uCoverage,p/uCoverageScale,0).r,p,uCoverageScale,uCollar/uCoverageScale);
+    coverage=max(coverage,PatchCoverage(p,uMarkerRect));
     if (coverage==0.0) discard;
     bool marker=all(greaterThanEqual(p,uMarkerRect.xy)) && all(lessThan(p,uMarkerRect.zw));
     vec3 color=marker ? texelFetch(uMarkerImage,p,0).rgb : texelFetch(uStrictImage,p,0).rgb;
@@ -484,41 +531,44 @@ bool GLReconstructionPrograms::EnsureSpline36Programs()
     return true;
 }
 
-bool GLReconstructionPrograms::EnsureArtCNNComputePrograms()
+bool GLReconstructionPrograms::EnsureArtCNNComputePrograms(int requestedModel)
 {
-    if (ArtCNNComputeProgramsReady)
-        return true;
-    if (ArtCNNComputeProgramsFailed)
-        return false;
+    const int firstModel = (requestedModel >= 0 && requestedModel < RendererSettings::GLArtCNNModelCount)
+        ? requestedModel : 0;
+    const int lastModel = (requestedModel >= 0 && requestedModel < RendererSettings::GLArtCNNModelCount)
+        ? requestedModel + 1 : RendererSettings::GLArtCNNModelCount;
 
-    for (int model = 0; model < RendererSettings::GLArtCNNModelCount; model++)
+    for (int model = firstModel; model < lastModel; ++model)
     {
-        for (int pass = 0; pass < 7; pass++)
+        if (ArtCNNComputeProgramsReady[model])
+            continue;
+        if (ArtCNNComputeProgramsFailed[model])
+            return false;
+
+        const auto submit = [&](OpenGL::ProgramBatch& batch, const auto& add) {
+            const std::string prefix = "2DArtCNN_" + std::string(kArtCNNModelLabels[model]);
+            for (int pass = 0; pass < 7; pass++)
+            {
+                if (!add(ArtCNNConvShaders[model][pass], kArtCNNConvShaderSources[model][pass],
+                         prefix + "_Conv" + std::to_string(pass) + "ComputeShader"))
+                    return false;
+            }
+            return batch.AddCompute(ArtCNNDepthToSpaceShaders[model], kArtCNNDepthToSpaceSources[model],
+                                    prefix + "_DepthToSpaceComputeShader");
+        };
+        if (!BuildCNNPrograms(RequestCNNHalf, kArtCNNModelLabels[model], submit))
         {
-            std::string shaderName = "2DArtCNN_" + std::string(kArtCNNModelLabels[model]) +
-                                     "_Conv" + std::to_string(pass) + "ComputeShader";
-            if (!OpenGL::CompileComputeProgram(ArtCNNConvShaders[model][pass],
-                                               kArtCNNConvShaderSources[model][pass],
-                                               shaderName.c_str()))
-                goto fail;
-            SetArtCNNComputeProgramDefaults(ArtCNNConvShaders[model][pass]);
+            ArtCNNComputeProgramsFailed[model] = true;
+            return false;
         }
 
-        std::string depthShaderName = "2DArtCNN_" + std::string(kArtCNNModelLabels[model]) +
-                                      "_DepthToSpaceComputeShader";
-        if (!OpenGL::CompileComputeProgram(ArtCNNDepthToSpaceShaders[model],
-                                           kArtCNNDepthToSpaceSources[model],
-                                           depthShaderName.c_str()))
-            goto fail;
+        for (int pass = 0; pass < 7; pass++)
+            SetArtCNNComputeProgramDefaults(ArtCNNConvShaders[model][pass]);
         SetArtCNNComputeProgramDefaults(ArtCNNDepthToSpaceShaders[model]);
+        ArtCNNComputeProgramsReady[model] = true;
     }
 
-    ArtCNNComputeProgramsReady = true;
     return true;
-
-fail:
-    ArtCNNComputeProgramsFailed = true;
-    return false;
 }
 
 bool GLReconstructionPrograms::EnsureNNEDI3ComputePrograms()
@@ -528,30 +578,25 @@ bool GLReconstructionPrograms::EnsureNNEDI3ComputePrograms()
     if (NNEDI3ComputeProgramsFailed)
         return false;
 
-    if (!OpenGL::CompileComputeProgram(NNEDI3VerticalComputeShader,
-                                       ::k2DNNEDI3_VerticalCS,
-                                       "2DNNEDI3VerticalComputeShader"))
-        goto fail;
+    OpenGL::ProgramBatch batch;
+    if (!batch.AddCompute(NNEDI3VerticalComputeShader,
+                          ::k2DNNEDI3_VerticalCS,
+                          "2DNNEDI3VerticalComputeShader") ||
+        !batch.AddCompute(NNEDI3HorizontalComputeShader,
+                          ::k2DNNEDI3_HorizontalCS,
+                          "2DNNEDI3HorizontalComputeShader") ||
+        !batch.Finish())
+    {
+        NNEDI3ComputeProgramsFailed = true;
+        Log(LogLevel::Error, "Failed to compile NNEDI3 compute scaler programs\n");
+        return false;
+    }
+
     SetNNEDI3ComputeProgramDefaults(NNEDI3VerticalComputeShader);
-
-    if (!OpenGL::CompileComputeProgram(NNEDI3HorizontalComputeShader,
-                                       ::k2DNNEDI3_HorizontalCS,
-                                       "2DNNEDI3HorizontalComputeShader"))
-        goto fail;
     SetNNEDI3ComputeProgramDefaults(NNEDI3HorizontalComputeShader);
-
     NNEDI3ComputeProgramsReady = true;
     Log(LogLevel::Info, "Compiled NNEDI3 compute scaler programs\n");
     return true;
-
-fail:
-    glDeleteProgram(NNEDI3VerticalComputeShader);
-    glDeleteProgram(NNEDI3HorizontalComputeShader);
-    NNEDI3VerticalComputeShader = 0;
-    NNEDI3HorizontalComputeShader = 0;
-    NNEDI3ComputeProgramsFailed = true;
-    Log(LogLevel::Error, "Failed to compile NNEDI3 compute scaler programs\n");
-    return false;
 }
 
 bool GLReconstructionPrograms::EnsureCuNNyPrograms()
@@ -561,37 +606,41 @@ bool GLReconstructionPrograms::EnsureCuNNyPrograms()
     if (CuNNyProgramsFailed)
         return false;
 
+    const auto submit = [&](OpenGL::ProgramBatch&, const auto& add) {
+        for (int model = 0; model < RendererSettings::GLCuNNyModelCount; model++)
+        {
+            const CuNNyModelInfo& info = kCuNNyModels[model];
+            const std::string prefix = "2DCuNNy_" + std::string(kCuNNyModelLabels[model]);
+            if (!add(CuNNyInShaders[model], info.InShader, prefix + "_InShader"))
+                return false;
+            for (int pass = 0; pass < info.ConvPasses; pass++)
+            {
+                if (!add(CuNNyConvShaders[model][pass], info.ConvShaders[pass],
+                         prefix + "_Conv" + std::to_string(pass + 1) + "Shader", CuNNyVectors))
+                    return false;
+            }
+            if (!add(CuNNyOutShaders[model], info.OutShader, prefix + "_OutShuffleShader"))
+                return false;
+        }
+        return true;
+    };
+    if (!BuildCNNPrograms(RequestCNNHalf, "CuNNy", submit))
+    {
+        CuNNyProgramsFailed = true;
+        return false;
+    }
+
     for (int model = 0; model < RendererSettings::GLCuNNyModelCount; model++)
     {
         const CuNNyModelInfo& modelInfo = kCuNNyModels[model];
-        std::string shaderName = "2DCuNNy_" + std::string(kCuNNyModelLabels[model]) + "_InShader";
-        if (!OpenGL::CompileComputeProgram(CuNNyInShaders[model], modelInfo.InShader, shaderName.c_str()))
-            goto fail;
         SetCuNNyProgramDefaults(CuNNyInShaders[model]);
-
         for (int pass = 0; pass < modelInfo.ConvPasses; pass++)
-        {
-            shaderName = "2DCuNNy_" + std::string(kCuNNyModelLabels[model]) +
-                         "_Conv" + std::to_string(pass + 1) + "Shader";
-            if (!OpenGL::CompileComputeProgram(CuNNyConvShaders[model][pass],
-                                               modelInfo.ConvShaders[pass],
-                                               shaderName.c_str()))
-                goto fail;
             SetCuNNyProgramDefaults(CuNNyConvShaders[model][pass]);
-        }
-
-        shaderName = "2DCuNNy_" + std::string(kCuNNyModelLabels[model]) + "_OutShuffleShader";
-        if (!OpenGL::CompileComputeProgram(CuNNyOutShaders[model], modelInfo.OutShader, shaderName.c_str()))
-            goto fail;
         SetCuNNyProgramDefaults(CuNNyOutShaders[model]);
     }
 
     CuNNyProgramsReady = true;
     return true;
-
-fail:
-    CuNNyProgramsFailed = true;
-    return false;
 }
 
 void GLRenderer2D::RenderCuNNyComputePass(GLuint shader, GLuint sourceTex, GLuint baseTex, GLuint targetTex,
@@ -606,12 +655,13 @@ void GLRenderer2D::RenderCuNNyComputePass(GLuint shader, GLuint sourceTex, GLuin
     glDisable(GL_SCISSOR_TEST);
 
     glUseProgram(shader);
-    SetUniform2fIfPresent(shader, "LUMA_size", (GLfloat)nativeWidth, (GLfloat)nativeHeight);
-    SetUniform2fIfPresent(shader, "MAIN_size", (GLfloat)nativeWidth, (GLfloat)nativeHeight);
-    SetUniform2fIfPresent(shader, "LUMA_pt", 1.0f / (GLfloat)nativeWidth, 1.0f / (GLfloat)nativeHeight);
-    SetUniform2fIfPresent(shader, "MAIN_pt", 1.0f / (GLfloat)nativeWidth, 1.0f / (GLfloat)nativeHeight);
+    Parent.Uniforms.Set2i(shader, "uWorkOrigin", 0, 0);
+    Parent.Uniforms.Set2f(shader, "LUMA_size", (GLfloat)nativeWidth, (GLfloat)nativeHeight);
+    Parent.Uniforms.Set2f(shader, "MAIN_size", (GLfloat)nativeWidth, (GLfloat)nativeHeight);
+    Parent.Uniforms.Set2f(shader, "LUMA_pt", 1.0f / (GLfloat)nativeWidth, 1.0f / (GLfloat)nativeHeight);
+    Parent.Uniforms.Set2f(shader, "MAIN_pt", 1.0f / (GLfloat)nativeWidth, 1.0f / (GLfloat)nativeHeight);
     for (const char* name : kCuNNyWorkPointUniforms)
-        SetUniform2fIfPresent(shader, name, 1.0f / (GLfloat)sourceWidth, 1.0f / (GLfloat)sourceHeight);
+        Parent.Uniforms.Set2f(shader, name, 1.0f / (GLfloat)sourceWidth, 1.0f / (GLfloat)sourceHeight);
 
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, sourceTex);
@@ -640,7 +690,7 @@ bool GLRenderer2D::RenderCuNNy2x(int modelIndex, GLuint sourceTex, GLuint target
 {
     if (modelIndex < 0 || modelIndex >= RendererSettings::GLCuNNyModelCount)
         return false;
-    if (!Parent.ReconstructionPrograms.EnsureCuNNyPrograms() || !ScreenWork.Ensure(256, 192))
+    if (!Parent.ReconstructionPrograms.EnsureCuNNyPrograms() || !ScreenWork.Ensure(256, 192, Parent.MaxTextureSize()))
         return false;
 
     RenderFullscreenPass(RGBAToYUVAShader, ScreenWork.YUVFB, 256, 192, sourceTex, 0);
@@ -887,7 +937,7 @@ bool GLRenderer2D::ReconstructAffineAlpha(GLuint source, GLuint rgb, GLuint targ
     if (!reuseAlpha)
     {
         glUseProgram(ReconstructionAlphaShader);
-        SetUniform1iIfPresent(ReconstructionAlphaShader, "uBilinear", 0);
+        Parent.Uniforms.Set1i(ReconstructionAlphaShader, "uBilinear", 0);
         RenderFullscreenPassToTexture(ReconstructionAlphaShader, Scratch.AlphaTexture(0),
                                        width, height, source, 0);
         switch (AffineAlpha)
@@ -895,7 +945,7 @@ bool GLRenderer2D::ReconstructAffineAlpha(GLuint source, GLuint rgb, GLuint targ
         case Alpha::NativeMask:
         case Alpha::Bilinear:
             glUseProgram(ReconstructionAlphaShader);
-            SetUniform1iIfPresent(ReconstructionAlphaShader, "uBilinear", AffineAlpha == Alpha::Bilinear);
+            Parent.Uniforms.Set1i(ReconstructionAlphaShader, "uBilinear", AffineAlpha == Alpha::Bilinear);
             RenderFullscreenPassToTexture(ReconstructionAlphaShader, alpha,
                                            width * scale, height * scale, mask, 0);
             break;
@@ -952,7 +1002,7 @@ bool GLRenderer2D::RenderStrictAffineCachedRGB(
             if (!Scratch.EnsureAlphaTextures(sourceWidth, sourceHeight, sourceScale)) return false;
             coverage = Scratch.AlphaTexture(0);
             glUseProgram(ReconstructionAlphaShader);
-            SetUniform1iIfPresent(ReconstructionAlphaShader, "uBilinear", false);
+            Parent.Uniforms.Set1i(ReconstructionAlphaShader, "uBilinear", false);
             RenderFullscreenPassToTexture(ReconstructionAlphaShader, coverage,
                 sourceWidth, sourceHeight, sourceTex, 0);
         }
@@ -1003,18 +1053,19 @@ void GLRenderer2D::RenderSpline36(GLuint sourceTex, GLuint targetTex,
                                   bool resolvePremultipliedRGB, GLuint coverageSource)
 {
     glUseProgram(Spline36Shader);
-    GLint sourceShiftLoc = glGetUniformLocation(Spline36Shader, "uSourceShift");
+    GLint sourceShiftLoc = Parent.Uniforms.Get(Spline36Shader, "uSourceShift");
     if (sourceShiftLoc >= 0)
         glUniform2f(sourceShiftLoc, sourceShiftX, sourceShiftY);
     GLint transparentSourceAwareLoc =
-        glGetUniformLocation(Spline36Shader, "uTransparentSourceAware");
+        Parent.Uniforms.Get(Spline36Shader, "uTransparentSourceAware");
     if (transparentSourceAwareLoc >= 0)
         glUniform1i(transparentSourceAwareLoc, transparentSourceAware);
-    SetUniform1iIfPresent(Spline36Shader, "uBoundedCoverageAlpha", boundedCoverageAlpha);
-    SetUniform1iIfPresent(Spline36Shader, "uResolvePremultipliedRGB", resolvePremultipliedRGB);
+    Parent.Uniforms.Set1i(Spline36Shader, "uBoundedCoverageAlpha", boundedCoverageAlpha);
+    Parent.Uniforms.Set1i(Spline36Shader, "uResolvePremultipliedRGB", resolvePremultipliedRGB);
+    Parent.Uniforms.Set1i(Spline36Shader, "uBilinearAlpha", 0);
 
-    SetUniform1iIfPresent(Spline36Shader, "uUseCoverageSource", coverageSource != 0);
-    SetUniform1iIfPresent(Spline36Shader, "AlphaSource", 1);
+    Parent.Uniforms.Set1i(Spline36Shader, "uUseCoverageSource", coverageSource != 0);
+    Parent.Uniforms.Set1i(Spline36Shader, "AlphaSource", 1);
     RenderFullscreenPassToTexture(Spline36Shader, targetTex, width, height, sourceTex, coverageSource);
 }
 
@@ -1027,15 +1078,13 @@ void GLRenderer2D::ArtCNNWorkspace::Release()
     *this = {};
 }
 
-bool GLRenderer2D::ArtCNNWorkspace::Ensure(int width, int height)
+bool GLRenderer2D::ArtCNNWorkspace::Ensure(int width, int height, GLint maxSize)
 {
     if (width <= 0 || height <= 0)
         return false;
     if (Width == width && Height == height)
         return true;
 
-    GLint maxSize = 0;
-    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxSize);
     if (width > maxSize / 2 || height > maxSize / 2)
         return false;
 
@@ -1090,7 +1139,7 @@ void GLRenderer2D::RenderArtCNNComputePass(const ArtCNNWorkspace& work, GLuint s
     glDisable(GL_SCISSOR_TEST);
 
     glUseProgram(shader);
-    SetArtCNNComputeSizeUniforms(shader, nativeWidth, nativeHeight);
+    SetArtCNNComputeSizeUniforms(Parent.Uniforms, shader, nativeWidth, nativeHeight);
 
     for (int unit = 0; unit < (int)kArtCNNSamplerUniformCount; unit++)
         BindTextureUnit(unit, 0);
@@ -1149,8 +1198,8 @@ bool GLRenderer2D::RenderArtCNNRGBAtScale(int modelIndex, GLuint sourceTex,
         return false;
     auto& work = sourceWidth == 256 && sourceHeight == 192 ? ScreenWork : ArtworkWork;
     if (sourceWidth <= 0 || sourceHeight <= 0 || sourceScale < 2 ||
-        !Parent.ReconstructionPrograms.EnsureArtCNNComputePrograms() ||
-        !work.Ensure(sourceWidth, sourceHeight))
+        !Parent.ReconstructionPrograms.EnsureArtCNNComputePrograms(modelIndex) ||
+        !work.Ensure(sourceWidth, sourceHeight, Parent.MaxTextureSize()))
         return false;
 
     const int width2x = sourceWidth * 2;
@@ -1177,6 +1226,8 @@ bool GLRenderer2D::RenderArtCNNRGBAtScale(int modelIndex, GLuint sourceTex,
     RenderSpline36(work.YUVTex, work.YUVA2xTex, width2x, height2x);
 
     GLuint rgba2xTarget = sourceScale == 2 ? targetTex : work.RGBA2xTex;
+    glUseProgram(ArtCNNYUVAToRGBA2xShader);
+    Parent.Uniforms.Set1i(ArtCNNYUVAToRGBA2xShader, "uUseAlphaSource", 0);
     RenderFullscreenPassToTexture(ArtCNNYUVAToRGBA2xShader, rgba2xTarget,
                                   width2x, height2x,
                                   work.YUVA2xTex, work.Luma2xTex);
@@ -1227,11 +1278,12 @@ void GLRenderer2D::RenderNNEDI3ComputePass(GLuint shader, GLuint sourceTex, GLui
     glDisable(GL_SCISSOR_TEST);
 
     glUseProgram(shader);
-    SetUniform2iIfPresent(shader, "uSrcSize", sourceWidth, sourceHeight);
-    SetUniform1iIfPresent(shader, "uPredictAlpha", predictAlpha);
-    SetUniform1iIfPresent(shader, "uAlphaOnly", alphaOnly);
-    SetUniform1iIfPresent(shader, "uBoundedCoverageAlpha", boundedCoverageAlpha);
-    SetUniform1iIfPresent(shader, "uPremultiplyInput", premultiplyInput);
+    Parent.Uniforms.Set2i(shader, "uSrcSize", sourceWidth, sourceHeight);
+    Parent.Uniforms.Set1i(shader, "uPredictAlpha", predictAlpha);
+    Parent.Uniforms.Set1i(shader, "uAlphaOnly", alphaOnly);
+    Parent.Uniforms.Set1i(shader, "uBoundedCoverageAlpha", boundedCoverageAlpha);
+    Parent.Uniforms.Set1i(shader, "uPremultiplyInput", premultiplyInput);
+    Parent.Uniforms.Set2i(shader, "uWorkOrigin", 0, 0);
 
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, sourceTex);
@@ -1249,7 +1301,7 @@ bool GLRenderer2D::RenderNNEDI32x(GLuint sourceTex, GLuint targetTex,
                                   bool predictAlpha)
 {
     if (!Parent.ReconstructionPrograms.EnsureNNEDI3ComputePrograms() ||
-        !ScreenWork.Ensure(256, 192))
+        !ScreenWork.Ensure(256, 192, Parent.MaxTextureSize()))
         return false;
 
     RenderNNEDI3ComputePass(Parent.ReconstructionPrograms.NNEDI3Vertical(), sourceTex,
@@ -1298,11 +1350,11 @@ void GLRenderer2D::RenderNativeBoundaryGuard(GLuint scaledTex, GLuint nativeTex,
 
     glUseProgram(NativeBoundaryGuardShader);
 
-    GLint scaleLoc = glGetUniformLocation(NativeBoundaryGuardShader, "uScaleFactor");
+    GLint scaleLoc = Parent.Uniforms.Get(NativeBoundaryGuardShader, "uScaleFactor");
     if (scaleLoc >= 0)
         glUniform1i(scaleLoc, ScaleFactor);
 
-    GLint secondLayerLoc = glGetUniformLocation(NativeBoundaryGuardShader, "uSecondLayer");
+    GLint secondLayerLoc = Parent.Uniforms.Get(NativeBoundaryGuardShader, "uSecondLayer");
     if (secondLayerLoc >= 0)
         glUniform1i(secondLayerLoc, secondLayer);
 
@@ -1339,8 +1391,7 @@ bool GLRenderer2D::EnsureXBRZInfoTexture(int width, int height)
         XBRZInfoHeight == static_cast<u32>(height))
         return true;
 
-    GLint maxTextureSize = 0;
-    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTextureSize);
+    const GLint maxTextureSize = Parent.MaxTextureSize();
     if (width > maxTextureSize || height > maxTextureSize)
         return false;
 
@@ -1371,6 +1422,8 @@ bool GLRenderer2D::RenderXBRZAtScale(GLuint sourceTex, GLuint targetTex,
                          sourceHeight,
                          sourceTex,
                          0);
+    glUseProgram(XBRZFreescaleShader);
+    Parent.Uniforms.Set1i(XBRZFreescaleShader, "uBilinearAlpha", 0);
     RenderFullscreenPassToTexture(XBRZFreescaleShader,
                                   targetTex,
                                   sourceWidth * sourceScale,

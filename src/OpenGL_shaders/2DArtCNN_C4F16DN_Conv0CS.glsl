@@ -27,8 +27,7 @@
 #version 430 core
 #ifndef VULKAN_ARTCNN
 #define ARTCNN_BIAS_LAST false
-#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
-#ifdef GL_EXT_shader_explicit_arithmetic_types_float16
+#ifdef MELONDS_CNN_FP16
 #   define V4 f16vec4
 #   define M4 f16mat4
 #   define F float16_t

@@ -206,14 +206,13 @@ SPU::SPU(melonDS::NDS& nds, AudioBitDepth bitdepth, AudioInterpolation interpola
         SPUCaptureUnit(1, nds),
     },
     AudioLock(Platform::Mutex_Create()),
-    Degrade10Bit(bitdepth == AudioBitDepth::_10Bit || (nds.ConsoleType == 1 && bitdepth == AudioBitDepth::Auto)),
     OutputSampleRate(outputSampleRate),
     OutputBuffer(nullptr)
 {
     NDS.RegisterEventFuncs(Event_SPU, this, {MakeEventThunk(SPU, Mix)});
 
     ApplyBias = true;
-    Degrade10Bit = false;
+    SetDegrade10Bit(bitdepth);
 
     BlipLeft = blip_new(512);
     BlipRight = blip_new(512);
@@ -333,23 +332,12 @@ void SPU::SetApplyBias(bool enable)
 
 void SPU::SetDegrade10Bit(bool enable)
 {
-    Degrade10Bit = enable;
+    Degrade10Bit.store(enable, std::memory_order_relaxed);
 }
 
 void SPU::SetDegrade10Bit(AudioBitDepth depth)
 {
-    switch (depth)
-    {
-    case AudioBitDepth::Auto:
-        Degrade10Bit = (NDS.ConsoleType == 0);
-        break;
-    case AudioBitDepth::_10Bit:
-        Degrade10Bit = true;
-        break;
-    case AudioBitDepth::_16Bit:
-        Degrade10Bit = false;
-        break;
-    }
+    SetDegrade10Bit(Use10BitAudio(depth, NDS.ConsoleType));
 }
 
 SPUChannel::SPUChannel(u32 num, melonDS::NDS& nds, AudioInterpolation interpolation) :
@@ -1000,7 +988,7 @@ void SPU::Mix(u32 spucycles)
     }
 
     // The original DS and DS lite degrade the output from 16 to 10 bit before output
-    if (Degrade10Bit)
+    if (Degrade10Bit.load(std::memory_order_relaxed))
     {
         output[0] &= 0xFFC0;
         output[1] &= 0xFFC0;

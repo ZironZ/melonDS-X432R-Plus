@@ -25,12 +25,14 @@
 namespace melonDS
 {
 
+class GLRenderer;
+
 // Exact-size scratch textures for one 2D engine. Contents are transient and
 // only the allocation survives engine reset or a change in output scale.
 class GLReconstructionScratch
 {
 public:
-    GLReconstructionScratch() = default;
+    explicit GLReconstructionScratch(GLRenderer& parent) : Parent(parent) {}
     ~GLReconstructionScratch();
     GLReconstructionScratch(const GLReconstructionScratch&) = delete;
     GLReconstructionScratch& operator=(const GLReconstructionScratch&) = delete;
@@ -44,6 +46,7 @@ public:
 
 private:
     friend struct GLRendererLifetimeTestAccess;
+    GLRenderer& Parent;
 
     struct ReconstructionScratch
     {
@@ -78,7 +81,7 @@ private:
     GLuint StrictAffineCuNNy2xTex = 0; // Borrowed from CuNNyResultScratch.
     GLuint ReconstructionAlphaWorkTex[3] {}; // Borrowed from AlphaScratch.
 
-    static bool EnsureReconstructionScratch(
+    bool EnsureReconstructionScratch(
         ReconstructionScratch (&entries)[ReconstructionScratchEntries], ReconstructionScratch& large,
         u64& clock, GLuint& selected, int width, int height, u64 budget);
 };

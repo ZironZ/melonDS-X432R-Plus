@@ -16,6 +16,79 @@ using namespace melonDS;
 using SceneMode = RendererSettings::WholeScene2DScaleMode;
 enum class Access { Read, Write, Remap, Save, Completed, AfterWrite, AfterRemap, AfterSave, AfterAlloc };
 
+bool StagedCaptureReadback()
+{
+    auto nds = std::make_unique<NDS>();
+    nds->Reset();
+    auto& gpu = nds->GPU;
+    gpu.SetRenderer(std::make_unique<VulkanScanoutRenderer>(*nds));
+    auto* renderer = dynamic_cast<VulkanScanoutRenderer*>(&gpu.GetRenderer());
+    if (!renderer) return false;
+    gpu.ScreensEnabled = gpu.GPU2D_A.Enabled = true;
+    gpu.GPU2D_A.DispCnt = 1u << 16;
+    gpu.MapVRAM_AB(0, 0x80);
+    gpu.MapVRAM_AB(1, 0x80);
+    const auto draw = [&](u32 bank, u16 color, u32 start = 1, u32 size = 0, u32 lines = 192) {
+        gpu.WritePalette<u16>(0, color);
+        gpu.CaptureCnt = (1u << 31) | (size << 20) | (start << 18) | (bank << 16);
+        gpu.StartScanline(0);
+        nds->CancelEvent(Event_LCD);
+        for (u32 y = 0; y < lines; ++y)
+        {
+            gpu.VCount = y;
+            renderer->DrawScanline(y);
+        }
+        renderer->VBlank();
+        renderer->SwapBuffers();
+    };
+    const auto remap = [&] {
+        gpu.MapVRAM_AB(1, 0x81);
+        gpu.MapVRAM_AB(1, 0x80);
+    };
+    const auto pixel = [&](u32 bank, u32 offset) { return *reinterpret_cast<u16*>(gpu.VRAM[bank] + offset); };
+
+    // Repeated capture alone must never schedule a host transfer.
+    for (int i = 0; i < 5; ++i) draw(1, 1);
+    if (renderer->GetCaptureStageCount() || renderer->CaptureDownloads) return false;
+    remap();
+    draw(1, 2);
+    remap();
+    if (renderer->GetCaptureStageCount() || pixel(1, 0x8000) != 0x8002) return false;
+
+    // A 128x128 capture at a nonzero offset exercises both ends of the range.
+    draw(1, 3);
+    if (renderer->GetCaptureStageCount() != 1 || pixel(1, 0x8000) != 0x8002) return false;
+    remap();
+    if (renderer->GetCaptureStageHits() != 1 || pixel(1, 0x8000) != 0x8003 ||
+        pixel(1, 0xfffe) != 0x8003) return false;
+
+    // A second bank using the same host buffer retires the staged snapshot.
+    draw(0, 4);
+    draw(1, 5);
+    if (renderer->GetCaptureStageCount() != 2) return false;
+    renderer->SyncVRAMCapture(0, 1, 0, true, false);
+    remap();
+    if (renderer->GetCaptureStageHits() != 1 || pixel(0, 0x8000) != 0x8004 ||
+        pixel(1, 0x8000) != 0x8005) return false;
+
+    // A skipped remap must stop prediction and never reuse the old pixels.
+    draw(1, 6);
+    draw(1, 7);
+    remap();
+    if (renderer->GetCaptureStageCount() != 3 || renderer->GetCaptureStageHits() != 1 ||
+        pixel(1, 0x8000) != 0x8007) return false;
+    draw(1, 8);
+    remap();
+    draw(1, 9, 1, 0, 8);
+    remap();
+    if (renderer->GetCaptureStageCount() != 3 || pixel(1, 0x8000) != 0x8009 ||
+        pixel(1, 0xfffe) != 0x8008) return false;
+    draw(1, 10, 3, 3);
+    remap();
+    return renderer->GetCaptureStageCount() == 3 && pixel(1, 0x18000) == 0x800a &&
+           pixel(1, 0) == 0x800a;
+}
+
 // An unrelated LCDC store invalidates whole-image eligibility immediately,
 // but must not split the scanout batch or discard untouched enhanced chunks.
 bool DeferredCaptureWrites()
@@ -693,6 +766,11 @@ int RunVulkanGuestCaptureTests()
 {
     melonDS::Vulkan::Context context;
     if (!context.Init()) return 77;
+    if (!StagedCaptureReadback())
+    {
+        std::fprintf(stderr, "Vulkan capture staging or remap prediction failed\n");
+        return 1;
+    }
     if (!DeferredCaptureWrites())
     {
         std::fprintf(stderr, "LCDC store split pending capture or restored invalid row metadata\n");

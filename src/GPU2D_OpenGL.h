@@ -557,7 +557,7 @@ private:
         GLuint Conv0Tex {}, ConvWorkTex[2] {}, PackedTex {};
         GLuint Luma2xTex {}, YUVA2xTex {}, RGBA2xTex {};
         int Width = 0, Height = 0;
-        bool Ensure(int width, int height);
+        bool Ensure(int width, int height, GLint maxSize);
         void Release();
     } ScreenWork, ArtworkWork;
     GLuint NNEDI3Vertical4xTex {};
@@ -568,7 +568,7 @@ private:
     GLuint XBRZInfoFB {};
     u32 XBRZInfoWidth = 0;
     u32 XBRZInfoHeight = 0;
-    GLReconstructionScratch Scratch;
+    GLReconstructionScratch Scratch{Parent};
 
     using WholeSceneScaleEligibility = ::melonDS::WholeSceneScaleEligibility;
     using WholeSceneNative3DSource = ::melonDS::WholeSceneNative3DSource;
@@ -882,6 +882,7 @@ private:
     WholeSceneDebugPoisonState WholeSceneDebugPoison;
     u32 WholeSceneCurrentFramePartialComposites;
     bool WholeSceneBatchedBlend = false;
+    int WindowBatchLimit = 0; // First possible OBJ row during WIN0/1, zero if unbatched.
     u32 WholeScenePreviousFramePartialComposites;
     u32 WholeSceneHybridFragmentationGuardFrames;
     u32 WholeSceneCurrentFragmentationGuardFrames;
@@ -1455,6 +1456,7 @@ private:
         const u64* bgSourceGenerations = nullptr,
         u64 objSourceGeneration = 0) const;
     u64 BuildWholeSceneRowEpochIdentity(int ystart, int yend) const;
+    u64 StrictAffinePlanRowEpochIdentity(int ystart, int yend) const;
     WholeScenePlanRangeFacts GatherWholeScenePlanRangeFacts(
         int ystart, int yend, bool objVisible) const;
     WholeSceneOutputPlan BuildWholeSceneOutputPlan(
@@ -1668,6 +1670,7 @@ private:
     bool CanUseWholeSceneHighResPath() const;
     bool CanUseWholeSceneOverlayOperatorPath() const;
     bool CanBatchWholeSceneBlendChanges() const;
+    int RectangularWindowBatchLimit(int line) const;
     bool CanUseWholeSceneFinalUpscalePath() const;
     bool CanUseWholeSceneNativeExactFloorPath() const;
     bool CanUsePhysicalFinalPostprocessNativeInputPath() const;
@@ -1736,6 +1739,7 @@ private:
         StrictAffineSourceEnhancementDecision sourceEnhancement,
         int sourceModelIndex,
         const WholeSceneOBJOperandPlan* operandPlan = nullptr);
+    bool EnsureResolvedOrdinaryOBJNativeLayer();
     bool RenderResolvedOrdinaryOBJProduct(
         int ystart,
         int yend,
@@ -1839,15 +1843,12 @@ private:
         u8 deferredLayerPreDirty);
     struct HistoricalTextBatch
     {
-        static constexpr int Height = 256;
-        static constexpr int Strip = 32;
-        static constexpr int Capacity = Height / Strip;
         int Layer = -1;
         int Count = 0;
         u32 First = 0;
     };
-    bool PrepareHistoricalTextBatch(u32 textMask, int sourceModelIndex,
-                                    HistoricalTextBatch& batch);
+    bool PrepareHistoricalTextBatch(u32 textMask, StrictAffineSourceEnhancementDecision sourceEnhancement,
+                                    int sourceModelIndex, HistoricalTextBatch& batch);
     bool PrepareDeferredStrictAffineHistoricalEnhancedBGs(
         int epochIndex, int enhancedSlot, u32& enhancedMask, u32 requiredBGMask, StrictAffineSourceEnhancementDecision sourceEnhancement,
         int sourceModelIndex);

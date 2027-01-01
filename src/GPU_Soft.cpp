@@ -102,6 +102,8 @@ void SoftRenderer::PostSavestate(SavestateBoundary boundary)
     if (boundary == SavestateBoundary::Load)
     {
         ResetCapturePresentation();
+        // Rebuild the row-zero OBJ buffer prefetched during HBlank 262.
+        if (GPU.VCount == 262) DrawSprites(0);
         // Refresh the texture and palette mirrors before either rasterizer consumes them.
         rend3d->RenderFrame();
     }

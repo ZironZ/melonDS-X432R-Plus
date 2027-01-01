@@ -23,6 +23,7 @@
 #define GPU3D_VULKAN_SHADERS
 
 #include <string>
+#include "ComputeDepthBlendShader.h"
 #include "GPU3D_RasterLimits.h"
 #include "ComputeRasterDispatchShader.h"
 
@@ -236,7 +237,12 @@ struct Polygon
 
 layout (std430, set = 0, binding = 0) readonly buffer PolygonBuffer
 {
+#ifdef SSAODepth
+    Polygon Polygons[2048];
+    vec4 SSAOPlanes[];
+#else
     Polygon Polygons[];
+#endif
 };
 )"};
 
@@ -290,6 +296,7 @@ layout (std430, set = 0, binding = 5) buffer ResultBuffer
 const uint ResultColorStart = 0;
 const uint ResultDepthStart = ResultColorStart+ScreenWidth*ScreenHeight*2;
 const uint ResultAttrStart = ResultDepthStart+ScreenWidth*ScreenHeight*2;
+const uint ResultSSAODepthStart = ResultAttrStart+ScreenWidth*ScreenHeight*2;
 )"};
 
 inline const std::string Common = R"(
@@ -328,6 +335,8 @@ layout (std140, set = 1, binding = 0) uniform MetaUniform
     vec2 ClearBitmapOffset;
     uint SetupCount;
     uint HighPrecisionUV;
+    uint UseWBuffer;
+    float SSAOStrength;
 };
 
 #ifdef InterpSpans
@@ -1076,7 +1085,22 @@ vec4 SampleFilteredTexture(Polygon polygon,ivec2 position,XSpanSetup span,vec2 u
     {
         vec2 dx=EvaluateTextureGradientX(polygon,span,position.x,uv);
         vec2 dy=EvaluateTextureGradientY(polygon,position,uv);
-        texel=textureGrad(CurrentTexture,vec3(uv+0.5*(dx+dy),polygon.TextureLayer),dx,dy);
+        uv+=0.5*(dx+dy);
+#ifdef TextureSpriteInset
+        if(polygon.TextureInsetU1>polygon.TextureInsetU0 && polygon.TextureInsetV1>polygon.TextureInsetV0)
+            uv=clamp(uv,vec2(polygon.TextureInsetU0,polygon.TextureInsetV0),vec2(polygon.TextureInsetU1,polygon.TextureInsetV1));
+#endif
+#ifdef MANUAL_AF_TAPS
+        vec2 lower=vec2(0.0), upper=vec2(0.0);
+#ifdef TextureSpriteInset
+        lower=vec2(polygon.TextureInsetU0,polygon.TextureInsetV0);
+        upper=vec2(polygon.TextureInsetU1,polygon.TextureInsetV1);
+#endif
+        texel=ManualSample(CurrentTexture,vec3(uv,polygon.TextureLayer),dx,dy,
+            vec2(textureSize(CurrentTexture,0).xy),lower,upper);
+#else
+        texel=textureGrad(CurrentTexture,vec3(uv,polygon.TextureLayer),dx,dy);
+#endif
     }
     texel*=vec4(255.0/63.0,255.0/63.0,255.0/63.0,255.0/31.0);
     if(CaptureTextureParameters!=0u){texel.a=texel.a>=0.5?1.0:0.0;if(texel.a==0.0)texel.rgb=vec3(0);}
@@ -1244,7 +1268,7 @@ void main()
 #ifdef CaptureBackedTextures
             uvec4 texcolor = SampleCapturedTexture(uvf, polygon.TextureLayer);
 #else
-#ifdef TextureSpriteInset
+#if defined(TextureSpriteInset) && !defined(FILTERABLE_TEXTURE_CACHE)
             if(polygon.TextureInsetU1>polygon.TextureInsetU0 && polygon.TextureInsetV1>polygon.TextureInsetV0)
                 uvf=clamp(uvf,vec2(polygon.TextureInsetU0,polygon.TextureInsetV0),vec2(polygon.TextureInsetU1,polygon.TextureInsetV1));
 #endif
@@ -1351,198 +1375,7 @@ layout (set = 2, binding = 1) uniform usampler2D ClearBitmapDepth;
 
 layout (local_size_x = TileSize, local_size_y = TileSize) in;
 
-void PlotTranslucent(inout uint color, inout uint depth, inout uint attr, bool isShadow, uint tileColor, uint srcA, uint tileDepth, uint srcAttr, bool writeDepth)
-{
-    uint blendAttr = (srcAttr & 0xE0F0U) | ((srcAttr >> 8) & 0xFF0000U) | (1U<<22) | (attr & 0xFF001F0FU);
-
-    if ((!isShadow || (attr & (1U<<22)) != 0U)
-        ? (attr & 0x007F0000U) != (blendAttr & 0x007F0000U)
-        : (attr & 0x3F000000U) != (srcAttr & 0x3F000000U))
-    {
-        // le blend
-        if (writeDepth)
-            depth = tileDepth;
-
-        if ((attr & (1U<<15)) == 0)
-            blendAttr &= ~(1U<<15);
-        attr = blendAttr;
-
-        uint srcRB = tileColor & 0x3F003FU;
-        uint srcG = tileColor & 0x003F00U;
-        uint dstRB = color & 0x3F003FU;
-        uint dstG = color & 0x003F00U;
-        uint dstA = color & 0x1F000000U;
-
-        uint alpha = (srcA >> 24) + 1;
-        if (dstA != 0)
-        {
-            srcRB = ((srcRB * alpha) + (dstRB * (32-alpha))) >> 5;
-            srcG = ((srcG * alpha) + (dstG * (32-alpha))) >> 5;
-        }
-
-        color = (srcRB & 0x3F003FU) | (srcG & 0x003F00U) | max(dstA, srcA);
-    }
-}
-
-void ProcessCoarseMask(int linearTile, uint coarseMask, uint coarseOffset,
-    inout uvec2 color, inout uvec2 depth, inout uvec2 attr, inout uint stencil,
-    inout bool prevIsShadowMask)
-{
-    int tileInnerOffset = int(gl_LocalInvocationID.x) + int(gl_LocalInvocationID.y) * TileSize;
-
-    while (coarseMask != 0U)
-    {
-        uint coarseBit = findLSB(coarseMask);
-        coarseMask &= ~(1U << coarseBit);
-
-        uint tileOffset = linearTile * BinStride + coarseBit + coarseOffset;
-
-        uint fineMask = BinningMaskAndOffset[BinningMaskStart + tileOffset];
-        uint workIdx = BinningMaskAndOffset[BinningWorkOffsetsStart + tileOffset];
-
-        while (fineMask != 0U)
-        {
-            uint fineIdx = findLSB(fineMask);
-            fineMask &= ~(1U << fineIdx);
-
-            uint pixelindex = tileInnerOffset + workIdx * TileSize * TileSize;
-            uint tileColor = ColorTiles[pixelindex];
-            workIdx++;
-
-            uint polygonIdx = fineIdx + (coarseBit + coarseOffset) * 32;
-
-            if (tileColor != 0U)
-            {
-                uint polygonAttr = Polygons[polygonIdx].Attr;
-
-                bool isShadowMask = ((polygonAttr & 0x3F000030U) == 0x00000030U);
-                bool prevIsShadowMaskOld = prevIsShadowMask;
-                prevIsShadowMask = isShadowMask;
-
-                bool equalDepthTest = (polygonAttr & (1U << 14)) != 0U;
-
-                uint tileDepth = DepthTiles[pixelindex];
-                uint tileAttr = AttrTiles[pixelindex];
-
-                uint dstattr = attr.x;
-
-                if (!isShadowMask)
-                {
-                    bool isShadow = (polygonAttr & 0x30U) == 0x30U;
-
-                    bool writeSecondLayer = false;
-
-                    if (isShadow)
-                    {
-                        if (stencil == 0U)
-                            continue;
-                        if ((stencil & 1U) == 0U)
-                            writeSecondLayer = true;
-                        if ((stencil & 2U) == 0U)
-                            dstattr &= ~0x3U;
-                    }
-
-                    uint dstDepth = writeSecondLayer ? depth.y : depth.x;
-                    if (!(equalDepthTest
-#ifdef WBuffer
-                        ? dstDepth - tileDepth + 0xFFU <= 0x1FE
-#endif
-#ifdef ZBuffer
-                        ? dstDepth - tileDepth + 0x200 <= 0x400
-#endif
-                        : tileDepth < dstDepth))
-                    {
-                        if ((dstattr & 0x3U) == 0U || writeSecondLayer)
-                            continue;
-
-                        writeSecondLayer = true;
-                        dstattr = attr.y;
-                        if (!(equalDepthTest
-#ifdef WBuffer
-                            ? depth.y - tileDepth + 0xFFU <= 0x1FE
-#endif
-#ifdef ZBuffer
-                            ? depth.y - tileDepth + 0x200 <= 0x400
-#endif
-                            : tileDepth < depth.y))
-                            continue;
-                    }
-
-                    uint srcAttr = (polygonAttr & 0x3F008000U);
-
-                    uint srcA = tileColor & 0x1F000000U;
-                    if (srcA == 0x1F000000U)
-                    {
-                        srcAttr |= tileAttr;
-
-                        if (!writeSecondLayer)
-                        {
-                            if ((srcAttr & 0x3U) != 0U)
-                            {
-                                color.y = color.x;
-                                depth.y = depth.x;
-                                attr.y = attr.x;
-                            }
-
-                            color.x = tileColor;
-                            depth.x = tileDepth;
-                            attr.x = srcAttr;
-                        }
-                        else
-                        {
-                            color.y = tileColor;
-                            depth.y = tileDepth;
-                            attr.y = srcAttr;
-                        }
-                    }
-                    else
-                    {
-                        bool writeDepth = (polygonAttr & (1U<<11)) != 0;
-
-                        if (!writeSecondLayer)
-                        {
-                            // blend into both layers
-                            PlotTranslucent(color.x, depth.x, attr.x, isShadow, tileColor, srcA, tileDepth, srcAttr, writeDepth);
-                        }
-                        if (writeSecondLayer || (dstattr & 0x3U) != 0U)
-                        {
-                            PlotTranslucent(color.y, depth.y, attr.y, isShadow, tileColor, srcA, tileDepth, srcAttr, writeDepth);
-                        }
-                    }
-                }
-                else
-                {
-                    if (!prevIsShadowMaskOld)
-                        stencil = 0;
-
-                    if (!(equalDepthTest
-#ifdef WBuffer
-                        ? depth.x - tileDepth + 0xFFU <= 0x1FE
-#endif
-#ifdef ZBuffer
-                        ? depth.x - tileDepth + 0x200 <= 0x400
-#endif
-                        : tileDepth < depth.x))
-                        stencil = 0x1U;
-
-                    if ((dstattr & 0x3U) != 0U)
-                    {
-                        if (!(equalDepthTest
-#ifdef WBuffer
-                            ? depth.y - tileDepth + 0xFFU <= 0x1FE
-#endif
-#ifdef ZBuffer
-                            ? depth.y - tileDepth + 0x200 <= 0x400
-#endif
-                            : tileDepth < depth.y))
-                            stencil |= 0x2U;
-                    }
-                }
-            }
-        }
-    }
-}
-
+)" + ComputeDepthBlend::Process + R"(
 void main()
 {
     int linearTile = int(gl_WorkGroupID.x + (gl_WorkGroupID.y * TilesPerLine));
@@ -1572,25 +1405,11 @@ void main()
         depth = uvec2(ClearDepth, 0U);
     }
 
-    uint stencil = 0U;
-    bool prevIsShadowMask = false;
+)" + ComputeDepthBlend::Resolve;
 
-    ProcessCoarseMask(linearTile, coarseMaskLo, 0, color, depth, attr, stencil, prevIsShadowMask);
-    ProcessCoarseMask(linearTile, coarseMaskHi, BinStride/2, color, depth, attr, stencil, prevIsShadowMask);
-
-    int resultOffset = int(gl_GlobalInvocationID.x) + int(gl_GlobalInvocationID.y) * ScreenWidth;
-    ResultValue[ResultColorStart+resultOffset] = color.x;
-    ResultValue[ResultColorStart+resultOffset+FramebufferStride] = color.y;
-    ResultValue[ResultDepthStart+resultOffset] = depth.x;
-    ResultValue[ResultDepthStart+resultOffset+FramebufferStride] = depth.y;
-    ResultValue[ResultAttrStart+resultOffset] = attr.x;
-    ResultValue[ResultAttrStart+resultOffset+FramebufferStride] = attr.y;
-}
-
-)";
-
-const std::string FinalPass =
-    ResultBuffer + R"(
+inline std::string BuildFinalPass(const std::string& lighting, const std::string& displayStore)
+{
+    return ResultBuffer + lighting + R"(
 
 layout (local_size_x = 32) in;
 
@@ -1758,6 +1577,7 @@ void main()
     //    color.x = 0x1F00001FU | 0x40000000U;
 
     imageStore(FinalFB, ivec2(gl_GlobalInvocationID.xy), uvec4(color.x, 0U, 0U, 0U));
+)" + displayStore + R"(
 #ifdef ExpandedView
     ivec2 center=ivec2(gl_GlobalInvocationID.xy)-ivec2((OutputWidth-NativeWidth)/2,(OutputHeight-NativeHeight)/2);
     if(all(greaterThanEqual(center,ivec2(0)))&&all(lessThan(center,ivec2(NativeWidth,NativeHeight))))
@@ -1766,6 +1586,9 @@ void main()
 }
 
 )";
+}
+
+const std::string FinalPass = BuildFinalPass({}, {});
 
 }
 

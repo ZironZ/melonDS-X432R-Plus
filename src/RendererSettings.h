@@ -5,6 +5,7 @@
 #define RENDERERSETTINGS_H
 
 #include "types.h"
+#include <algorithm>
 
 namespace melonDS
 {
@@ -438,8 +439,14 @@ struct RendererSettings
 
     struct TextureFilterSettings
     {
-        // anisotropic filtering level for cached 3D textures; 1 disables it
+        // Preserve existing config values: 1 = nearest, 2/4/8/16 = anisotropic.
+        static constexpr int Trilinear = 0;
         int Anisotropy = 1;
+        enum class AFMode : int { Automatic, Hardware, Manual };
+        AFMode Implementation = AFMode::Automatic;
+
+        constexpr bool Filtered() const { return Anisotropy != 1; }
+        constexpr int MaxAnisotropy() const { return Anisotropy > 1 ? Anisotropy : 1; }
 
         // snap filtered binary-alpha cutout textures back to hard coverage
         bool BinaryAlphaHandling = false;
@@ -469,7 +476,7 @@ struct RendererSettings
 
         bool operator==(const TextureFilterSettings& other) const
         {
-            return Anisotropy == other.Anisotropy &&
+            return Anisotropy == other.Anisotropy && Implementation == other.Implementation &&
                 BinaryAlphaHandling == other.BinaryAlphaHandling &&
                 TopologyAwareMipHandling == other.TopologyAwareMipHandling &&
                 MipmapSubrectHandling == other.MipmapSubrectHandling &&
@@ -613,6 +620,16 @@ struct RendererSettings
     WholeScene2DScaleMode VulkanSceneMode = WholeScene2DScaleMode::FinalNativeUpscale;
     bool VulkanFinalNativeUpscale = false;
     bool VulkanHighResolutionCapture = true;
+    bool SSAO = false;
+    static constexpr int DefaultSSAOStrength = 100;
+    static constexpr int MaxSSAOStrength = 400;
+    int SSAOStrength = DefaultSSAOStrength;
+    float EffectiveSSAOStrength() const
+    {
+        // The recommended 100% uses half the original shader strength.
+        return SSAO ? std::clamp(SSAOStrength, 0, MaxSSAOStrength) / 200.0f : 0.0f;
+    }
+    bool VulkanGPUProfiling = false;
     bool VulkanOrdinaryLayerReconstruction = false;
     GLScaleAlgorithm VulkanOrdinaryLayerAlgorithm = GLScaleAlgorithm::Spline36;
     bool VulkanFinal3DResolve = false;

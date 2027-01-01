@@ -30,6 +30,7 @@
 #include "Platform.h"
 #include "Config.h"
 #include "RendererSettings.h"
+#include "SPU.h"
 #include "ScreenLayout.h"
 #include "WideMelon.h"
 #include "main.h"
@@ -98,6 +99,7 @@ DefaultList<int> DefaultInts =
     {"Instance*.Window*.ScreenLCDGhostingMode", 0},
     {"3D.Renderer", renderer3D_Software},
     {"3D.SharedSettingsVersion", 0},
+    {"3D.SSAOStrengthPercent", RendererSettings::DefaultSSAOStrength},
     {"3D.GL.ScaleFactor", 1},
     {"3D.Vulkan.RasterScale", 1},
     {"3D.Vulkan.TextureAlgorithm", RendererSettings::GetGLScaleAlgorithmIndex(RendererSettings::GLScaleAlgorithm::Spline36)},
@@ -112,6 +114,7 @@ DefaultList<int> DefaultInts =
     {"3D.GL.WidescreenFOVPercent", 100},
     {"3D.GL.WidescreenDisplay", WideMelon::Top},
     {"3D.GL.TextureAnisotropy", 1},
+    {"3D.GL.AFImplementation", 0},
     {"3D.GL.TextureFilterMipDepth", RendererSettings::GetTextureFilterMipDepthIndex(RendererSettings::TextureFilterMipDepth::Min32)},
     {"3D.GL.TextureScalingAlgorithm", RendererSettings::GetGLScaleAlgorithmIndex(RendererSettings::GLScaleAlgorithm::Spline36)},
     {"3D.GL.WholeScene2DScaleMode", RendererSettings::GetWholeScene2DScaleModeIndex(RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale)},
@@ -130,6 +133,7 @@ DefaultList<int> DefaultInts =
     {"Instance*.Firmware.BirthdayDay", 1},
     {"MP.AudioMode", 1},
     {"MP.RecvTimeout", 25},
+    {"Audio.BitDepth", static_cast<int>(DefaultAudioBitDepth)},
     {"Instance*.Audio.Volume", 256},
     {"Mic.InputType", 1},
     {"Mouse.HideSeconds", 5},
@@ -150,11 +154,13 @@ RangeList IntRanges =
     {"Screen.VSyncInterval", {1, 20}},
     {"Screen.SharpenStrength", {0, 4}},
     {"Instance*.Window*.ScreenLCDGhostingMode", {0, 2}},
+    {"3D.SSAOStrengthPercent", {0, RendererSettings::MaxSSAOStrength}},
     {"3D.GL.ScaleFactor", {1, 16}},
     {"3D.Vulkan.RasterScale", {1, 4}}, // Legacy pre-shared settings only.
     {"3D.Vulkan.TextureAlgorithm", {0, RendererSettings::GetGLScaleAlgorithmIndex(RendererSettings::GLScaleAlgorithm::CuNNy4x32)}},
     {"3D.Vulkan.TextureAlpha", {0, 3}},
-    {"3D.GL.TextureAnisotropy", {1, 16}},
+    {"3D.GL.TextureAnisotropy", {0, 16}},
+    {"3D.GL.AFImplementation", {0, 2}},
     {"3D.GL.TextureFilterMipDepth", {RendererSettings::GetTextureFilterMipDepthIndex(RendererSettings::TextureFilterMipDepth::Full), RendererSettings::GetTextureFilterMipDepthIndex(RendererSettings::TextureFilterMipDepth::Min32)}},
     {"3D.GL.TextureScalingAlgorithm", {RendererSettings::GetGLScaleAlgorithmIndex(RendererSettings::GLScaleAlgorithm::Spline36), RendererSettings::GetGLScaleAlgorithmIndex(RendererSettings::GLScaleAlgorithm::CuNNy4x32)}},
     {"3D.GL.WholeScene2DScaleMode", {RendererSettings::GetWholeScene2DScaleModeIndex(RendererSettings::WholeScene2DScaleMode::LegacyNativeUpscale), RendererSettings::GetWholeScene2DScaleModeIndex(RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale)}},
@@ -165,6 +171,7 @@ RangeList IntRanges =
     {"3D.GL.WholeScene2DScaleAlgorithm", {RendererSettings::GetGLScaleAlgorithmIndex(RendererSettings::GLScaleAlgorithm::Spline36), RendererSettings::GetGLScaleAlgorithmIndex(RendererSettings::GLScaleAlgorithm::CuNNy4x32)}},
     {"3D.GL.WholeScene2DScaleFragmentationFallback", {RendererSettings::GetWholeScene2DFragmentationFallbackIndex(RendererSettings::WholeScene2DFragmentationFallback::Off), RendererSettings::GetWholeScene2DFragmentationFallbackIndex(RendererSettings::WholeScene2DFragmentationFallback::AutoCurrentForBitmap)}},
     {"3D.GL.WholeScene2DScaleFinalUpscale3DFilter", {RendererSettings::GetFinalUpscale3DDownsampleFilterIndex(RendererSettings::FinalUpscale3DDownsampleFilter::Area), RendererSettings::GetFinalUpscale3DDownsampleFilterIndex(RendererSettings::FinalUpscale3DDownsampleFilter::Tent)}},
+    {"Audio.BitDepth", {static_cast<int>(AudioBitDepth::Auto), static_cast<int>(AudioBitDepth::_16Bit)}},
     {"Audio.Interpolation", {0, 4}},
     {"Instance*.Audio.Volume", {0, 256}},
     {"Mic.InputType", {0, micInputType_MAX-1}},
@@ -186,9 +193,13 @@ DefaultList<bool> DefaultBools =
     {"Instance*.Window*.ScreenLCDGhosting", false},
     {"3D.Soft.Threaded", true},
     {"3D.Vulkan.HighResolutionCapture", true},
+    {"3D.Vulkan.GPUProfiling", false},
     {"3D.Vulkan.Spline36Textures", false},
     {"3D.Vulkan.DeferredTextures", false},
     {"3D.GL.AdvancedVideoSettings", false},
+    {"3D.GL.CNNHalf", false},
+    {"3D.SSAO", false},
+    {"3D.GL.CuNNyVectors", false},
     {"3D.GL.CutsceneTextures", false},
     {"3D.GL.WidescreenExtendWindows", true},
     {"3D.GL.WidescreenCustom", false},
@@ -249,6 +260,9 @@ DefaultList<bool> DefaultBools =
     {"Instance*.DS.Battery.LevelOkay", true},
     {"Instance*.DSi.Battery.Charging", true},
 #ifdef JIT_ENABLED
+#if (defined(__x86_64__) || defined(__aarch64__)) && (defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__)))
+    {"JIT.Enable", true},
+#endif
     {"JIT.BranchOptimisations", true},
     {"JIT.LiteralOptimisations", true},
 #ifndef __APPLE__
@@ -256,6 +270,7 @@ DefaultList<bool> DefaultBools =
 #endif
 #endif
     {"DSi.DSP.HLE", true},
+    {"Audio.DynamicRateControl", true},
     {"SpeedUpTimeStretch", true},
     {"SpeedUpLowPassEnable", true},
     {"Instance*.RTC.SyncToHost", true},
@@ -993,6 +1008,24 @@ bool Load()
     }
 
     auto cfg = GetGlobalTable();
+    const auto& renderer = RootTable["3D"];
+    // Earlier RCs used half the displayed percentage for the same shading.
+    // Keep their key for rollback and prefer the new value once saved.
+    if (renderer.is_table() && !renderer.contains("SSAOStrengthPercent") &&
+        renderer.contains("SSAOStrength") && renderer.at("SSAOStrength").is_integer())
+    {
+        const auto legacy = std::clamp<int64_t>(renderer.at("SSAOStrength").as_integer(), 0, 200);
+        cfg.SetInt("3D.SSAOStrengthPercent", static_cast<int>(legacy * 2));
+    }
+
+    // Carry the old Vulkan opt-in forward only until a shared choice is saved.
+    if (renderer.is_table() && !renderer.contains("SSAO") && renderer.contains("Vulkan") &&
+        renderer.at("Vulkan").contains("SSAO"))
+        cfg.SetBool("3D.SSAO", cfg.GetBool("3D.Vulkan.SSAO"));
+    if (renderer.is_table() && renderer.contains("Vulkan") && renderer.at("Vulkan").contains("CNNHalf") &&
+        (!renderer.contains("GL") || !renderer.at("GL").contains("CNNHalf")))
+        cfg.SetBool("3D.GL.CNNHalf", cfg.GetBool("3D.Vulkan.CNNHalf"));
+
     const auto& screen = RootTable["Screen"];
     if (screen.is_table() && !screen.contains("DisplayMethod"))
     {

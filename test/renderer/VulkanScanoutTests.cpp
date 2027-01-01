@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "NativeLCDReference.h"
 #include "VulkanScanoutProbe.h"
+#include "VulkanPipelineCache.h"
+#include "VulkanScanoutShader.h"
 #include "GPU_VulkanScanout.h"
 #include "NDS.h"
 #include "VulkanTestScene.h"
+#include "LiveAffineScene.h"
 #include "DisplayCaptureLayout.h"
 #include "GPU_ColorOp.h"
 #include "WindowedAffineEdge.h"
 #include "VulkanFinalUpscale.h"
+#include "VulkanCuNNyShaders.h"
 #include "VulkanMoviePresentation.h"
 #include "WideMelon.h"
 #include <algorithm>
@@ -302,7 +306,70 @@ bool CheckEmpty3DAffineArtwork()
     return true;
 }
 
-bool CheckAffineArtwork()
+// An ordinary HUD needs the completed-screen filter. Put a transformed
+// affine tile well away from it, with a uniform backdrop between them.
+bool CheckArtCNNBackdrop(GPU& gpu, VulkanScanoutRenderer& renderer, RendererSettings settings)
+{
+    auto& b=gpu.GPU2D_B;
+    b.DispCnt=(1u<<16)|(1u<<12)|(1u<<11)|16u|1u;
+    b.LayerEnable=24;
+    b.BGCnt[3]=0x100; // Clamped 128-square tiled BG3 with map at 0x800.
+    b.BGRotA[1]=b.BGRotD[1]=256;
+    gpu.MapVRAM_CD(2,0x84);
+    gpu.WritePalette<u16>(0x400,0x4210);
+    gpu.WritePalette<u16>(0x402,0x001f);
+    gpu.WritePalette<u16>(0x404,0x7c00);
+    for (u32 i=0;i<64;++i) gpu.WriteVRAM_BBG<u8>(64+i,1+(i/8)%2);
+    gpu.WriteVRAM_BBG<u8>(0x800+7*16+7,1);
+    for (u32 id=0;id<128;++id) gpu.WriteOAM<u16>(0x400+8*id,0x200);
+    gpu.WriteOAM<u16>(0x400,100);
+    gpu.WriteOAM<u16>(0x402,180);
+    gpu.WriteOAM<u16>(0x404,0);
+
+    std::array<int,4> patch{};
+    const auto frame=[&](bool improve,Pixels& native,Pixels& image) {
+        settings.WholeScene2D.HybridStrictAffineHighRes=improve;
+        renderer.SetRenderSettings(settings);
+        for (u32 y=0;y<192;++y)
+        {
+            gpu.VCount=y;
+            b.BGXRefInternal[1]=96;
+            b.BGYRefInternal[1]=y*256+64;
+            renderer.DrawSprites(y);
+            renderer.DrawScanline(y);
+        }
+        renderer.VBlank();
+        if (improve) patch=VulkanScanoutProbe::BlendedPatch(renderer,1);
+        renderer.SwapBuffers();
+        void *top,*bottom;
+        int width,height;
+        if (!ReadLCD(renderer,native) || !renderer.GetPresentationFramebuffers(&top,&bottom,width,height) ||
+            width!=512 || height!=384) return false;
+        const auto* pixels=static_cast<const u32*>(bottom);
+        image.assign(pixels,pixels+width*height);
+        return true;
+    };
+    Pixels baseNative,base,native,enhanced;
+    if (!frame(false,baseNative,base) || !frame(true,native,enhanced) || native!=baseNative)
+        return std::fprintf(stderr,"Affine backdrop changed native scanout\n"),false;
+    const auto [left,top,right,bottom]=patch;
+    if (left<=0 || top<=0 || left>=56 || top>=56 || right<=64 || bottom<=64 || right>=180)
+        return std::fprintf(stderr,"Expected a bounded ArtCNN blend around the tile\n"),false;
+    bool changed=false;
+    for (int y=0;y<384;++y) for (int x=0;x<512;++x)
+    {
+        const int i=y*512+x;
+        if (base[i]==enhanced[i]) continue;
+        // The outermost samples must exactly retain the completed filter.
+        if (x<=2*left || x>=2*right-1 || y<=2*top || y>=2*bottom-1)
+            return std::fprintf(stderr,"Affine tile changed exterior at %d,%d\n",x,y),false;
+        if (x>=112 && x<128 && y>=112 && y<128) changed=true;
+    }
+    if (!changed) return std::fprintf(stderr,"Affine tile was not enhanced\n"),false;
+    return true;
+}
+
+bool CheckAffineArtwork(RendererSettings::GLScaleAlgorithm algorithm)
 {
     auto nds=std::make_unique<NDS>();
     nds->Reset();
@@ -314,7 +381,7 @@ bool CheckAffineArtwork()
     settings.ScaleFactor=2;
     settings.VulkanSceneMode=RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale;
     settings.VulkanFinalNativeUpscale=settings.VulkanFinal3DResolve=true;
-    settings.VulkanFinalUpscaleAlgorithm=RendererSettings::GLScaleAlgorithm::Spline36;
+    settings.VulkanFinalUpscaleAlgorithm=algorithm;
     settings.WholeScene2D.HybridAffineAlpha=RendererSettings::AffineAlphaReconstruction::Bilinear;
     settings.WholeScene2D.HybridAffineSampling=RendererSettings::AffineSampling::OutputGrid;
     settings.WholeScene2D.HybridStrictAffineOpaqueAssemblies=false;
@@ -425,7 +492,7 @@ bool CheckAffineArtwork()
     Pixels hudBaseNative,hudBase,hudFixedNative,hudFixed;
     if (!frame(hudBaseNative,hudBase)) return false;
     b.DispCnt&=~(1u<<13);
-    if (!frame(hudFixedNative,hudFixed) || hudFixed==hudBase)
+    if (!frame(hudFixedNative,hudFixed) || hudFixedNative!=hudBaseNative || hudFixed==hudBase)
     {
         std::fputs("Unused OBJ window with ordinary UI did not enhance the affine sprite\n",stderr);
         return false;
@@ -444,11 +511,29 @@ bool CheckAffineArtwork()
     // otherwise unused OBJ-window enable bit.
     b.DispCnt&=~(1u<<15);
     Pixels noWindowNative,noWindow;
-    if (!frame(noWindowNative,noWindow) || noWindow!=hudFixed)
+    if (!frame(noWindowNative,noWindow) || noWindowNative!=hudFixedNative || noWindow!=hudFixed)
     {
         std::fputs("Localized sprite enhancement still depends on an unused OBJ window\n",stderr);
         return false;
     }
+    // Cover more than half the LCD with the bounding box of two small
+    // sprites. The first sprite must stay enhanced and the intervening
+    // ordinary HUD must keep the completed-screen filter.
+    gpu.WriteOAM<u16>(0x408,0x300|160u);
+    gpu.WriteOAM<u16>(0x40a,210);
+    Pixels pairNative,pair;
+    if (!frame(pairNative,pair) || pairNative==noWindowNative) return false;
+    for (int y=0;y<256;++y)
+        if (!std::equal(pair.begin()+y*512,pair.begin()+(y+1)*512,noWindow.begin()+y*512))
+        {
+            std::fputs("Distant affine sprite changed stationary sprite or HUD filtering\\n",stderr);
+            return false;
+        }
+    gpu.WriteOAM<u16>(0x408,0x200);
+    if (RendererSettings::IsGLArtCNNAlgorithm(algorithm))
+        return CheckArtCNNBackdrop(gpu,*renderer,settings);
+    // The remaining supersampling and assembly fixtures use Spline36.
+    if (algorithm!=RendererSettings::GLScaleAlgorithm::Spline36) return true;
     a.LayerEnable=0;
     a.DispCnt=0;
     gpu.GPU3D.SetEnabled(false,false);
@@ -766,15 +851,16 @@ bool CheckRepeatedMainBGWrites()
 
 bool CheckDeferredTextWrites(RendererSettings::GLScaleAlgorithm algorithm,
                              RendererSettings::AffineAlphaReconstruction alpha=RendererSettings::AffineAlphaReconstruction::Automatic,
-                             bool consecutive=false)
+                             int burstScale=0)
 {
+    const bool consecutive=burstScale!=0;
     auto nds=std::make_unique<NDS>();
     nds->Reset();
     auto& gpu=nds->GPU;
     gpu.SetRenderer(std::make_unique<VulkanScanoutRenderer>(*nds));
     auto& renderer=static_cast<VulkanScanoutRenderer&>(gpu.GetRenderer());
     RendererSettings settings {};
-    settings.ScaleFactor=consecutive ? 4 : 2;
+    settings.ScaleFactor=consecutive ? burstScale : 2;
     settings.VulkanSceneMode=RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale;
     settings.VulkanFinalNativeUpscale=settings.VulkanFinal3DResolve=true;
     settings.VulkanFinalUpscaleAlgorithm=algorithm;
@@ -820,10 +906,14 @@ bool CheckDeferredTextWrites(RendererSettings::GLScaleAlgorithm algorithm,
     if (consecutive)
     {
         Pixels blank, blankLCD, live, liveLCD;
+        // One initial map, one strip batch and one final map. CuNNy needs
+        // a wider neighbourhood, so every revision stays a full map.
+        const u32 expected=algorithm==RendererSettings::GLScaleAlgorithm::CuNNy4x32 ? 9 : 3;
         if (!frame(false,blank,blankLCD) || !frame(true,live,liveLCD) ||
-            live==blank || liveLCD==blankLCD || renderer.GetBackgroundReconstructionCount()!=3)
+            live==blank || liveLCD==blankLCD || renderer.GetBackgroundReconstructionCount()!=expected)
         {
-            std::fprintf(stderr,"Expected initial map, one packed reconstruction and final map, got %llu\n",
+            std::fprintf(stderr,"Text burst %dx filter %d: expected %u reconstructions, got %llu\n",
+                         burstScale,int(algorithm),expected,
                          static_cast<unsigned long long>(renderer.GetBackgroundReconstructionCount()));
             return false;
         }
@@ -835,9 +925,10 @@ bool CheckDeferredTextWrites(RendererSettings::GLScaleAlgorithm algorithm,
             for (u32 i=0;i<8;++i) tileRow(i, i<n);
             Pixels raw, lcd;
             if (!frame(false,raw,lcd)) return false;
-            const u32 y=119+n, start=(192+y)*256, high=y*4*1024;
+            const u32 stride=256*burstScale*burstScale;
+            const u32 y=119+n, start=(192+y)*256, high=y*stride;
             if (!std::equal(raw.begin()+start,raw.begin()+start+256,live.begin()+start) ||
-                !std::equal(lcd.begin()+high,lcd.begin()+high+4096,liveLCD.begin()+high))
+                !std::equal(lcd.begin()+high,lcd.begin()+high+stride,liveLCD.begin()+high))
             {
                 std::fprintf(stderr,"Historical text disagrees with its full source on row %u\n",y);
                 return false;
@@ -1137,6 +1228,103 @@ bool CheckHiddenBackground(bool expanded)
         std::fprintf(stderr,"Hidden BG preparation changed the first visible rows (expanded=%d)\n",expanded);
         return false;
     }
+    return true;
+}
+
+bool CheckLocalizedAffineBackground(RendererSettings::GLScaleAlgorithm algorithm)
+{
+    auto nds=std::make_unique<NDS>();
+    nds->Reset();
+    auto& gpu=nds->GPU;
+    gpu.SetRenderer(std::make_unique<VulkanScanoutRenderer>(*nds));
+    auto& renderer=static_cast<VulkanScanoutRenderer&>(gpu.GetRenderer());
+    RendererSettings settings {};
+    settings.ScaleFactor=2;
+    settings.VulkanSceneMode=RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale;
+    settings.VulkanFinalNativeUpscale=settings.VulkanFinal3DResolve=true;
+    settings.VulkanFinalUpscaleAlgorithm=algorithm;
+    settings.WholeScene2D.HybridStrictAffineHighRes=true;
+    settings.WholeScene2D.HybridStrictAffineSourceEnhancement=true;
+    settings.WholeScene2D.HybridAffineAlpha=RendererSettings::AffineAlphaReconstruction::Bilinear;
+    renderer.SetRenderSettings(settings);
+
+    // Clamped BG3 with 22 x 12 occupied tiles. A quarter-texel offset
+    // keeps the reconstruction active on both sides of each crossing.
+    auto& b=gpu.GPU2D_B;
+    b.Enabled=b.OBJEnable=gpu.ScreensEnabled=gpu.ScreenSwap=true;
+    b.DispCnt=(1u<<16)|(24u<<8)|16u|1u;
+    b.LayerEnable=24;
+    b.BGCnt[3]=0x5001;
+    b.BGRotA[1]=b.BGRotD[1]=256;
+    gpu.MapVRAM_CD(2,0x84);
+    gpu.MapVRAM_CD(3,0x84);
+    gpu.WritePalette<u16>(0x402,0x001f);
+    gpu.WritePalette<u16>(0x404,0x03e0);
+    gpu.WritePalette<u16>(0x602,0x7fff);
+    for (int i=0;i<64;++i) gpu.WriteVRAM_BBG<u8>(64+i,1+(i%3==0));
+    for (int y=0;y<12;++y) for (int x=0;x<22;++x)
+        gpu.WriteVRAM_BBG<u8>(0x8000+y*32+x,1);
+    for (int i=0;i<128;++i) gpu.WriteOAM<u16>(0x400+8*i,0x200);
+    gpu.WriteOAM<u16>(0x400,80);
+    gpu.WriteOAM<u16>(0x404,0);
+    for (int i=0;i<32;++i) gpu.WriteVRAM_BOBJ<u8>(i,i%4<=i/8 ? 0x11 : 0);
+
+    // Live 3D on the other LCD also exercises sparse Hybrid fallback.
+    auto& a=gpu.GPU2D_A;
+    a.Enabled=true;
+    a.DispCnt=(1u<<16)|8u;
+    a.LayerEnable=1;
+    gpu.GPU3D.SetEnabled(true,true);
+    Vertex vertices[3] {};
+    melonDS::Polygon triangle {};
+    TestScenes::SetTriangle(gpu.GPU3D,triangle,vertices);
+    const auto frame=[&](int x,int hud,bool split,Pixels& image) {
+        gpu.WriteOAM<u16>(0x402,hud);
+        renderer.Start3DRendering();
+        for (int y=0;y<192;++y)
+        {
+            gpu.VCount=y;
+            const int shift=split ? (y<56 ? 80 : -110) : 0;
+            b.BGXRefInternal[1]=64-(x+shift)*256;
+            b.BGYRefInternal[1]=(y-14)*256;
+            renderer.DrawSprites(y);
+            renderer.DrawScanline(y);
+        }
+        renderer.VBlank();
+        const auto patch=VulkanScanoutProbe::BlendedPatch(renderer,1);
+        renderer.SwapBuffers();
+        void *top,*bottom;
+        int w,h;
+        if (!renderer.GetPresentationFramebuffers(&top,&bottom,w,h) || w!=512 || h!=384) return false;
+        const auto* pixels=static_cast<const u32*>(bottom);
+        image.assign(pixels,pixels+w*h);
+        if (patch[2]!=(split ? 256 : 194+x) || patch[3]!=128)
+            return std::fprintf(stderr,"Affine BG patch ended at %d,%d for shift %d\n",patch[2],patch[3],x),false;
+        return true;
+    };
+    for (int hud:{216,206})
+    {
+        // At x=-2 the padded BG reaches half the LCD. At x=-3 its guard
+        // already intersects the closer OBJ guard. Neither moves the OBJ.
+        Pixels base,other;
+        if (!frame(-4,hud,false,base)) return false;
+        for (int x:{-3,-2,0})
+        {
+            // A late position change puts the HUD inside the enclosing
+            // box but outside the actual spans on these rows.
+            if (!frame(x,hud,x==0,other) || base==other) return false;
+            for (int y=152;y<184;++y)
+                if (!std::equal(base.begin()+y*512+2*hud-8,base.begin()+y*512+2*hud+24,
+                                other.begin()+y*512+2*hud-8))
+                    return std::fprintf(stderr,"Moving affine BG changed fixed OBJ at %d, shift %d\n",hud,x),false;
+        }
+    }
+    // With actual overlap, the ordered compositor must respect OBJ priority.
+    Pixels front,behind;
+    if (!frame(-2,132,false,front)) return false;
+    gpu.WriteOAM<u16>(0x404,3u<<10);
+    if (!frame(-2,132,false,behind) || front[164*512+266]==behind[164*512+266])
+        return std::fprintf(stderr,"Affine BG patch ignored overlapping OBJ priority\n"),false;
     return true;
 }
 
@@ -1955,6 +2143,213 @@ bool CheckFractionalBackground(bool affineCompanion=false,bool upperBackground=f
             if (fractional[y*512+x]!=binary[y*512+x] && (rgb(x,y)&0xffu) && (rgb(x,y)>>16u))
                 return true;
     return check(false,"no edge pixel combined the bitmap with its actual background underlay");
+}
+
+// Test cache admission without passing fabricated data to a Vulkan driver.
+bool CheckPipelineCacheIdentity(VkPhysicalDeviceProperties gpu)
+{
+    const Vulkan::PipelineCacheIdentity original(gpu);
+    const auto key = original.Key();
+    auto sameKey = [&](const VkPhysicalDeviceProperties& props) {
+        const auto other = Vulkan::PipelineCacheIdentity(props).Key();
+        return key.Low == other.Low && key.High == other.High;
+    };
+    VkPipelineCacheHeaderVersionOne header{sizeof(header), VK_PIPELINE_CACHE_HEADER_VERSION_ONE,
+                                            gpu.vendorID, gpu.deviceID, {}};
+    std::memcpy(header.pipelineCacheUUID, gpu.pipelineCacheUUID, VK_UUID_SIZE);
+    std::vector<u8> bytes(sizeof(header));
+    std::memcpy(bytes.data(), &header, sizeof(header));
+    if (!sameKey(gpu) || original.Accepts(bytes)) return false;
+    bytes.push_back(1);
+    if (!original.Accepts(bytes)) return false;
+    // The Vulkan header has no driver version. A driver-only change must
+    // select a separate disk key even if the UUID stays the same.
+    auto changed = gpu;
+    changed.driverVersion ^= 1;
+    if (sameKey(changed)) return false;
+    changed = gpu;
+    changed.vendorID ^= 1;
+    if (sameKey(changed) || Vulkan::PipelineCacheIdentity(changed).Accepts(bytes)) return false;
+    changed = gpu;
+    changed.deviceID ^= 1;
+    if (sameKey(changed) || Vulkan::PipelineCacheIdentity(changed).Accepts(bytes)) return false;
+    changed = gpu;
+    changed.pipelineCacheUUID[0] ^= 1;
+    if (sameKey(changed) || Vulkan::PipelineCacheIdentity(changed).Accepts(bytes)) return false;
+    for (size_t i=0; i<sizeof(header); ++i)
+    {
+        bytes[i] ^= 1;
+        if (original.Accepts(bytes)) return false;
+        bytes[i] ^= 1;
+    }
+    return true;
+}
+
+bool CheckOrderedBackgroundCoverage()
+{
+    using S=RendererSettings;
+    auto nds=std::make_unique<NDS>();
+    nds->Reset();
+    auto& gpu=nds->GPU;
+    gpu.SetRenderer(std::make_unique<VulkanScanoutRenderer>(*nds));
+    auto& renderer=static_cast<VulkanScanoutRenderer&>(gpu.GetRenderer());
+    S settings {};
+    constexpr int scale=4;
+    settings.ScaleFactor=scale;
+    settings.VulkanSceneMode=S::WholeScene2DScaleMode::ConservativeHybridUpscale;
+    settings.VulkanFinalNativeUpscale=settings.VulkanFinal3DResolve=true;
+    settings.VulkanFinalUpscaleAlgorithm=S::GLScaleAlgorithm::Spline36;
+    auto& policy=settings.WholeScene2D;
+    policy.HybridCleanLegacyCandidate=policy.HybridStrictAffineHighRes=true;
+    policy.HybridStrictAffineSourceEnhancement=policy.HybridStrictAffineTopTextBG=true;
+    policy.HybridStrictAffineOpaqueAssemblies=false;
+    policy.HybridAffineAlpha=S::AffineAlphaReconstruction::Bilinear;
+    policy.HybridAffineSampling=S::AffineSampling::OutputGrid;
+    renderer.SetRenderSettings(settings);
+
+    auto& a=gpu.GPU2D_A;
+    a.Enabled=a.OBJEnable=gpu.ScreensEnabled=gpu.ScreenSwap=true;
+    a.DispCnt=(1u<<16)|16u|(31u<<8);
+    a.LayerEnable=31;
+    gpu.MapVRAM_AB(0,0x81);
+    gpu.MapVRAM_AB(1,0x82);
+    // The affine sprite admits the reconstructed stack. Sample to its left.
+    for (int i=0;i<128;++i) gpu.WriteOAM<u16>(8*i,0x200);
+    gpu.WriteOAM<u16>(0,0x100|70);
+    gpu.WriteOAM<u16>(2,0x8000|112);
+    gpu.WriteOAM<u16>(6,216);
+    gpu.WriteOAM<u16>(14,40);
+    gpu.WriteOAM<u16>(22,u16(-40));
+    gpu.WriteOAM<u16>(30,216);
+    gpu.WritePalette<u16>(0x202,0x7fff);
+    for (int i=0;i<512;++i) gpu.WriteVRAM_AOBJ<u8>(i,(i+i/4)%3?0x11:0);
+    // Four equal checkerboard masks over blue. Red wins the priority tie,
+    // green is next and both black layers still obscure the backdrop.
+    gpu.WritePalette<u16>(0,0x7c00);
+    gpu.WritePalette<u16>(2,0x001f);
+    gpu.WritePalette<u16>(4,0x03e0);
+    for (int i=0;i<4;++i)
+    {
+        a.BGCnt[i]=((16+i)<<8)|(i/2);
+        for (int k=0;k<32*24;++k) gpu.WriteVRAM_ABG<u16>(0x8000+2048*i+2*k,i+1);
+        for (int k=0;k<32;++k) gpu.WriteVRAM_ABG<u8>(32*(i+1)+k,(i+1)<<((k/4%2)*4));
+    }
+    for (bool brighten:{false,true})
+    {
+        a.BlendCnt=brighten?0xbf:0;
+        a.EVY=8;
+        for (int y=0;y<192;++y)
+        {
+            gpu.VCount=y;
+            renderer.DrawSprites(y);
+            renderer.DrawScanline(y);
+        }
+        renderer.VBlank();
+        renderer.SwapBuffers();
+        void *top,*bottom;
+        int w,h;
+        if (!renderer.GetPresentationFramebuffers(&top,&bottom,w,h) || w!=256*scale || h!=192*scale) return false;
+        const auto& row=VulkanScanoutProbe::Inputs(renderer).Rows[80].Engines[0];
+        if (!(row.StackOptions&VulkanScanoutLayout::OrderedCoverage)) return false;
+        // At equal coverage a, the red, green and blue weights must be
+        // a, a*(1-a) and (1-a)^4. Account for rounding red to RGB6 by
+        // testing the full interval of possible a values for that red.
+        const int base=brighten?32:0, range=brighten?31:62;
+        bool partial=false;
+        for (int x=32*scale;x<40*scale;++x)
+        {
+            const u32 rgb=static_cast<const u32*>(top)[80*scale*w+x];
+            const int r=int((rgb>>18)&63)-base, g=int((rgb>>10)&63)-base, b=int((rgb>>2)&63)-base;
+            const double lo=std::max(0.0,(r-0.5)/range), hi=std::min(1.0,(r+0.5)/range);
+            const auto green=[&](double a){return range*a*(1-a);};
+            const auto blue=[&](double a){double t=(1-a)*(1-a);return range*t*t;};
+            if (lo>hi || g+0.5<std::min(green(lo),green(hi)) || g-0.5>green(std::clamp(0.5,lo,hi)) ||
+                b+0.5<blue(hi) || b-0.5>blue(lo))
+                return std::fprintf(stderr,"Ordered BG coverage at %d (brighten %d): %d %d %d\n",x,brighten,r,g,b),false;
+            partial|=r>0 && g>0 && b>0;
+        }
+        if (!partial) return false;
+    }
+    return true;
+}
+
+bool CheckIndependentPaneSprites()
+{
+    using S=RendererSettings;
+    auto nds=std::make_unique<NDS>();
+    nds->Reset();
+    auto& gpu=nds->GPU;
+    gpu.SetRenderer(std::make_unique<VulkanScanoutRenderer>(*nds));
+    auto& renderer=static_cast<VulkanScanoutRenderer&>(gpu.GetRenderer());
+    S settings {};
+    constexpr int scale=4;
+    settings.ScaleFactor=scale;
+    settings.VulkanSceneMode=S::WholeScene2DScaleMode::ConservativeHybridUpscale;
+    settings.VulkanFinalNativeUpscale=settings.VulkanFinal3DResolve=true;
+    settings.VulkanFinalUpscaleAlgorithm=S::GLScaleAlgorithm::Spline36;
+    auto& policy=settings.WholeScene2D;
+    policy.HybridCleanLegacyCandidate=true;
+    policy.HybridStrictAffineHighRes=policy.HybridStrictAffineSourceEnhancement=true;
+    policy.HybridAffineAlpha=S::AffineAlphaReconstruction::Bilinear;
+    policy.HybridAffineSampling=S::AffineSampling::OutputGrid;
+    renderer.SetRenderSettings(settings);
+
+    TestScenes::SetupIndependentPaneSprites(gpu);
+    Vertex vertices[3] {};
+    melonDS::Polygon triangle {};
+    TestScenes::SetTriangle(gpu.GPU3D,triangle,vertices);
+    auto frame=[&](int x,int y,Pixels& icon) {
+        gpu.WriteOAM<u16>(8,0x100|y);
+        gpu.WriteOAM<u16>(10,0x8000|x);
+        renderer.Start3DRendering();
+        for (int line=0;line<192;++line)
+        {
+            gpu.VCount=line;
+            renderer.DrawSprites(line);
+            renderer.DrawScanline(line);
+        }
+        renderer.VBlank();
+        renderer.SwapBuffers();
+        void *top,*bottom;
+        int w,h;
+        if (!renderer.GetPresentationFramebuffers(&top,&bottom,w,h) || w!=256*scale || h!=192*scale) return false;
+        icon.clear();
+        for (int row=64*scale;row<96*scale;++row)
+        {
+            const auto* first=static_cast<const u32*>(top)+row*w+32*scale;
+            icon.insert(icon.end(),first,first+32*scale);
+        }
+        return true;
+    };
+    Pixels reference,current;
+    if (!frame(128,64,reference)) return false;
+    // Cross the old width and area limits, then expose 3D in the gap.
+    if (!frame(129,64,current) || current!=reference ||
+        !frame(128,80,current) || current!=reference ||
+        !frame(128,81,current) || current!=reference) return false;
+    gpu.WriteVRAM_ABG<u16>(0x8000+2*(9*32+10),0);
+    if (!frame(128,64,current) || current!=reference) return false;
+    // Only the right icon loses its proof. The left must retain every pixel.
+    constexpr u32 underOther=0x8000+2*(9*32+17);
+    gpu.WriteVRAM_ABG<u16>(underOther,0);
+    if (!frame(128,64,current) || current!=reference) return false;
+    gpu.WriteVRAM_ABG<u16>(underOther,1);
+
+    // A hole under the measured icon must still give the normal fallback.
+    // Verify that the opaque control actually exercised enhancement.
+    constexpr u32 underIcon=0x8000+2*(9*32+5);
+    gpu.WriteVRAM_ABG<u16>(underIcon,0);
+    Pixels hole;
+    if (!frame(128,64,hole)) return false;
+    // A hole under either end of an overlapping pair vetoes both icons.
+    Pixels overlap;
+    if (!frame(48,64,overlap)) return false;
+    policy.HybridStrictAffineHighRes=policy.HybridStrictAffineSourceEnhancement=false;
+    renderer.SetRenderSettings(settings);
+    if (!frame(48,64,current) || current!=overlap ||
+        !frame(128,64,current) || current!=hole) return false;
+    gpu.WriteVRAM_ABG<u16>(underIcon,1);
+    return frame(128,64,current) && current!=reference;
 }
 
 bool CheckAffineSpriteOverFractionalBackground()
@@ -4677,6 +5072,11 @@ int RunVulkanScanoutTests()
     if (!context.Init()) return 77;
     VkPhysicalDeviceProperties properties {};
     vkGetPhysicalDeviceProperties(context.GetPhysicalDevice(), &properties);
+    if (!CheckPipelineCacheIdentity(properties))
+    {
+        std::fputs("Vulkan pipeline cache compatibility checks failed\n", stderr);
+        return 1;
+    }
     for (const auto [scale,band] : {std::pair{2u,4u},std::pair{3u,8u},std::pair{4u,2u},std::pair{8u,1u}})
     {
         VulkanHybridCompositor compositor(context,scale);
@@ -4694,17 +5094,39 @@ int RunVulkanScanoutTests()
     if (!CheckRepeatedMainBGWrites() || !CheckBitmapTextHandoff()) return 1;
     for (int i=0;i<=int(RendererSettings::GLScaleAlgorithm::CuNNy4x32);++i)
         if (!CheckDeferredTextWrites(RendererSettings::GLScaleAlgorithm(i))) return 1;
+    for (int scale : {2,4})
+        for (int i=0;i<=int(RendererSettings::GLScaleAlgorithm::CuNNy4x32);++i)
+            if (!CheckDeferredTextWrites(RendererSettings::GLScaleAlgorithm(i),
+                    RendererSettings::AffineAlphaReconstruction::Automatic,scale)) return 1;
+    // 3x output uses 2x cached sources.
     if (!CheckDeferredTextWrites(RendererSettings::GLScaleAlgorithm::ArtCNN,
-                                 RendererSettings::AffineAlphaReconstruction::Automatic,true)) return 1;
+                                 RendererSettings::AffineAlphaReconstruction::Automatic,3)) return 1;
     if (!CheckDeferredTextWrites(RendererSettings::GLScaleAlgorithm::XBRZ,
                                  RendererSettings::AffineAlphaReconstruction::NNEDI3)) return 1;
+    {
+        auto scene = std::make_unique<NDS>();
+        scene->Reset();
+        scene->GPU.SetRenderer(std::make_unique<VulkanScanoutRenderer>(*scene));
+        if (!TestScenes::CheckLiveAffineLayers(scene->GPU, false))
+        {
+            std::fputs("Live 3D affine companion stability failed\n", stderr);
+            return 1;
+        }
+    }
     if (!CheckBackgroundArtwork() || !CheckIdentityAffineTileRouting()) return 1;
+    for (auto algorithm:{RendererSettings::GLScaleAlgorithm::Spline36,RendererSettings::GLScaleAlgorithm::NNEDI3})
+        if (!CheckLocalizedAffineBackground(algorithm)) return 1;
     if (!CheckHiddenBackground(false) || !CheckHiddenBackground(true)) return 1;
-    if (!CheckAffineArtwork() || !CheckAffineSpriteCoverageSupport()) return 1;
+    for (int i=0;i<=int(RendererSettings::GLScaleAlgorithm::CuNNy4x32);++i)
+        if (!CheckAffineArtwork(RendererSettings::GLScaleAlgorithm(i)))
+            return std::fprintf(stderr,"Affine artwork failed for filter %d\n",i),1;
+    if (!CheckAffineSpriteCoverageSupport()) return 1;
     for (u32 scale:{2u,4u})
         for (bool text:{false,true})
             if (!CheckScanoutArtworkSmoothing(scale,text)) return 1;
+    if (!CheckOrderedBackgroundCoverage()) { std::fputs("Ordered BG coverage test failed\n",stderr); return 1; }
     if (!CheckFractionalBackground() || !CheckFractionalBackground(true) || !CheckFractionalBackground(true,true)) return 1;
+    if (!CheckIndependentPaneSprites()) return std::fprintf(stderr,"Independent Hybrid pane sprites failed\n"),1;
     if (!CheckAffineSpriteOverFractionalBackground()) return 1;
     if (!CheckFractionalTextOverBlendedBackground() || !CheckFractionalTextOverBlendedBackground(true)) return 1;
     if (!CheckStationaryTextStackOverDarkenedAffine(false) ||
@@ -4828,6 +5250,321 @@ int RunVulkanScanoutTests()
     }
     Observation mixedCapture;
     if (!Run(true,false,3,false,mixedCapture,2,&spline,SceneMode::ConservativeHybridUpscale,true)) return 1;
+
+    // Verify per-device movie pipeline warmup gating and zero pre-detection buffer allocation.
+    {
+        RendererSettings offSettings{};
+        offSettings.ScaleFactor = 2;
+        offSettings.VulkanSceneMode = SceneMode::ConservativeHybridUpscale;
+        offSettings.VulkanFinalNativeUpscale = true;
+        offSettings.VulkanFinalUpscaleAlgorithm = RendererSettings::GLScaleAlgorithm::Spline36;
+        offSettings.CutsceneScaler = 0;
+
+        auto ndsOff = std::make_unique<NDS>();
+        VulkanScanoutRenderer offRenderer(*ndsOff);
+        if (!offRenderer.Init()) return 1;
+        offRenderer.SetRenderSettings(offSettings);
+        const auto& offCtx = VulkanScanoutProbe::Context(offRenderer);
+        if (offCtx.HasCachedCutsceneCompositePipeline() ||
+            offCtx.HasCachedTextureRepackPipeline(true) ||
+            offCtx.HasCachedTextureRepackPipeline(false) ||
+            VulkanScanoutProbe::Movies(offRenderer) != nullptr)
+        {
+            std::fputs("Movie pipeline warmup ran while CutsceneScaler was disabled\n", stderr);
+            return 1;
+        }
+
+        auto autoSettings = offSettings;
+        autoSettings.CutsceneScaler = RendererSettings::CutsceneAuto;
+        auto ndsAuto = std::make_unique<NDS>();
+        VulkanScanoutRenderer autoRenderer(*ndsAuto);
+        if (!autoRenderer.Init()) return 1;
+        autoRenderer.SetRenderSettings(autoSettings);
+        const auto& autoCtx = VulkanScanoutProbe::Context(autoRenderer);
+        auto* movies = VulkanScanoutProbe::Movies(autoRenderer);
+        if (!autoCtx.HasCachedCutsceneCompositePipeline() ||
+            !autoCtx.HasCachedTextureRepackPipeline(true) ||
+            autoCtx.HasCachedTextureRepackPipeline(false) ||
+            autoCtx.HasCachedArtCNNPipeline(1, 2, false, true, false, true) ||
+            autoCtx.HasCachedArtCNNPipeline(1, 2, false, false, false, false) ||
+            !movies || movies->Output(0).buffer != VK_NULL_HANDLE || movies->Output(1).buffer != VK_NULL_HANDLE)
+        {
+            std::fputs("Movie pipeline warmup did not match Spline36 gating or allocated movie buffers eagerly\n", stderr);
+            return 1;
+        }
+
+        // Verify ArtCNN warmup warms selected screen + cutscene/texture pipelines without warming ArtCNNDN conv passes.
+        auto artSettings = autoSettings;
+        artSettings.ScaleFactor = 4;
+        artSettings.VulkanFinalUpscaleAlgorithm = RendererSettings::GLScaleAlgorithm::ArtCNN;
+        artSettings.TextureScaling.Enabled = true;
+        artSettings.TextureScaling.Algorithm = RendererSettings::GLScaleAlgorithm::ArtCNN;
+        auto ndsArt = std::make_unique<NDS>();
+        VulkanScanoutRenderer artRenderer(*ndsArt);
+        if (!artRenderer.Init()) return 1;
+        artRenderer.SetRenderSettings(artSettings);
+        const auto& artCtx = VulkanScanoutProbe::Context(artRenderer);
+        auto* artMovies = VulkanScanoutProbe::Movies(artRenderer);
+        if (!artCtx.HasCachedCutsceneCompositePipeline() ||
+            !artCtx.HasCachedTextureRepackPipeline(false) ||
+            !artCtx.HasCachedArtCNNPipeline(0, 4, false, true, false, true) ||
+            !artCtx.HasCachedArtCNNPipeline(11, 4, false, true, false, true) ||
+            !artCtx.HasCachedArtCNNPipeline(0, 4, false, false, false, false) ||
+            !artCtx.HasCachedArtCNNPipeline(11, 4, false, false, false, false) ||
+            artCtx.HasCachedArtCNNPipeline(1, 4, true, true, false, true) ||
+            artCtx.HasCachedArtCNNPipeline(1, 4, true, false, false, false) ||
+            !artMovies || artMovies->Output(0).buffer != VK_NULL_HANDLE || artMovies->Output(1).buffer != VK_NULL_HANDLE)
+        {
+            std::fputs("ArtCNN warmup did not populate expected screen and movie/texture pipelines cleanly\n", stderr);
+            return 1;
+        }
+        // Pass 9 is shared between ArtCNN and ArtCNNDN and between textureRGBA8=false/true;
+        // Pass 1 is model-specific, while passes 0/10/11 are shared across ArtCNN/ArtCNNDN.
+        if (artCtx.GetArtCNNPipeline(9, 4, false, true, false, true) !=
+            artCtx.GetArtCNNPipeline(9, 4, true, true, false, false))
+        {
+            std::fputs("Expected ArtCNN pass 9 to share cached pipeline across denoise and textureRGBA8 flags\n", stderr);
+            return 1;
+        }
+        if (artCtx.GetArtCNNPipeline(11, 4, false, true, false, true) !=
+            artCtx.GetArtCNNPipeline(11, 4, true, true, false, true))
+        {
+            std::fputs("Expected ArtCNN pass 11 to share cached pipeline across denoise flag\n", stderr);
+            return 1;
+        }
+
+        using Key = Vulkan::ArtworkPipelineKey;
+        using Alpha = RendererSettings::AffineAlphaReconstruction;
+        using Algorithm = RendererSettings::GLScaleAlgorithm;
+        const auto& helpers = VulkanScanoutProbe::Raster(offRenderer).WarmupArtwork;
+        if (!helpers.empty()) return 1;
+        auto artwork = offSettings;
+        artwork.VulkanFinal3DResolve = true;
+        artwork.WholeScene2D.HybridStrictAffineHighRes = true;
+        artwork.WholeScene2D.HybridStrictAffineSourceEnhancement = true;
+        artwork.WholeScene2D.HybridAffineAlpha = Alpha::NNEDI3;
+        artwork.VulkanFinalUpscaleAlgorithm = Algorithm::NNEDI3;
+        offRenderer.SetRenderSettings(artwork);
+        const auto checkHelpers = [&](std::vector<Key> expected) {
+            if (VulkanScanoutProbe::HasSpritePlanes(offRenderer) || helpers.size() != expected.size()) return false;
+            for (auto key : expected)
+                if (std::find(helpers.begin(), helpers.end(), key) == helpers.end()) return false;
+            std::vector<Vulkan::Context::PipelineWarmupJob> missing;
+            offCtx.CollectArtworkWarmupJobs(expected, missing);
+            const bool ready = missing.empty();
+            offCtx.CommitWarmupJobs(missing);
+            return ready;
+        };
+        if (!checkHelpers({Key::Padding(false,false,8), Key::Padding(false,true), Key::Mask(false,2,Alpha::NNEDI3),
+                           Key::OrdinaryOBJ(2), Key::Padding(true,false), Key::Padding(true,true),
+                           Key::Mask(true,2,Alpha::NNEDI3), Key::MapCopy(2,false)}))
+        {
+            std::fputs("Hybrid sprite/background helpers were not warmed without sprite buffers\n", stderr);
+            return 1;
+        }
+        // Changing only artwork settings must not require a new 3D raster.
+        artwork.WholeScene2D.HybridNNEDI3PremultipliedRGB = true;
+        offRenderer.SetRenderSettings(artwork);
+        if (!checkHelpers({Key::Padding(false,false,8), Key::OrdinaryOBJ(2), Key::Padding(true,false), Key::MapCopy(2,false)}))
+            return 1;
+        artwork.WholeScene2D.HybridNNEDI3PremultipliedRGB = false;
+        artwork.VulkanFinalUpscaleAlgorithm = Algorithm::CuNNy4x32;
+        artwork.WholeScene2D.HybridAffineAlpha = Alpha::Bilinear;
+        offRenderer.SetRenderSettings(artwork);
+        if (!checkHelpers({Key::Padding(false,false,6), Key::Mask(false,2,Alpha::Bilinear), Key::OrdinaryOBJ(2),
+                           Key::Padding(true,false), Key::Mask(true,2,Alpha::Bilinear)}))
+            return 1;
+        artwork.WholeScene2D.HybridAffineAlpha = Alpha::NativeMask;
+        offRenderer.SetRenderSettings(artwork);
+        if (!checkHelpers({Key::Padding(false,false,6), Key::Padding(true,false)})) return 1;
+
+        artwork.VulkanHighResolutionCapture = false;
+        artwork.WholeScene2D.FinalUpscaleRender3DNative = true;
+        artwork.VulkanFinalUpscaleAlgorithm = Algorithm::Spline36;
+        artwork.WholeScene2D.HybridStrictAffineTopTextBG = false;
+        artwork.WholeScene2D.HybridStrictAffineSourceEnhancement = false;
+        offRenderer.SetRenderSettings(artwork);
+        if (!checkHelpers({Key::Padding(false,false)})) return 1;
+        artwork.WholeScene2D.HybridStrictAffineTopTextBG = true;
+        offRenderer.SetRenderSettings(artwork);
+        if (!checkHelpers({Key::Padding(false,false), Key::Padding(true,false,3), Key::MapCopy(2,false)})) return 1;
+
+        Vulkan::Context lifecycleCtx;
+        if (!lifecycleCtx.Init()) return 1;
+        std::vector<Vulkan::Context::PipelineWarmupJob> jobs;
+        const auto ordinary = Key::OrdinaryOBJ(2);
+        const auto copy = Key::MapCopy(4,false);
+        lifecycleCtx.CollectArtworkWarmupJobs({ordinary,copy,ordinary}, jobs);
+        if (jobs.size() != 2) return 1;
+        jobs.front().Compile(lifecycleCtx);
+        const auto warmedSprite = jobs.front().Pipeline;
+        lifecycleCtx.CommitWarmupJobs(jobs); // Simulate failure of the copy job.
+        const auto recoveredCopy = lifecycleCtx.GetArtworkPipeline(copy);
+        if (!warmedSprite || lifecycleCtx.GetArtworkPipeline(ordinary).Pipeline != warmedSprite ||
+            !recoveredCopy.Pipeline || lifecycleCtx.GetArtworkPipeline(copy).Pipeline != recoveredCopy.Pipeline ||
+            lifecycleCtx.GetArtworkPipeline(Key::MapCopy(2,false)).Pipeline == recoveredCopy.Pipeline)
+            return 1;
+        lifecycleCtx.CollectCuNNyHalfWarmupJobs(false, jobs);
+        lifecycleCtx.CollectCuNNyHalfWarmupJobs(true, jobs);
+        if (!jobs.empty())
+        {
+            std::fputs("CuNNy FP16 warmup ran without opt-in\n", stderr);
+            return 1;
+        }
+        lifecycleCtx.CollectMovieWarmupJobs(
+            RendererSettings::CutsceneScalerIndex(RendererSettings::GLScaleAlgorithm::Spline36), 2, jobs);
+        if (jobs.size() != 2)
+        {
+            std::fputs("Unexpected warmup job count for Spline36 cutscene mode\n", stderr);
+            return 1;
+        }
+        for (auto& job : jobs)
+            job.Pipeline = Vulkan::CreateComputePipeline(lifecycleCtx, job.Layout, job.Module, job.Flags, nullptr);
+        lifecycleCtx.CommitWarmupJobs(jobs);
+        if (!lifecycleCtx.HasCachedCutsceneCompositePipeline() || !lifecycleCtx.HasCachedTextureRepackPipeline(true))
+        {
+            std::fputs("Warmup commit did not populate context cache\n", stderr);
+            return 1;
+        }
+        // Verify ArtCNN warmup job deduplication and Reset() cleanup.
+        lifecycleCtx.CollectArtCNNWarmupJobs(2, false, true, false, true, jobs);
+        lifecycleCtx.CollectArtCNNWarmupJobs(2, false, true, false, true, jobs);
+        if (jobs.size() != 11)
+        {
+            std::fputs("Unexpected deduplicated ArtCNN warmup job count for 2x\n", stderr);
+            return 1;
+        }
+        for (auto& job : jobs)
+            job.Pipeline = Vulkan::CreateComputePipeline(lifecycleCtx, job.Layout, job.Module, job.Flags, nullptr);
+        lifecycleCtx.CommitWarmupJobs(jobs);
+        if (!lifecycleCtx.HasCachedArtCNNPipeline(0, 2, false, true, false, true) ||
+            !lifecycleCtx.HasCachedArtCNNPipeline(10, 2, false, true, false, true))
+        {
+            std::fputs("ArtCNN warmup commit did not populate context cache\n", stderr);
+            return 1;
+        }
+        lifecycleCtx.Reset();
+        if (lifecycleCtx.HasCachedCutsceneCompositePipeline() ||
+            lifecycleCtx.HasCachedTextureRepackPipeline(true) ||
+            lifecycleCtx.HasCachedArtCNNPipeline(0, 2, false, true, false, true))
+        {
+            std::fputs("Context::Reset did not clear cached movie and ArtCNN pipelines\n", stderr);
+            return 1;
+        }
+        // A device restart can change precision. Simulate one rejected warmup
+        // pipeline and require only that pass to recover on first use.
+        lifecycleCtx.RequestCNNHalf = true;
+        if (!lifecycleCtx.Init()) return 1;
+        lifecycleCtx.CollectArtworkWarmupJobs({ordinary,copy}, jobs);
+        if (jobs.size() != 2) return 1;
+        for (auto& job : jobs) job.Compile(lifecycleCtx);
+        lifecycleCtx.CommitWarmupJobs(jobs);
+        lifecycleCtx.CollectArtCNNWarmupJobs(2, false, true, false, true, jobs);
+        VkPipeline warmed = VK_NULL_HANDLE;
+        for (auto& job : jobs)
+        {
+            if (job.ArtCNNKey.Pass == 1) continue;
+            job.Pipeline = Vulkan::CreateComputePipeline(lifecycleCtx, job.Layout, job.Module, job.Flags, nullptr);
+            if (job.ArtCNNKey.Pass == 0) warmed = job.Pipeline;
+        }
+        lifecycleCtx.CommitWarmupJobs(jobs);
+        if (!warmed || lifecycleCtx.GetArtCNNPipeline(0, 2, false, true, false, true) != warmed ||
+            lifecycleCtx.HasCachedArtCNNPipeline(1, 2, false, true, false, true))
+        {
+            std::fputs("ArtCNN failed warmup affected other passes or survived device reset\n", stderr);
+            return 1;
+        }
+        const auto recovered = lifecycleCtx.GetArtCNNPipeline(1, 2, false, true, false, true);
+        if (!recovered || lifecycleCtx.GetArtCNNPipeline(1, 2, false, true, false, true) != recovered)
+        {
+            std::fputs("ArtCNN failed warmup pass was not recovered and cached\n", stderr);
+            return 1;
+        }
+        if (lifecycleCtx.GetCutsceneCompositePipeline() == VK_NULL_HANDLE ||
+            lifecycleCtx.GetTextureRepackPipeline(true) == VK_NULL_HANDLE ||
+            lifecycleCtx.GetArtCNNPipeline(0, 2, true, false, false, false) == VK_NULL_HANDLE)
+        {
+            std::fputs("Lazy movie or ArtCNN pipeline creation failed after Context::Reset\n", stderr);
+            return 1;
+        }
+        // Both layout variants must be deduplicated and cached independently.
+        for (bool nativeLayer : {false, true})
+        {
+            lifecycleCtx.CollectCuNNyHalfWarmupJobs(nativeLayer, jobs);
+            lifecycleCtx.CollectCuNNyHalfWarmupJobs(nativeLayer, jobs);
+        }
+        if (jobs.size() != (lifecycleCtx.SupportsCNNHalf() ? 12u : 0u))
+        {
+            std::fputs("Unexpected CuNNy screen/layer warmup count\n", stderr);
+            return 1;
+        }
+        if (lifecycleCtx.SupportsCNNHalf())
+        {
+            VkPipeline warmedHalf[2][6]{};
+            for (auto& job : jobs)
+            {
+                if (job.Target != Vulkan::Context::PipelineWarmupJob::Kind::CuNNyHalf ||
+                    job.Key0 >= 2 || job.Key1 >= 6) return 1;
+                // Simulate failure of the layer input pass only.
+                if (job.Key0 == 1 && job.Key1 == 0) continue;
+                job.Pipeline = Vulkan::CreateComputePipeline(lifecycleCtx, job.Layout, job.Module, job.Flags, nullptr);
+                warmedHalf[job.Key0][job.Key1] = job.Pipeline;
+            }
+            lifecycleCtx.CommitWarmupJobs(jobs);
+            for (bool nativeLayer : {false, true})
+            {
+                for (u32 pass = 0; pass < 6; ++pass)
+                {
+                    const auto pipeline = lifecycleCtx.GetCuNNyHalfPipeline(nativeLayer, pass);
+                    if (!pipeline || (pipeline != warmedHalf[nativeLayer][pass] && !(nativeLayer && pass == 0)) ||
+                        pipeline != lifecycleCtx.GetCuNNyHalfPipeline(nativeLayer, pass))
+                    {
+                        std::fputs("CuNNy half warmup reuse or per-pass recovery failed\n", stderr);
+                        return 1;
+                    }
+                }
+                lifecycleCtx.CollectCuNNyHalfWarmupJobs(nativeLayer, jobs);
+                if (!jobs.empty()) return 1;
+            }
+        }
+        // FP16 warms all six convolutions from the disk cache even in builds
+        // without a shader pack. The FP32 resolve still needs the pack to warm.
+        const bool packed = Vulkan::HasBuiltinComputeShader(VulkanCuNNyShaders::Pass(0, 2, 1, 1, true, false));
+        if (packed || lifecycleCtx.SupportsCNNHalf())
+        {
+            lifecycleCtx.CollectMovieWarmupJobs(
+                RendererSettings::CutsceneScalerIndex(RendererSettings::GLScaleAlgorithm::CuNNy4x32), 4, jobs);
+            VkPipeline artwork[7]{};
+            for (auto& job : jobs)
+            {
+                job.Pipeline = Vulkan::CreateComputePipeline(lifecycleCtx, job.Layout, job.Module, job.Flags, nullptr);
+                if (job.Target == Vulkan::Context::PipelineWarmupJob::Kind::CuNNyArtwork && job.Key0 < 7)
+                    artwork[job.Key0] = job.Pipeline;
+            }
+            lifecycleCtx.CommitWarmupJobs(jobs);
+            const u32 expectedPasses = packed ? 7 : 6;
+            for (u32 pass = 0; pass < expectedPasses; ++pass)
+            {
+                if (!artwork[pass] || lifecycleCtx.GetCuNNyArtworkPipeline(pass, 4) != artwork[pass] ||
+                    (pass < 6 && lifecycleCtx.GetCuNNyArtworkPipeline(pass, 2) != artwork[pass]))
+                {
+                    std::fprintf(stderr, "CuNNy warmup missed artwork pass %u (FP16 %d)\n", pass, lifecycleCtx.SupportsCNNHalf());
+                    return 1;
+                }
+            }
+        }
+        lifecycleCtx.Reset();
+        if (lifecycleCtx.GetPipelineCache() != VK_NULL_HANDLE)
+        {
+            std::fputs("Vulkan pipeline cache survived device reset\n", stderr);
+            return 1;
+        }
+        if (lifecycleCtx.GetCuNNyHalfPipeline(false, 0) || lifecycleCtx.GetCuNNyHalfPipeline(true, 0))
+        {
+            std::fputs("CuNNy FP16 pipelines survived device reset\n", stderr);
+            return 1;
+        }
+    }
     std::puts("GPU scanout: both LCDs, text/3D priority, windows, palette/tile changes, brightness, swap, direct and composed capture, wrapping, GPU VRAM display and mid-capture ARM9 access exact");
     return 0;
 }

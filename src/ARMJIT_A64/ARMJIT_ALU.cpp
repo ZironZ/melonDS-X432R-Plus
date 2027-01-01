@@ -609,17 +609,39 @@ void Compiler::A_Comp_Clz()
     assert(Num == 0);
 }
 
-void Compiler::Comp_Mul_Mla(bool S, bool mla, ARM64Reg rd, ARM64Reg rm, ARM64Reg rs, ARM64Reg rn)
+void Compiler::Comp_MulCycles(ARM64Reg multiplier, bool sign, u32 baseCycles, bool S)
 {
     if (Num == 0)
     {
         Comp_AddCycles_CI(S ? 3 : 1);
+        return;
     }
-    else
+
+    // ARM7 takes one extra cycle per significant byte after the first.
+    // Signed multiplies also terminate early on all-one upper bytes.
+    if (sign)
     {
-        CLS(W0, rs);
-        Comp_AddCycles_CI(mla ? 1 : 0, W0, ArithOption(W0, ST_LSR, 3));
+        EOR(W0, multiplier, multiplier, ArithOption(multiplier, ST_ASR, 31));
+        multiplier = W0;
     }
+    ORRI2R(W0, multiplier, 1); // Zero still takes the minimum time.
+    CLZ(W0, W0);
+    EORI2R(W0, W0, 31); // 31 - CLZ gives the highest set bit index.
+    ADD(RCycles, RCycles, W0, ArithOption(W0, ST_LSR, 3));
+    Comp_AddCycles_CI(baseCycles);
+
+    // Match the ARM7 interpreter, even if only carry is used afterwards.
+    if (S)
+    {
+        ANDI2R(RCPSR, RCPSR, ~(1u << 29));
+        CPSRDirty = true;
+    }
+}
+
+void Compiler::Comp_Mul_Mla(bool S, bool mla, ARM64Reg rd, ARM64Reg rm, ARM64Reg rs, ARM64Reg rn)
+{
+    // Thumb MUL uses the original destination as an unsigned multiplier.
+    Comp_MulCycles(Thumb ? rm : rs, !Thumb, mla ? 2 : 1, S);
 
     if (mla)
         MADD(rd, rm, rs, rn);
@@ -644,18 +666,7 @@ void Compiler::A_Comp_Mul_Long()
     bool add = CurInstr.Instr & (1 << 21);
     bool sign = CurInstr.Instr & (1 << 22);
 
-    if (Num == 0)
-    {
-        Comp_AddCycles_CI(S ? 3 : 1);
-    }
-    else
-    {
-        if (sign)
-            CLS(W0, rs);
-        else
-            CLZ(W0, rs);
-        Comp_AddCycles_CI(0, W0, ArithOption(W0, ST_LSR, 3));
-    }
+    Comp_MulCycles(rs, sign, 2, S);
 
     if (add)
     {
@@ -853,7 +864,7 @@ void Compiler::T_Comp_ALU()
     
     if ((op >= 0x2 && op <= 0x4) || op == 0x7)
         Comp_AddCycles_CI(1);
-    else
+    else if (op != 0xD) // MUL accounts for the fetch in Comp_MulCycles.
         Comp_AddCycles_C();
 
     switch (op)

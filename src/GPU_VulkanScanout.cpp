@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "GPU_VulkanScanout.h"
 #include "VulkanScanoutInput.h"
+#include "VulkanShaderPrograms.h"
 
 #include "AffineBitmapFootprint.h"
 #include "DisplayCaptureLayout.h"
@@ -23,6 +24,7 @@
 #include "AffineScanlinePresentation.h"
 #include "VulkanNativeLayerResolve.h"
 #include "VulkanNativeLayerUpscale.h"
+#include "VulkanNativeReconstruction.h"
 #include "VulkanOBJSources.h"
 #include "VulkanResolvedOBJ.h"
 #include "VulkanScanoutShader.h"
@@ -534,24 +536,7 @@ public:
         if (vkCreateDescriptorPool(device,&pool,nullptr,&Pool)!=VK_SUCCESS) return false;
         const VkDescriptorSetAllocateInfo alloc {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,nullptr,Pool,1,&SetLayout};
         if (vkAllocateDescriptorSets(device,&alloc,&Set)!=VK_SUCCESS) return false;
-        const auto shader = std::string("#version 450\n") + CaptureCrossfade::Shader + R"(
-layout(local_size_x=8,local_size_y=8) in;
-layout(std430,binding=0) readonly buffer Endpoints {uint pixels[];} pair;
-layout(std430,binding=1) writeonly buffer Output {uint pixels[];} lcd;
-layout(push_constant) uniform Params {uvec4 cuts; uvec2 weights; uint slot;} params;
-void main()
-{
-    uvec2 p = gl_GlobalInvocationID.xy;
-    uint width = 256u * params.cuts.w;
-    uint area = width * 192u * params.cuts.w;
-    uint i = p.y * width + p.x;
-    uvec3 shift = uvec3(0,8,16);
-    uvec3 a = (uvec3(pair.pixels[i]) >> shift) & 255u;
-    uvec3 b = (uvec3(pair.pixels[i+area]) >> shift) & 255u;
-    uvec3 rgb = crossfade(a, b, p, params.cuts, params.weights);
-    lcd.pixels[params.slot*area+i] = 0xff000000u | rgb.r | (rgb.g<<8u) | (rgb.b<<16u);
-}
-)";
+        const auto shader = VulkanShaders::CaptureCrossfadeBlend();
         Pipeline = Vulkan::CreateComputePipeline(Context,Layout,shader,"CaptureCrossfade");
         return Pipeline != VK_NULL_HANDLE;
     }
@@ -778,6 +763,7 @@ public:
     ~VulkanScanoutArtworkPatch()
     {
         const auto device=Context.GetDevice();
+        Vulkan::DestroyBuffer(device,Coverage);
         if (Pipeline) vkDestroyPipeline(device,Pipeline,nullptr);
         if (Layout) vkDestroyPipelineLayout(device,Layout,nullptr);
         if (Pool) vkDestroyDescriptorPool(device,Pool,nullptr);
@@ -787,64 +773,31 @@ public:
     bool Init()
     {
         const auto device=Context.GetDevice();
-        VkDescriptorSetLayoutBinding bindings[2];
-        for (u32 i=0;i<2;++i) bindings[i]={i,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
-        const VkDescriptorSetLayoutCreateInfo setInfo {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,nullptr,0,2,bindings};
+        if (!Vulkan::CreateHostBuffer(Context,Coverage,2*LocalizedArtworkCoverage::Area*sizeof(u32),
+                                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) return false;
+        VkDescriptorSetLayoutBinding bindings[3];
+        for (u32 i=0;i<3;++i) bindings[i]={i,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
+        const VkDescriptorSetLayoutCreateInfo setInfo {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,nullptr,0,3,bindings};
         if (vkCreateDescriptorSetLayout(device,&setInfo,nullptr,&SetLayout)!=VK_SUCCESS) return false;
         const VkPushConstantRange constants {VK_SHADER_STAGE_COMPUTE_BIT,0,15*sizeof(u32)};
         const VkPipelineLayoutCreateInfo layoutInfo {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,nullptr,0,1,&SetLayout,1,&constants};
         if (vkCreatePipelineLayout(device,&layoutInfo,nullptr,&Layout)!=VK_SUCCESS) return false;
-        const VkDescriptorPoolSize descriptors {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,2};
+        const VkDescriptorPoolSize descriptors {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,3};
         const VkDescriptorPoolCreateInfo poolInfo {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,nullptr,0,1,1,&descriptors};
         if (vkCreateDescriptorPool(device,&poolInfo,nullptr,&Pool)!=VK_SUCCESS) return false;
         const VkDescriptorSetAllocateInfo alloc {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,nullptr,Pool,1,&SetLayout};
         if (vkAllocateDescriptorSets(device,&alloc,&Set)!=VK_SUCCESS) return false;
-        Pipeline=Vulkan::CreateSizedComputePipeline(Context,Layout,R"glsl(#version 450
-layout(local_size_x=8,local_size_y=8) in;
-layout(std430,binding=0) readonly buffer Source { uint enhanced[]; };
-layout(std430,binding=1) buffer Target { uint lcd[]; };
-layout(push_constant) uniform Params { uvec4 rect, marker; uvec2 origin; uint scale, screen, slot, paneMask, collar; } p;
-float patchCoverage(uvec2 pos,uvec4 rect) {
-    if (any(lessThan(pos,rect.xy)) || any(greaterThanEqual(pos,rect.zw))) return 0.0;
-    uvec2 extent=uvec2(256,192)*p.scale;
-    uvec2 edge=min(pos-rect.xy,rect.zw-1u-pos);
-    // A clipped rectangle has no seam along the physical LCD border.
-    if (rect.x==0u) edge.x=rect.z-1u-pos.x;
-    if (rect.z==extent.x) edge.x=pos.x-rect.x;
-    if (rect.y==0u) edge.y=rect.w-1u-pos.y;
-    if (rect.w==extent.y) edge.y=pos.y-rect.y;
-    return smoothstep(0.0,float(p.collar*p.scale),float(min(edge.x,edge.y)));
-}
-void main() {
-    uvec2 pos = p.origin + gl_GlobalInvocationID.xy;
-    float w=max(patchCoverage(pos,p.rect),patchCoverage(pos,p.marker));
-    if (w==0.0) return;
-    uvec2 extent=uvec2(256,192)*p.scale;
-    uint dst=(p.screen*extent.y+pos.y)*extent.x+pos.x;
-    if (p.paneMask!=0u) {
-        // The subpixel sample carries enhanced ownership. The first phase of
-        // the native cell also names the original OBJ, whose old silhouette
-        // must be replaced even when the enhanced sprite has moved away.
-        uvec2 cell=(pos/p.scale)*p.scale;
-        uint anchor=(p.screen*extent.y+cell.y)*extent.x+cell.x;
-        bool enhancedOwner=(enhanced[p.paneMask+dst]&0x01000000u)!=0u;
-        bool nativeOwner=(enhanced[p.paneMask+anchor]&0x02000000u)!=0u;
-        if (!enhancedOwner && !nativeOwner) return;
-    }
-    uint color=enhanced[2u*p.slot*extent.x*extent.y+dst];
-    lcd[dst]=w==1.0 ? color : packUnorm4x8(mix(unpackUnorm4x8(lcd[dst]),unpackUnorm4x8(color),w));
-}
-)glsl","ScanoutArtworkPatch",std::array<u32,0>{});
+        Pipeline=Vulkan::CreateSizedComputePipeline(Context,Layout,VulkanShaders::ScanoutArtworkPatch(),"ScanoutArtworkPatch",std::array<u32,0>{});
         return Pipeline!=VK_NULL_HANDLE;
     }
 
     void Begin(VkCommandBuffer command,VkDescriptorBufferInfo source,VkDescriptorBufferInfo output) const
     {
-        const VkDescriptorBufferInfo buffers[]{source,output};
-        VkWriteDescriptorSet writes[2];
-        for (u32 i=0;i<2;++i) writes[i]={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,Set,i,0,1,
+        const VkDescriptorBufferInfo buffers[]{source,output,{Coverage.Handle,0,Coverage.Size}};
+        VkWriteDescriptorSet writes[3];
+        for (u32 i=0;i<3;++i) writes[i]={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,Set,i,0,1,
             VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,nullptr,buffers+i,nullptr};
-        vkUpdateDescriptorSets(Context.GetDevice(),2,writes,0,nullptr);
+        vkUpdateDescriptorSets(Context.GetDevice(),3,writes,0,nullptr);
         const VkMemoryBarrier ready {VK_STRUCTURE_TYPE_MEMORY_BARRIER,nullptr,
             VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT};
         vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -854,12 +807,22 @@ void main() {
     }
 
     void Record(VkCommandBuffer command,u32 x,u32 y,u32 right,u32 bottom,
-                std::array<u32,4> marker,u32 scale,u32 screen,u32 slot,u32 paneMask,u32 collar) const
+                std::array<u32,4> marker,u32 scale,u32 screen,u32 slot,
+                LocalizedArtworkCoverage::Padding padding,const LocalizedArtworkCoverage* coverage)
     {
+        // BeginLayerPresentation retired the previous use of both LCD slots.
+        if (coverage)
+        {
+            // Host-visible video memory can be write-combined. Do all the
+            // overlap comparisons in cached RAM, then upload sequentially.
+            Cells.resize(LocalizedArtworkCoverage::Area);
+            coverage->Rasterize(Cells.data(),padding);
+            std::memcpy(static_cast<u32*>(Coverage.Mapped)+screen*Cells.size(),Cells.data(),Cells.size()*sizeof(u32));
+        }
         const u32 left=marker[2] ? std::min(x,marker[0]) : x;
         const u32 top=marker[3] ? std::min(y,marker[1]) : y;
         const u32 parameters[]{x*scale,y*scale,right*scale,bottom*scale,
-            marker[0]*scale,marker[1]*scale,marker[2]*scale,marker[3]*scale,left*scale,top*scale,scale,screen,slot,paneMask,collar};
+            marker[0]*scale,marker[1]*scale,marker[2]*scale,marker[3]*scale,left*scale,top*scale,scale,screen,slot,u32(padding.Collar),u32(coverage!=nullptr)};
         vkCmdPushConstants(command,Layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(parameters),parameters);
         vkCmdDispatch(command,((std::max(right,marker[2])-left)*scale+7)/8,
             ((std::max(bottom,marker[3])-top)*scale+7)/8,1);
@@ -878,6 +841,8 @@ private:
     VkDescriptorSetLayout SetLayout=VK_NULL_HANDLE;
     VkDescriptorPool Pool=VK_NULL_HANDLE;
     VkDescriptorSet Set=VK_NULL_HANDLE;
+    Vulkan::Buffer Coverage;
+    std::vector<u32> Cells;
     VkPipelineLayout Layout=VK_NULL_HANDLE;
     VkPipeline Pipeline=VK_NULL_HANDLE;
 };
@@ -1073,7 +1038,7 @@ std::optional<VulkanRenderer3D::RasterImage> VulkanScanoutRenderer::LCDRaster()
 {
     if (!Native3DForLCD)
         if (const auto enhanced=Raster().GetScaledRasterImage()) return enhanced;
-    return Raster().GetNativePresentationRaster();
+    return Raster().GetNativePresentationRaster(/*forCapture=*/false);
 }
 
 VulkanScanoutRenderer::~VulkanScanoutRenderer()
@@ -1113,13 +1078,19 @@ bool VulkanScanoutRenderer::Init()
 
 void VulkanScanoutRenderer::Reset()
 {
+    ResetScanout(false);
+}
+
+void VulkanScanoutRenderer::ResetScanout(bool resume)
+{
     Crossfade.Reset();
     CrossfadeRowsValid = true;
     vkDeviceWaitIdle(Context.GetDevice());
     Require(Pass->Wait() && (!Presentation || Presentation->Wait()), "Vulkan scanout reset wait failed");
     Raster().Reset();
     if (Movies) Movies->Reset();
-    if (Wide) Wide->Reset();
+    if (Wide) Wide->Reset(resume && FrameRowsSubmitted ?
+        VulkanWideScene::ResetMode::Resume : VulkanWideScene::ResetMode::Clear);
     if (ArtworkCache) ArtworkCache->Reset();
     for (auto& key:SpritePlaneKeys) key.clear();
     ConnectedArtwork={};
@@ -1148,12 +1119,15 @@ void VulkanScanoutRenderer::Reset()
     HistoryBGBytes = 0;
     DirtyChunks = {};
     BatchWrites = {};
+    RemapReadbacks = {};
+    StagedCapture = {};
     FirstValidCaptureLine = {};
     BankInputs.clear();
     VisualFeedback.clear();
     TrackCaptureWrites = {};
     PendingCaptureBlocks = 0;
     Ready = {};
+    FrameRowsSubmitted = false;
     RetainedLCDRows = {};
     ArtworkRows = {};
     ArtworkFootprints = {};
@@ -1201,6 +1175,7 @@ void VulkanScanoutRenderer::Reset()
     OpaqueMovieRows = {};
     ObjectCount = 0;
     CaptureDownloads = LCDDownloads = 0;
+    CaptureStages = CaptureStageHits = 0;
     CleanLegacyRows = {};
     CleanLegacyFrames = 0;
     NativeStackForegroundRows = false;
@@ -1212,6 +1187,7 @@ void VulkanScanoutRenderer::Stop() { VBlank(); }
 
 void VulkanScanoutRenderer::SetRenderSettings(RendererSettings& settings)
 {
+    Context.GPUProfiling = settings.VulkanGPUProfiling;
     Crossfade.Reset();
     VkPhysicalDeviceProperties properties {};
     vkGetPhysicalDeviceProperties(Context.GetPhysicalDevice(), &properties);
@@ -1228,11 +1204,13 @@ void VulkanScanoutRenderer::SetRenderSettings(RendererSettings& settings)
     };
     u32 scale = std::clamp(settings.ScaleFactor, 1, maximum);
     while (scale>1 && !fits(scale,false,false,false)) --scale;
-    const bool nativeFiltered = scale==1 && settings.TextureFilter.Anisotropy>1;
+    const bool nativeFiltered = scale==1 && settings.TextureFilter.Filtered();
     const bool retain = ((settings.VulkanHighResolutionCapture && scale>1) || nativeFiltered) && fits(scale,true,false,false);
     const bool diagnostic=settings.WholeScene2D.DebugTint && settings.VulkanFinalNativeUpscale &&
         settings.VulkanFinal3DResolve && !settings.VulkanOrdinaryLayerReconstruction;
-    const bool enhanced = scale>1 || retain || (diagnostic && fits(scale,false,false,false));
+    const float ssaoStrength = settings.EffectiveSSAOStrength();
+    const bool ssao = ssaoStrength > 0.0f;
+    const bool enhanced = scale>1 || retain || ((diagnostic || ssao) && fits(scale,false,false,false));
     const bool highRes = settings.VulkanFinal3DResolve && settings.VulkanFinalNativeUpscale &&
         !settings.VulkanOrdinaryLayerReconstruction &&
         settings.VulkanSceneMode == RendererSettings::WholeScene2DScaleMode::HighResCompositor &&
@@ -1255,7 +1233,7 @@ void VulkanScanoutRenderer::SetRenderSettings(RendererSettings& settings)
         (!settings.VulkanFinal3DResolve || (!settings.VulkanOrdinaryLayerReconstruction &&
             scale > 1 && (settings.VulkanSceneMode == RendererSettings::WholeScene2DScaleMode::FinalNativeUpscale || wantsHybrid || nativeStack)));
     const bool native3D=useFinal && !nativeStack && settings.WholeScene2D.FinalUpscaleRender3DNative;
-    const bool separateLCD=native3D && retain;
+    const bool separateLCD=(native3D || ssao) && retain;
     // A running batch can still hold a descriptor for a raster replaced by settings.
     Flush();
     PublishPendingCaptures();
@@ -1263,7 +1241,7 @@ void VulkanScanoutRenderer::SetRenderSettings(RendererSettings& settings)
     if (WideMelon::Enabled())
     {
         if (!Wide) Wide=std::make_unique<VulkanWideScene>(GPU,Context);
-        else Wide->Reset(true);
+        else Wide->Reset(VulkanWideScene::ResetMode::Reconfigure);
     }
     else Wide.reset();
     WidePrepared=false;
@@ -1309,7 +1287,11 @@ void VulkanScanoutRenderer::SetRenderSettings(RendererSettings& settings)
     // Keep the capture allocation stable when the presentation option changes.
     const u32 maskedEdgeOffset=foreground && (scale==2 || scale==4) && fits(scale,retain,true,true) ?
         (displayWords+CaptureBase)*samples : 0;
-    const auto program=artworkPipeline ? VulkanScanoutProgram::CachedArtwork :
+    // Fractional text requires an eligible cached text layer. Preserve the
+    // full program whenever the producer is enabled, including identity poses.
+    const auto artworkProgram = settings.WholeScene2D.HybridStrictAffineTopTextBG
+        ? VulkanScanoutProgram::CachedArtwork : VulkanScanoutProgram::CachedArtworkNoText;
+    const auto program=artworkPipeline ? artworkProgram :
         FilterOBJ ? VulkanScanoutProgram::Spline36 : VulkanScanoutProgram::Enhanced;
     const bool rebuild = scale != Scale || retain != RetainEnhancedCapture || enhanced != bool(Presentation) ||
         foreground != ForegroundProducts || maskedEdgeOffset != MaskedEdgeOffset;
@@ -1332,6 +1314,7 @@ void VulkanScanoutRenderer::SetRenderSettings(RendererSettings& settings)
         CopiedCaptures.Reset();
         EnhancedChunks = {};
         Ready = {};
+        FrameRowsSubmitted = false;
         FinalReady = {};
         Scale = 1;
         PresentationProgram=VulkanScanoutProgram::Native;
@@ -1344,8 +1327,8 @@ void VulkanScanoutRenderer::SetRenderSettings(RendererSettings& settings)
             const size_t bytes=((capture ? EnhancedWords : CaptureBase)+(products ? CaptureBase : 0)+
                 (maskOffset ? 2*Area : 0))*samples*sizeof(u32);
             const size_t inputBytes=sizeof(Inputs)+(capture ? 2*Area*samples*sizeof(u32) : 0);
-            const bool separate=native3D && capture;
-            const bool supersampled=selected==VulkanScanoutProgram::CachedArtwork && supersample;
+            const bool separate=(native3D || ssao) && capture;
+            const bool supersampled=IsCachedScanout(selected) && supersample;
             auto presentation = std::make_unique<VulkanScanoutPass>(*ScanoutPipelines);
             if (!presentation->Init({selected,separate,supersampled}, inputBytes, bytes))
                 return false;
@@ -1383,7 +1366,7 @@ void VulkanScanoutRenderer::SetRenderSettings(RendererSettings& settings)
     }
     HybridRequested = useHybrid && Scale>1 && (!conservative || ForegroundProducts);
     RetainBitmapLCD = HybridRequested && conservative && !diagnostic && RetainEnhancedCapture && settings.WholeScene2D.CaptureBacked;
-    ReconstructAffineArtwork = HybridRequested && artworkPipeline && PresentationProgram==VulkanScanoutProgram::CachedArtwork;
+    ReconstructAffineArtwork = HybridRequested && artworkPipeline && PresentationProgram==artworkProgram;
     MaskedEdgesRequested=MaskedEdgeOffset && ReconstructAffineArtwork &&
         settings.WholeScene2D.HybridStrictAffineMaskedOBJMLAA && !settings.WholeScene2D.HybridNNEDI3PremultipliedRGB;
     ReconstructTextArtwork = ReconstructAffineArtwork && settings.WholeScene2D.HybridStrictAffineTopTextBG;
@@ -1391,6 +1374,11 @@ void VulkanScanoutRenderer::SetRenderSettings(RendererSettings& settings)
     ReconstructAffineCoverage = ReconstructAffineArtwork &&
         settings.WholeScene2D.HybridAffineAlpha != RendererSettings::AffineAlphaReconstruction::NativeMask;
     ReconstructOpaqueArtwork = ReconstructAffineCoverage && settings.WholeScene2D.HybridStrictAffineOpaqueAssemblies;
+    if (Context.GPUProfiling && HybridRequested)
+        Platform::Log(Platform::LogLevel::Info,
+            "Vulkan Hybrid settings: filter=%u program=%u affine=%d tiles=%d join=%d opaque=%d coverage=%d\n",
+            unsigned(settings.VulkanFinalUpscaleAlgorithm),unsigned(PresentationProgram),ReconstructAffineArtwork,
+            ReconstructTextArtwork,ReconstructConnectedArtwork,ReconstructOpaqueArtwork,ReconstructAffineCoverage);
     if (!ReconstructConnectedArtwork && !ReconstructOpaqueArtwork) ConnectedArtwork={};
     ArtworkSettings artwork;
     const auto algorithm=settings.VulkanFinalUpscaleAlgorithm;
@@ -1424,6 +1412,12 @@ void VulkanScanoutRenderer::SetRenderSettings(RendererSettings& settings)
             BackgroundCache=std::make_unique<VulkanBitmapSources>(Context,[this]{return Presentation->Wait();},
                 artwork.Scale,artwork.Mask,artwork.Algorithm,true,artwork.Alpha,artwork.NativeRGB);
     }
+    if (Context.GPUProfiling)
+        Platform::Log(Platform::LogLevel::Info,
+            "Vulkan scanout scale=%u program=%u filter=%u hybrid=%d affine=%d text=%d coverage=%d sprites=%d backgrounds=%d\n",
+            unsigned(Scale), unsigned(PresentationProgram), unsigned(algorithm), HybridRequested,
+            ReconstructAffineArtwork, ReconstructTextArtwork, ReconstructAffineCoverage,
+            bool(ArtworkCache), bool(BackgroundCache));
     NativeStackRequested = nativeStack && layerBindings>=6 && Scale>1;
     NativeStackForegroundRequested = nativeForeground && NativeStackRequested;
     NativeStackGuard = settings.WholeScene2D.SourceBoundaryGuard;
@@ -1489,7 +1483,7 @@ void VulkanScanoutRenderer::SetRenderSettings(RendererSettings& settings)
     }
     // Avoid linking the patch shader when the first affine icon appears.
     if (ReconstructAffineCoverage && !MaskedEdgesRequested && !PresentationSupersample)
-        EnsureSpritePatch();
+        EnsureArtworkPatch();
     auto& raster = Raster();
     const int cutscene = settings.VulkanFinalNativeUpscale && Scale > 1 &&
         settings.VulkanSceneMode == RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale
@@ -1506,12 +1500,48 @@ void VulkanScanoutRenderer::SetRenderSettings(RendererSettings& settings)
     }
     if (Movies && Movies->Detector.Configure(settings.CutsceneTextures)) Movies->Reset();
     raster.MovieScaler = settings.CutsceneTextures ? cutscene : 0;
+    raster.WarmupCutsceneMode = cutscene;
+    raster.WarmupCuNNyScreen = Context.SupportsCNNHalf() && FinalRequested && RendererSettings::IsGLCuNNyAlgorithm(FinalAlgorithm);
+    raster.WarmupCuNNyLayers = (raster.WarmupCuNNyScreen && (HybridRequested || NativeStackRequested)) ||
+        (Context.SupportsCNNHalf() && (OrdinaryLayersRequested || BitmapStackRequested) &&
+         RendererSettings::IsGLCuNNyAlgorithm(OrdinaryAlgorithm));
+    raster.WarmupFinalArtCNN = FinalRequested && RendererSettings::IsGLArtCNNAlgorithm(FinalAlgorithm)
+        ? (FinalAlgorithm == RendererSettings::GLScaleAlgorithm::ArtCNNDN ? 1 : 0) : -1;
+    raster.WarmupArtworkArtCNN = ArtworkConfig.Scale > 1 && RendererSettings::IsGLArtCNNAlgorithm(ArtworkConfig.Algorithm)
+        ? (ArtworkConfig.Algorithm == RendererSettings::GLScaleAlgorithm::ArtCNNDN ? 1 : 0) : -1;
+    raster.WarmupArtworkScale = ArtworkConfig.Scale;
+    auto& helpers = raster.WarmupArtwork;
+    helpers.clear();
+    if (artwork.Scale && !SourceDiagnostic)
+    {
+        using Key = Vulkan::ArtworkPipelineKey;
+        const auto addSource = [&](bool background) {
+            // Text maps request model RGB even when affine RGB stays native.
+            const u32 radius = !background && artwork.NativeRGB ? 1 : CachedArtworkPaddingRadius(artwork.Algorithm, background);
+            helpers.push_back(Key::Padding(background, false, radius));
+            if (!artwork.Mask || artwork.Premultiplied) return;
+            const auto mask = Key::Mask(background, artwork.Scale, artwork.Alpha);
+            if (mask.UsesReconstructedMask()) helpers.push_back(Key::Padding(background, true));
+            helpers.push_back(mask);
+        };
+        // Ordinary planes can be used independently of the sprite atlas.
+        const bool planes = artwork.Mask && !artwork.NativeRGB;
+        if (ArtworkCache || planes) addSource(false);
+        if (planes) helpers.push_back(Key::OrdinaryOBJ(artwork.Scale));
+        if (BackgroundCache && (!artwork.NativeRGB || ReconstructTextArtwork))
+        {
+            addSource(true);
+            // CuNNy uses patch copies. Other models reconstruct the full map.
+            if (artwork.NativeRGB || artwork.Algorithm != RendererSettings::GLScaleAlgorithm::CuNNy4x32)
+                helpers.push_back(Key::MapCopy(artwork.Scale, false));
+        }
+    }
     raster.SetForceDSAntiAliasing(settings.MSAA);
     raster.SetDeferredTextureScaling(settings.TextureScaling.Deferred);
     Native3DForLCD=native3D;
-    ResolveRequested = useFinal && settings.VulkanFinal3DResolve && (!native3D || HybridRequested) &&
+    ResolveRequested = useFinal && settings.VulkanFinal3DResolve && (!native3D || HybridRequested || ssao) &&
         Scale > 1 && (!nativeStack || NativeStackExact);
-    ResolvePostprocessCapture = ResolveRequested &&
+    ResolvePostprocessCapture = ResolveRequested && !native3D &&
         settings.VulkanSceneMode==RendererSettings::WholeScene2DScaleMode::FinalNativeUpscale;
     ResolvedCaptureRows = {};
     SharpenCoverage = settings.WholeScene2D.FinalUpscale3DSharpenSplitCoverage;
@@ -1525,7 +1555,7 @@ void VulkanScanoutRenderer::SetRenderSettings(RendererSettings& settings)
     raster.SetRenderSettings(native3D && !RetainEnhancedCapture ? 1 : Scale, RetainEnhancedCapture,
         settings.TextureScaling.Enabled, settings.TextureScaling.Algorithm, settings.TextureScaling.Alpha,
         settings.TextureFilter.Smart2DFiltering, settings.TextureFilter.SpriteUVInset, settings.TextureFilter,
-        settings.TextureScaling, settings.HiresCoordinates, settings.HighPrecisionTextureCoordinates);
+        settings.TextureScaling, settings.HiresCoordinates, settings.HighPrecisionTextureCoordinates, ssaoStrength, native3D);
 }
 
 void VulkanScanoutRenderer::SnapshotRegion(unsigned id, void* destination, const void* source, size_t bytes, u64 revision)
@@ -1678,13 +1708,13 @@ u32 VulkanScanoutRenderer::SnapshotBackgrounds(bool main, bool sub)
             auto& previous = Batch->Rows[Last].Engines[id];
             const bool consecutive = First == Last ||
                 Batch->Rows[Last - 1].Engines[id].BGBase != liveBase;
-            if (consecutive && Scale == 4 && ArtworkConfig.Scale == 4 &&
+            if (consecutive && TextBGHistory::Fits(margin) &&
                 previous.BGBase == liveBase && previous.Mode == 1 &&
                 previous.Output == ComposeLayers && !Batch->Rows[Last].CaptureWidth &&
                 HistoryBGBytes + bytes <= sizeof(Batch->HistoryBG) &&
-                RendererSettings::IsGLArtCNNAlgorithm(ArtworkConfig.Algorithm) &&
                 std::any_of(std::begin(previous.BG), std::end(previous.BG), [](const BGRow& bg) {
-                    return bg.Type <= Text8 && bg.Size == (256u | (256u << 16)) &&
+                    return bg.Type <= Text8 && bg.Size == (TextBGHistory::Size | (TextBGHistory::Size << 16)) &&
+                        TextBGHistory::Contains((bg.Y >> 8) & (TextBGHistory::Size - 1)) &&
                         bg.Artwork != VulkanBitmapSources::NoSource;
                 }))
             {
@@ -1809,9 +1839,7 @@ VulkanScanoutRenderer::BackgroundArtwork VulkanScanoutRenderer::LatchBackgroundA
     // The bitmap sprite stack also replaces the whole LCD. Reconstruct
     // the tile colours under its material, retaining native target masks.
     if (spriteOverTiles || (row.StackOptions&HybridBitmapStack)) foregroundText=textMask;
-    using Algorithm=RendererSettings::GLScaleAlgorithm;
-    if ((FinalAlgorithm==Algorithm::Spline36 || FinalAlgorithm==Algorithm::NNEDI3 ||
-         FinalAlgorithm==Algorithm::CuNNy4x32) &&
+    if (PatchFilterEligible() &&
         ReconstructTextArtwork && ReconstructAffineCoverage && !PresentationSupersample &&
         !SourceDiagnostic && !MaskedEdgesRequested &&
         !ArtworkConfig.NativeRGB &&
@@ -1828,14 +1856,24 @@ VulkanScanoutRenderer::BackgroundArtwork VulkanScanoutRenderer::LatchBackgroundA
         else if (simpleTileObjects && !ArtworkConfig.Premultiplied && !(row.Blend&0xc0u) &&
             top<4 && row.BG[top].Type==Affine && !(row.Control[top]&0x2040u))
         {
-            // The transformed layer may overlap the text anywhere. Resolve
-            // text over constant backdrop in its own cached product, then
-            // compose the affine layer in front using its original coverage.
-            underlay=FindAffineTextUnderlay(enabled,textMask,priorities,top);
-            affineOverText=underlay<4;
+            u32 objPriorities=0;
+            if (row.Layers&16u)
+                for (u32 i=0;i<sprites.Count;++i)
+                    objPriorities|=1u<<(sprites.Objects[i].Flags&3u);
+            const auto stack=PlanAffineTextStack(enabled,textMask,priorities,top,objPriorities);
+            underlay=stack.Opaque;
+            foregroundText|=stack.Layers;
+            affineOverText=stack.Layers!=0;
         }
     }
 
+    if (TraceRotation() && line==96)
+        Platform::Log(Platform::LogLevel::Info,
+            "Vulkan Hybrid BG frame=%u engine=%u y=%u layers=%x priorities=%x text=%x affine=%x transformed=%d "
+            "top=%u underlay=%u foreground=%x blend=%x tiles=%d filterOK=%d nativeRGB=%d premul=%d\n",
+            RotationTraceFrame,engine,line,unsigned(row.Layers),priorities,textMask,affineTiles,transformed,
+            top,underlay,foregroundText,unsigned(row.Blend),ReconstructTextArtwork,PatchFilterEligible(),
+            ArtworkConfig.NativeRGB,ArtworkConfig.Premultiplied);
     // Filter a backmost affine tilemap against its actual backdrop. This
     // also covers alpha mode with no first target. The native layer still
     // owns coverage and effects, even when the filtered RGB is opaque.
@@ -1903,8 +1941,16 @@ VulkanScanoutRenderer::BackgroundArtwork VulkanScanoutRenderer::LatchBackgroundA
 
     // The underlay is optional. A full cache must not make it displace the
     // affine product that is already required for correct geometry.
-    std::array<u32,4> order=affineOverText ? std::array<u32,4>{top,underlay,4,4} :
-        std::array<u32,4>{0,1,2,3};
+    std::array<u32,4> order {0,1,2,3};
+    if (affineOverText)
+    {
+        // Cache the required transform first. Failure to cache any optional
+        // text plane leaves its native colour and ordering intact.
+        order={top,4,4,4};
+        u32 next=1;
+        for (u32 bg=0;bg<4;++bg)
+            if (foregroundText&(1u<<bg)) order[next++]=bg;
+    }
     if (!affineOverText && (foregroundText&~(1u<<top)))
     {
         // Additional UI products cannot take the cache space that the
@@ -1950,7 +1996,7 @@ VulkanScanoutRenderer::BackgroundArtwork VulkanScanoutRenderer::LatchBackgroundA
     BackgroundCache->ObservePalette(engine,artworkPalette.data());
     for (const u32 bg:order)
     {
-        if (bg>=4 || (affineOverText && bg==underlay && sources[top]==none && !(hiddenLayers&(1u<<top)))) break;
+        if (bg>=4 || (affineOverText && bg!=top && sources[top]==none && !(hiddenLayers&(1u<<top)))) break;
         const auto& source=row.BG[bg];
         const bool text=source.Type<=Text8;
         if (!(row.Layers&(1u<<bg)) || (row.Control[bg]&64u) || source.Type>=Raster3D ||
@@ -1995,7 +2041,7 @@ VulkanScanoutRenderer::BackgroundArtwork VulkanScanoutRenderer::LatchBackgroundA
     u32 reconstructed=0;
     for (const u32 bg:order)
     {
-        if (bg>=4 || (affineOverText && bg==underlay && row.BG[top].Artwork==none)) break;
+        if (bg>=4 || (affineOverText && bg!=top && row.BG[top].Artwork==none)) break;
         if (sources[bg]==none) continue;
         auto& source=row.BG[bg];
         const bool text=source.Type<=Text8;
@@ -2017,6 +2063,10 @@ VulkanScanoutRenderer::BackgroundArtwork VulkanScanoutRenderer::LatchBackgroundA
     }
     if (resolvedTextCoverage && (reconstructed&enabled)==enabled)
         row.StackOptions|=resolvedTextCoverage<<FractionalBackgroundShift;
+    if (TraceRotation() && line==96)
+        Platform::Log(Platform::LogLevel::Info,
+            "Vulkan Hybrid products frame=%u engine=%u y=%u cached=%x orderedText=%d opaque=%u\n",
+            RotationTraceFrame,engine,line,reconstructed,affineOverText,underlay);
     if (reconstructed) RecordArtworkFootprint(engine,line,sources);
     return {reconstructed,blendedText<4 && row.BG[blendedText].Artwork!=none};
 }
@@ -2039,20 +2089,17 @@ VulkanScanoutRenderer::LCDRect VulkanScanoutRenderer::LCDRect::Expand(int radius
             std::min(256,Right+radius),std::min(192,Bottom+radius)};
 }
 
-bool VulkanScanoutRenderer::LCDRect::Intersects(const LCDRect& other) const
+bool VulkanScanoutRenderer::PatchFilterEligible() const
 {
-    return !Empty() && !other.Empty() && Left<other.Right && other.Left<Right &&
-        Top<other.Bottom && other.Top<Bottom;
+    // Use the same filter set as source reconstruction. The row and region
+    // checks still decide whether a local replacement is safe.
+    return VulkanNativeReconstruction::SupportsArtwork(FinalAlgorithm);
 }
 
 void VulkanScanoutRenderer::RecordArtworkFootprint(u32 engine,u32 line,const std::array<u32,4>& sources)
 {
     if (!FinalRequested || MaskedEdgesRequested || SourceDiagnostic || PresentationSupersample) return;
-    // The merge crosses a flat backdrop. ArtCNN can shift even uniform input
-    // color, so a geometric proof alone cannot qualify that seam.
-    using Algorithm=RendererSettings::GLScaleAlgorithm;
-    if (FinalAlgorithm!=Algorithm::Spline36 && FinalAlgorithm!=Algorithm::NNEDI3 &&
-        FinalAlgorithm!=Algorithm::CuNNy4x32) return;
+    if (!PatchFilterEligible()) return;
     const auto& lcd=Batch->Rows[line];
     const auto& row=lcd.Engines[engine];
     // Start with one clamped tiled affine layer and ordinary opaque
@@ -2086,7 +2133,7 @@ void VulkanScanoutRenderer::RecordArtworkFootprint(u32 engine,u32 line,const std
             int first=0,end=256;
             AffineTileBounds::Clip(source.X,source.DX,bounds->Left-dx,bounds->Right+dx,first,end);
             AffineTileBounds::Clip(source.Y,source.DY,bounds->Top-dy,bounds->Bottom+dy,first,end);
-            footprint.Transformed.Include(first,end,line);
+            footprint.Transformed.Include(bg,first,end,line);
         }
         else
         {
@@ -2096,6 +2143,8 @@ void VulkanScanoutRenderer::RecordArtworkFootprint(u32 engine,u32 line,const std
             const int x=(source.X>>8)&(width-1);
             footprint.Ordinary.Include(bounds->Left-x,bounds->Right-x,line);
             footprint.Ordinary.Include(bounds->Left-x+width,bounds->Right-x+width,line);
+            if (source.Artwork==VulkanBitmapSources::NoSource || !ArtworkConfig.Mask || ArtworkConfig.Premultiplied)
+                footprint.NeedsCompletedBase=true;
         }
     }
     if (!affine) return;
@@ -2110,6 +2159,7 @@ void VulkanScanoutRenderer::RecordArtworkFootprint(u32 engine,u32 line,const std
             if (sprite.Left>=256) continue;
             if (sprite.Format>=2 || (sprite.Flags&0xff00002cu)!=0x10000000u) return;
             footprint.Ordinary.Include(sprite.Left,sprite.Right,line);
+            footprint.NeedsCompletedBase=true;
         }
     }
     footprint.Backdrop=backdrop;
@@ -2171,15 +2221,51 @@ void VulkanScanoutRenderer::RecordSpriteFootprint(u32 engine,u32 line)
 
 VulkanScanoutRenderer::LCDRect VulkanScanoutRenderer::ForegroundPane::GetPatch() const
 {
-    if (Capture || IncompleteArtwork || Sprites.Empty() ||
-        (Sprites.Right-Sprites.Left)*(Sprites.Bottom-Sprites.Top)>int(Area/8))
-        return {};
-    const auto mask=(~std::bitset<256>{}>>(256-Sprites.Right+Sprites.Left))<<Sprites.Left;
+    if (Capture || IncompleteArtwork || Sprites.Empty()) return {};
+    // The compositor reads ownership bits throughout the enclosing rectangle.
+    // Even rows between disjoint groups must have produced those bits.
     for (int y=Sprites.Top;y<Sprites.Bottom;++y)
-        if ((OpaqueRows[y]&mask)!=mask) return {};
-    // No extra collar outside the source footprint. Nearby panel borders,
-    // text and other ordinary artwork belong to the completed Hybrid image.
-    return Sprites;
+        if (!ProvenRows[y]) return {};
+    if (Rejected.none()) return Sprites;
+
+    // A native underlay that removed a winning OBJ cannot serve as fallback
+    // for that OBJ. Only narrow a resolve when the base retains every winner.
+    if (ExcludesNativeOBJ) return {};
+
+    // Treat overlapping boxes as one group, including indirect overlaps.
+    // One OAM slot may be rewritten during scanout. Its union deliberately
+    // keeps all poses together. Only pay for grouping on a failed proof.
+    const auto overlaps=[](const LCDRect& a,const LCDRect& b) {
+        return a.Left<b.Right && b.Left<a.Right && a.Top<b.Bottom && b.Top<a.Bottom;
+    };
+    auto unsafe=Rejected;
+    std::array<u8,128> pending;
+    unsigned count=0;
+    for (unsigned i=0;i<Bounds.size();++i)
+        if (unsafe[i]) pending[count++]=u8(i);
+    for (unsigned next=0;next<count;++next)
+    {
+        const auto& rejected=Bounds[pending[next]];
+        for (unsigned i=0;i<Bounds.size();++i)
+            if (!unsafe[i] && overlaps(Bounds[i],rejected))
+            {
+                unsafe.set(i);
+                pending[count++]=u8(i);
+            }
+    }
+
+    LCDRect patch;
+    for (unsigned i=0;i<Bounds.size();++i)
+    {
+        const auto& box=Bounds[i];
+        if (unsafe[i] || box.Empty()) continue;
+        patch.Include(box.Left,box.Right,box.Top);
+        patch.Include(box.Left,box.Right,box.Bottom-1);
+    }
+    // A single resolve cannot exclude a rejected island between safe groups.
+    for (unsigned i=0;i<count;++i)
+        if (overlaps(patch,Bounds[pending[i]])) return {};
+    return patch;
 }
 
 void VulkanScanoutRenderer::RecordForegroundPane(u32 line)
@@ -2188,7 +2274,8 @@ void VulkanScanoutRenderer::RecordForegroundPane(u32 line)
     auto& row=lcd.Engines[0];
     const auto& sprites=Prefetch[0];
     const auto& extents=sprites.AffineArtwork;
-    if (extents.Left>=extents.Right || extents.Right-extents.Left>128) return;
+    auto& footprint=ForegroundPanes[lcd.MainLCD];
+    if (extents.Left>=extents.Right || footprint.Capture || footprint.IncompleteArtwork) return;
     if (row.BG[0].Type!=Raster3D || (row.Layers&17u)!=17u || (row.Display&0xe000u) ||
         row.OBJMosaic || ((row.Blend&0xc0u) && (row.Blend&63u)) ||
         sprites.Line!=line || sprites.Control!=GPU.GPU2D_A.DispCnt) return;
@@ -2210,26 +2297,18 @@ void VulkanScanoutRenderer::RecordForegroundPane(u32 line)
     })) return;
     row.StackOptions|=ForegroundPaneMask;
 
-    auto& footprint=ForegroundPanes[lcd.MainLCD];
-    const auto& b=row.BG[pane];
-    const TiledBGSourceLayout layout {b.Size&65535u,b.Size>>16,b.Type,b.PaletteBase,b.Tile,b.Map,false};
-    const u32 y=u32(b.Y>>8)&(layout.Height-1);
-    const auto* bytes=GPU.VRAMFlat_ABG;
-    auto& opaque=footprint.OpaqueRows[line];
-    for (int x=extents.Left;x<extents.Right;++x)
-    {
-        const u32 sx=(u32(b.X>>8)+x)&(layout.Width-1);
-        const u32 map=layout.MapAddress(sx,y)&0x7ffffu;
-        const u32 address=layout.PixelAddress(u32(bytes[map])|(u32(bytes[map+1])<<8),sx,y);
-        opaque.set(x,layout.Type==Text4 ?
-            ((bytes[(address>>1)&0x7ffffu]>>((address&1u)*4u))&15u)!=0 :
-            bytes[address&0x7ffffu]!=0);
-    }
+    footprint.ProvenRows.set(line);
+    footprint.ExcludesNativeOBJ |= (row.StackOptions&LiveAffineOBJ)!=0;
     if (std::none_of(sprites.Objects.begin(),end,[priority](const ScanoutOBJ& sprite) {
         return IsAffineArtwork(sprite) && (sprite.Flags&3u)<=priority;
     })) return;
     row.StackOptions|=AffineArtworkCoverage;
     LatchSpriteArtwork(0,line);
+    // Group by the actual sampling footprints on this scanline. A gap
+    // between sprites needs no opaque underlay, even if it contains 3D.
+    struct Span { int Left, Right; unsigned Slot; };
+    std::array<Span,128> spans;
+    unsigned count=0;
     for (u32 n=0;n<row.OBJCount;++n)
     {
         const auto& sprite=Batch->Objects[row.OBJBase+n];
@@ -2242,8 +2321,40 @@ void VulkanScanoutRenderer::RecordForegroundPane(u32 line)
             return;
         }
         const auto [first,last]=AffineArtworkSpan(sprite,occupied);
-        footprint.Sprites.Include(first,last,line);
+        const int left=std::max(first,0), right=std::min(last,256);
+        if (left>=right) continue;
+        const unsigned slot=(sprite.Flags>>8)&127u;
+        footprint.Bounds[slot].Include(left,right,line);
+        spans[count++]={left,right,slot};
     }
+    if (!count) return;
+    std::sort(spans.begin(),spans.begin()+count,[](Span a,Span b) { return a.Left<b.Left; });
+    const auto& b=row.BG[pane];
+    const TiledBGSourceLayout layout {b.Size&65535u,b.Size>>16,b.Type,b.PaletteBase,b.Tile,b.Map,false};
+    const u32 y=u32(b.Y>>8)&(layout.Height-1);
+    const auto* bytes=GPU.VRAMFlat_ABG;
+    int right=0;
+    for (unsigned i=0;i<count;++i)
+    {
+        // Overlaps inherit a failed proof at resolve time, so even if the
+        // first span stops at a hole its whole interval can be skipped.
+        for (int x=std::max(right,spans[i].Left);x<spans[i].Right;++x)
+        {
+            const u32 sx=(u32(b.X>>8)+x)&(layout.Width-1);
+            const u32 map=layout.MapAddress(sx,y)&0x7ffffu;
+            const u32 address=layout.PixelAddress(u32(bytes[map])|(u32(bytes[map+1])<<8),sx,y);
+            const bool opaque=layout.Type==Text4 ?
+                ((bytes[(address>>1)&0x7ffffu]>>((address&1u)*4u))&15u)!=0 :
+                bytes[address&0x7ffffu]!=0;
+            if (!opaque)
+            {
+                footprint.Rejected.set(spans[i].Slot);
+                break;
+            }
+        }
+        right=std::max(right,spans[i].Right);
+    }
+    footprint.Sprites.Include(spans[0].Left,right,line);
 }
 
 void VulkanScanoutRenderer::SnapshotBGPalette(unsigned engine)
@@ -2753,11 +2864,15 @@ void VulkanScanoutRenderer::DrawScanline(u32 line)
                 [](const ScanoutOBJ& obj) { return IsAffineArtwork(obj) || IsAffineMaterial(obj); });
         const bool liveAffine=affineStack && !i && e.Layers==17u && e.BG[0].Type==Raster3D &&
             !row.Scroll && row.RasterEnabled && !Native3DForLCD;
-        // Keep the ordinary and live HUD routes cheap. Only inspect masks
-        // when a window or a lone tiled affine BG can use the ordered stack.
+        // Only BG2 and BG3 can supply a transformed tile map. Check the
+        // latched sources before inspecting companions on a live 3D row.
         const bool live=!i && (e.Display&8u) && !empty3D;
-        const bool liveTile=live && (e.Layers==5u || e.Layers==9u) &&
-            e.BG[0].Type==Raster3D && !row.Scroll && row.RasterEnabled && !Native3DForLCD;
+        const auto tiledBG=[&](u32 bg) {
+            return (e.Layers&(1u<<bg)) && (e.BG[bg].Type==Affine || e.BG[bg].Type==ExtendedTile);
+        };
+        const bool liveTile=live && (e.Layers&1u) && (tiledBG(2) || tiledBG(3)) &&
+            e.BG[0].Type==Raster3D && !row.Scroll && row.RasterEnabled && !Native3DForLCD &&
+            !(e.Display&0x8000u) && (!(e.Display&0x6000u) || WindowPreservesLayers(e.WinRegs,e.Layers));
         bool orderedStack=false, orderedTile=false, affineWindow=false, windowHUD=false;
         if (ReconstructAffineArtwork && !SourceDiagnostic && (i || !GPU.CaptureEnable) &&
             (live ? liveTile : (e.Display&0xe000u)!=0) && e.Mode==1 && e.Output==ComposeLayers)
@@ -2789,12 +2904,17 @@ void VulkanScanoutRenderer::DrawScanline(u32 line)
                 for (u32 n=0;supported && n<artworkSprites.Count;++n)
                 {
                     const auto& obj=artworkSprites.Objects[n];
-                    if (obj.Flags&8u)
+                    if (live)
+                    {
+                        color=true;
+                        supported=(obj.Flags&0xff00002cu)==0x10000000u && obj.Format<2;
+                    }
+                    else if (obj.Flags&8u)
                     {
                         supported=(e.Display&0x8000u)!=0 && !(obj.Flags&4u);
                         affineWindow|=(obj.Flags&32u)!=0;
                     }
-                    else if (!live && !(e.Display&0x6000u) && ReconstructAffineCoverage &&
+                    else if (!(e.Display&0x6000u) && ReconstructAffineCoverage &&
                              !ArtworkConfig.NativeRGB && (obj.Flags&0xff00002cu)==0x10000000u &&
                              obj.Format<2 && CanFilterOBJWindow(e.Display,e.Layers&15u,e.WinRegs,e.Blend))
                     {
@@ -2813,8 +2933,9 @@ void VulkanScanoutRenderer::DrawScanline(u32 line)
             }
             // A window alone never promotes an ordinary text-only LCD.
             orderedStack=supported && !discontinuous && (tiled || (e.Layers&16u)) &&
-                SupportsAffineLayerStack(e.Layers&15u,tiled,text,live,
-                    e.Display&0x6000u,e.Display&0x8000u,color);
+                (live ? SupportsLiveAffineStack(e.Layers&15u,tiled,text,color,e.Blend) :
+                        SupportsWindowedAffineStack(e.Layers&15u,tiled,text,
+                            e.Display&0x6000u,e.Display&0x8000u,color));
             orderedTile=orderedStack && tiled;
         }
         const bool opaqueMovie = movieLine && e.MovieControl && !Wide && !SourceDiagnostic &&
@@ -2868,9 +2989,7 @@ void VulkanScanoutRenderer::DrawScanline(u32 line)
                     (std::any_of(sprites.Objects.begin(),end,IsAffineArtwork) ||
                      (affineStack && sprites.Count && !(e.StackOptions&HybridBitmapStack)));
                 auto& spriteFootprint=SpriteFootprints[screen];
-                using Algorithm=RendererSettings::GLScaleAlgorithm;
-                const bool markerFilter=FinalAlgorithm==Algorithm::Spline36 || FinalAlgorithm==Algorithm::NNEDI3 ||
-                    FinalAlgorithm==Algorithm::CuNNy4x32;
+                const bool markerFilter=PatchFilterEligible();
                 int marker=-1;
                 if (markerFilter && ReconstructAffineCoverage && !PresentationSupersample && !MaskedEdgesRequested &&
                     !SourceDiagnostic && !(e.Blend&63u) && (e.Layers&16u) &&
@@ -3025,6 +3144,29 @@ void VulkanScanoutRenderer::DrawScanline(u32 line)
                         if ((i || bg!=opaqueMain) && source.Type>Text8 && source.Artwork!=VulkanBitmapSources::NoSource)
                             e.StackOptions|=1u<<(FractionalBackgroundShift+bg);
                     }
+                    // Plain foreground text BGs over an affine/underlay plane
+                    // need fractional coverage in CachedArtwork too so letters
+                    // stay enhanced when affine geometry crosses behind them.
+                    if (useBackgroundMask && plainScene && !PresentationSupersample &&
+                        !(e.StackOptions & FractionalTextBackground))
+                    {
+                        u32 front=16, next=16;
+                        for (u32 bg=0;bg<4;++bg)
+                        {
+                            if (!(backgrounds.EligibleLayers&(1u<<bg)) ||
+                                e.BG[bg].Type>Text8 || e.BG[bg].Artwork==VulkanBitmapSources::NoSource ||
+                                (e.BG[bg].Artwork&OpaqueBackgroundUnderlay)) continue;
+                            const u32 key=((e.Control[bg]&3u)<<2)|bg;
+                            if (key<front) { next=front; front=key; }
+                            else next=std::min(next,key);
+                        }
+                        if (front<16 && !(e.StackOptions&(1u<<(FractionalBackgroundShift+(front&3u)))))
+                        {
+                            e.StackOptions|=FractionalTextBackground;
+                            if (next<16)
+                                e.StackOptions|=1u<<(FractionalBackgroundShift+(next&3u));
+                        }
+                    }
                 }
                 // Only the backmost tile layer targets the backdrop. Every
                 // ordinary OBJ sits above it and is outside the blend. Use
@@ -3061,12 +3203,37 @@ void VulkanScanoutRenderer::DrawScanline(u32 line)
                             {
                                 const int y=sprite.Y>>8, x=sprite.Left-(sprite.X>>8);
                                 if (y>=occupied->Top && y<occupied->Bottom)
-                                    spriteFootprint.Aligned.Include(x+occupied->Left,x+occupied->Right,line);
+                                    spriteFootprint.Aligned.Include(sprites.Indices[n],x+occupied->Left,x+occupied->Right,line);
                             }
                             else spriteFootprint.Unaligned=true;
                             const auto [first,last]=AffineArtworkSpan(sprite,occupied);
-                            spriteFootprint.Bounds.Include(first,last,line);
+                            spriteFootprint.Bounds.Include(sprites.Indices[n],first,last,line);
                         }
+                    }
+                }
+                // Sample each reconstructed tile independently. The shader
+                // decides order after window clipping, including OBJ and effects.
+                if (useBackgroundMask && ReconstructTextArtwork && !PresentationSupersample &&
+                    !MaskedEdgesRequested && !SourceDiagnostic && !e.OBJMosaic &&
+                    !(e.StackOptions&HybridBitmapStack) && (i || !GPU.CaptureEnable))
+                {
+                    u32 tiles=0,affine=0;
+                    for (u32 bg=0;bg<4;++bg)
+                    {
+                        const auto& source=e.BG[bg];
+                        if (!(e.Layers&(1u<<bg)) || source.Type==NoBG) continue;
+                        if (source.Type==Affine || source.Type==ExtendedTile) ++affine;
+                        if ((backgrounds.EligibleLayers&(1u<<bg)) &&
+                            (source.Type<=Text8 || source.Type==Affine || source.Type==ExtendedTile) &&
+                            !(source.Artwork&OpaqueBackgroundUnderlay) && (i || bg!=opaqueMain))
+                            tiles|=1u<<bg;
+                    }
+                    // Paired affine planes may have correlated edge footprints.
+                    // Preserve their shared-edge rule until ownership is known.
+                    if (affine<=1 && (tiles&(tiles-1u))!=0u)
+                    {
+                        e.StackOptions&=~FractionalTextBackground;
+                        e.StackOptions|=OrderedCoverage|(tiles<<FractionalBackgroundShift);
                     }
                 }
                 // The late filter reads neighbours across rows. A clipped
@@ -3325,6 +3492,13 @@ void VulkanScanoutRenderer::DrawScanline(u32 line)
                 (sprites.Line==y && sprites.Control==engine.DispCnt &&
                  std::equal(PrefetchedMainOBJMap.begin(),PrefetchedMainOBJMap.end(),GPU.VRAMMap_AOBJ));
             const bool visible3D=inputs.HasRenderedPolygons && (e.Display&8u) && (e.Layers&1u);
+            if (TraceRotation() && line==96)
+                Platform::Log(Platform::LogLevel::Info,
+                    "Vulkan Hybrid menu frame=%u lcd=%u layers=%x spriteMatch=%d visible3D=%d capture=%d "
+                    "fragment=%u cleanEligible=%d filterOK=%d cache=%d coverage=%d masked=%d supersample=%d\n",
+                    RotationTraceFrame,unsigned(row.MainLCD),unsigned(e.Layers),spritesMatch,visible3D,
+                    bool(GPU.CaptureEnable),unsigned(fragment),cleanLegacy && CanUseHybridCleanLegacyCandidate(inputs),
+                    PatchFilterEligible(),bool(ArtworkCache),ReconstructAffineCoverage,MaskedEdgesRequested,PresentationSupersample);
             if (!spritesMatch || !visible3D || CaptureBackedArtwork(engine,e,sprites)) continue;
             if (liveCapture && !(e.Display&0xe000u) && fragment==VulkanLayerFragmentation::Route::Reconstruct && !MayBlendCaptureLayers(e,&sprites))
             {
@@ -3354,11 +3528,9 @@ void VulkanScanoutRenderer::DrawScanline(u32 line)
             {
                 e.StackOptions|=CleanLegacyCandidate;
                 CleanLegacyRows[row.MainLCD].set(line);
-                using Algorithm=RendererSettings::GLScaleAlgorithm;
                 if (ReconstructAffineCoverage && !PresentationSupersample && !MaskedEdgesRequested &&
                     !SourceDiagnostic && !GPU.CaptureEnable && ArtworkCache &&
-                    (FinalAlgorithm==Algorithm::Spline36 || FinalAlgorithm==Algorithm::NNEDI3 ||
-                     FinalAlgorithm==Algorithm::CuNNy4x32))
+                    PatchFilterEligible())
                     RecordForegroundPane(line);
             }
             if (foreground)
@@ -3407,12 +3579,12 @@ u32 VulkanScanoutRenderer::PrepareOrdinarySprites(u32& dirty)
     for (u32 engine=0;engine<2;++engine)
     {
         const u32 screen=engine^Batch->Rows[0].MainLCD;
-        // A sprite patch keeps the completed filter outside its rectangle.
+        // A local patch keeps the completed filter outside its coverage.
         // Inside, ordinary sprites still need their own ordered samples.
         // Joined BG writes don't invalidate OBJ memory. A real OBJ change
         // after its first use would already have split the batch.
-        const auto& patch=demand.SpritePatch[screen];
-        if (!(ArtworkScreens()&(1u<<screen)) || !demand.ArtworkPatch[screen].Empty() ||
+        const auto& patch=demand.ArtworkPatch[screen];
+        if (!(ArtworkScreens()&(1u<<screen)) ||
             (patch.Empty() && JoinedBGEnds.any()) || !demand.MarkerPatch[screen].Empty() ||
             (demand.SuppressedArtwork&(1u<<screen)) ||
             FragmentedRows[screen].Final.any() || FragmentedRows[screen].Current.any() ||
@@ -3492,9 +3664,11 @@ static VulkanBitmapSources::TextBatch PackHistoricalTextRows(
 {
     // Count every use, including other layers, the other LCD and opaque
     // underlays. Only redirect products sampled by exactly one text row.
-    constexpr u32 block = 128 * 128 * 4 * 4;
+    // Use the smallest product alignment. A 4x block starts on every
+    // fourth 2x boundary. Neither scale can alias another product here.
+    constexpr u32 block = 128 * 128 * 2 * 2;
     constexpr u32 capacity = VulkanBGReconstruction::BudgetBytes / (block * sizeof(u32));
-    std::array<u32, capacity> uses {};
+    std::array<u16, capacity> uses {};
     for (int y = first; y <= last; ++y)
         for (auto& engine : rows[y].Engines)
             for (auto& bg : engine.BG)
@@ -3503,7 +3677,7 @@ static VulkanBitmapSources::TextBatch PackHistoricalTextRows(
                 if (index < capacity) ++uses[index];
             }
 
-    VulkanBitmapSources::TextRow single[8];
+    VulkanBitmapSources::TextRow single[TextBGHistory::Capacity];
     u32 count = 0;
     for (int y = first; y <= last; ++y)
         for (auto& engine : rows[y].Engines)
@@ -3513,11 +3687,36 @@ static VulkanBitmapSources::TextBatch PackHistoricalTextRows(
             {
                 const u32 index = bg.Artwork / block;
                 if (index < capacity && uses[index] == 1 && count < std::size(single) &&
-                    bg.Type <= Text8 && bg.Size == (256u | (256u << 16)))
-                    single[count++] = {&bg.Artwork, u32(bg.Y >> 8) & 255u};
+                    bg.Type <= Text8 && bg.Size == (TextBGHistory::Size | (TextBGHistory::Size << 16)))
+                    single[count++] = {&bg.Artwork, u32(bg.Y >> 8) & (TextBGHistory::Size - 1)};
             }
         }
     return cache.PackTextRows(single, count);
+}
+
+VkBufferCopy VulkanScanoutRenderer::PlanCaptureReadback() const
+{
+    const auto& row=Batch->Rows[First];
+    if (!row.CaptureWidth || row.Y!=0) return {};
+    const auto layout=DisplayCaptureLayout::Decode(row.CaptureControl);
+    const u32 bank=layout.Bank;
+
+    // Require a readback on remap for each of the previous two allocations.
+    // A missed prediction disables staging on the next allocation.
+    constexpr u8 previousTwo=0b110;
+    if ((RemapReadbacks[bank]&previousTwo)!=previousTwo) return {};
+
+    // Only stage one complete, contiguous capture from this submission.
+    // Leave split, wrapped and mixed dirty ranges to normal publication.
+    const u32 offset=layout.RowAddress(0);
+    const u32 bytes=layout.Blocks()*DisplayCaptureLayout::BlockBytes;
+    if (offset+bytes>BankBytes) return {};
+    std::bitset<BankBytes/256> chunks;
+    chunks.set();
+    chunks>>=(BankBytes-bytes)/256;
+    chunks<<=offset/256;
+    if (BatchWrites[bank]!=chunks || DirtyChunks[bank]!=chunks) return {};
+    return {CaptureBase*4+bank*BankBytes+offset,0,bytes};
 }
 
 void VulkanScanoutRenderer::Flush()
@@ -3586,9 +3785,12 @@ void VulkanScanoutRenderer::Flush()
     if (Presentation)
     {
         // Read packed source B and direct VRAM from the prior native batch.
-        auto scaled=Raster().GetScaledRasterImage();
-        auto native=Raster().GetNativePresentationRaster();
-        if (Native3DForLCD && PresentationSeparateLCD && native && scaled) transfers.ScanoutLCDRaster=native->View;
+        auto scaled=Raster().GetScaledRasterImage(/*forCapture=*/PresentationSeparateLCD);
+        // Without a scaled producer the presentation pass can sample the
+        // shaded native output. The guest pass below always uses raw color.
+        auto native=Raster().GetNativePresentationRaster(/*forCapture=*/PresentationSeparateLCD || Native3DForLCD);
+        if (PresentationSeparateLCD && scaled)
+            if (auto lcd = LCDRaster()) transfers.ScanoutLCDRaster = lcd->View;
         Batch->ForegroundOffset=Batch->Hybrid && ForegroundProducts ? (RetainEnhancedCapture ? EnhancedWords : CaptureBase)*Scale*Scale : 0;
         u32 dirtyPlanes=0;
         transfers.OrdinaryPlanes=PrepareOrdinarySprites(dirtyPlanes);
@@ -3684,10 +3886,16 @@ void VulkanScanoutRenderer::Flush()
     if (Batch->FinalInput && ResolveRequested)
     {
         Require(Pass->Wait(), "Vulkan scanout resolve input wait failed");
-        const auto resolveSource=Batch->Hybrid ? LCDRaster() : Raster().GetScaledRasterImage();
         const auto* rows=Batch->Rows;
         const bool resolvedCapture=ResolvePostprocessCapture &&
             std::any_of(rows+First,rows+Last+1,CanResolvePostprocessCapture);
+        // A shared resolve can feed a later LCD frame through captured VRAM.
+        // Keep this derivative unshaded whenever it can become a source.
+        const bool captureSource = resolvedCapture || std::any_of(rows+First,rows+Last+1,[](const Row& row) {
+            return (row.Engines[0].StackOptions & FilteredCaptureSource) != 0;
+        });
+        const auto resolveSource = Native3DForLCD ? Raster().GetNativePresentationRaster(captureSource) :
+            Raster().GetScaledRasterImage(captureSource);
         const bool has3D=resolvedCapture || std::any_of(rows+First,rows+Last+1,[](const Row& row) {
             const auto& engine=row.Engines[0];
             return row.RasterEnabled && (engine.Mode==1 || (engine.StackOptions&FilteredCaptureSource)) && engine.Output==ComposeLayers &&
@@ -3731,6 +3939,19 @@ void VulkanScanoutRenderer::Flush()
         auto* input=static_cast<Inputs*>(Pass->CaptureInputs());
         if (PrepareWindowedAffineFilterInput(input->Rows,Batch->Rows,First,Last,JoinedBGEnds))
             input->FinalInput|=WindowedAffineFilterInput;
+    }
+    // stage(*Pass) retired the previous submission. Replace its snapshot
+    // even when this batch writes the same range or needs no readback.
+    if (HostCapture.Handle)
+    {
+        StagedCapture=PlanCaptureReadback();
+        if (StagedCapture.size)
+        {
+            // Queue ahead of display enhancement. Only PublishCaptureBank writes guest VRAM.
+            transfers.ReadbackTarget=HostCapture.Handle;
+            transfers.ReadbackRegion=StagedCapture;
+            ++CaptureStages;
+        }
     }
     auto raster=Raster().GetNativePresentationRaster();
     Require(Pass->Submit(raster ? raster->View : VK_NULL_HANDLE,transfers),"Vulkan GPU scanout submit failed");
@@ -3776,6 +3997,7 @@ void VulkanScanoutRenderer::Flush()
     BatchWrites={};
     FirstValidCaptureLine={};
     Ready[BackBuffer]=true;
+    FrameRowsSubmitted = true;
     First=Last=LastRasterY=-1;
     JoinedBGEnds.reset();
     HistoryBGBytes=0;
@@ -3784,7 +4006,9 @@ void VulkanScanoutRenderer::Flush()
 void VulkanScanoutRenderer::Start3DRendering()
 {
     Flush(); // consumers of the old raster must be queued first
-    if (Wide && Ready[BackBuffer] && !WidePrepared)
+    // If VCOUNT skipped VBlank, finish the scanned rows before replacing 3D.
+    // Ready survives slot reuse and savestate loads, even before scanout resumes.
+    if (Wide && FrameRowsSubmitted && !WidePrepared)
     {
         PreparePresentation();
         PrepareWidePresentation();
@@ -3819,6 +4043,7 @@ void VulkanScanoutRenderer::VBlank()
     FinishFilteredCapture();
     PreparePresentation();
     PrepareWidePresentation();
+    if (Context.GPUProfiling) ++RotationTraceFrame;
 }
 
 void VulkanScanoutRenderer::PrepareWidePresentation()
@@ -3831,7 +4056,7 @@ void VulkanScanoutRenderer::PrepareWidePresentation()
     Wide->FinishCapture(Raster().GetExpandedRasterImage());
     u32 scale;
     const auto native=DisplayOutput(BackBuffer,scale);
-    Wide->Present(BackBuffer,Raster().GetExpandedRasterImage(Native3DForLCD),256*scale,native);
+    Wide->Present(BackBuffer,Raster().GetExpandedRasterImage(Native3DForLCD, false),256*scale,native);
 }
 
 bool VulkanScanoutRenderer::WaitForLayerPresentation()
@@ -3858,13 +4083,15 @@ void VulkanScanoutRenderer::ReleaseLayerPresentation()
         image.Reset();
         image.Reads.clear();
     }
+    PaneResolve.reset();
+    PaneStack.reset();
     NativeStackResolve.reset();
     NativeStack.reset();
     NativeStackProductsSlot=-1;
     CaptureOverlay.reset();
     EndpointOverlay.reset();
-    SpritePatchPass.reset();
-    SpritePatchUnavailable=false;
+    ArtworkPatchPass.reset();
+    ArtworkPatchUnavailable=false;
     FilteredCapture.reset();
     FilteredCaptureUnavailable=false;
     OrdinaryLayers.reset();
@@ -3993,21 +4220,14 @@ void VulkanScanoutRenderer::CopyEnhancedLCDRows(VkDescriptorBufferInfo output,co
         if (retainedAlreadyCopied&(1u<<screen)) continue;
         if (artwork&(1u<<screen))
         {
-            if (!demand.SpritePatch[screen].Empty()) continue;
-            const auto& patch=demand.ArtworkPatch[screen];
-            if (!patch.Empty())
+            auto skipped=FragmentedRows[screen].Final|FragmentedRows[screen].Current;
+            if (!demand.ArtworkPatch[screen].Empty())
             {
-                const VkDeviceSize stride=256*Scale*sizeof(u32), height=192*Scale;
-                const VkDeviceSize width=(patch.Right-patch.Left)*Scale*sizeof(u32);
-                copies.reserve(copies.size()+(patch.Bottom-patch.Top)*Scale);
-                for (u32 y=patch.Top*Scale;y<u32(patch.Bottom)*Scale;++y)
-                {
-                    const VkDeviceSize dst=(screen*height+y)*stride+patch.Left*Scale*sizeof(u32);
-                    copies.push_back({2*BackBuffer*height*stride+dst,output.offset+dst,width});
-                }
-                continue;
+                // Rows omitted by the sparse final filter already have
+                // their complete ordered colour in the artwork buffer.
+                if (demand.Base[screen].all()) continue;
+                skipped|=demand.Base[screen];
             }
-            const auto skipped=FragmentedRows[screen].Final|FragmentedRows[screen].Current;
             for (u32 y=0;y<192;)
             {
                 const u32 first=y++;
@@ -4085,15 +4305,15 @@ void VulkanScanoutRenderer::CopyEnhancedLCDRows(VkDescriptorBufferInfo output,co
         0,1,&visible,0,nullptr,0,nullptr);
 }
 
-bool VulkanScanoutRenderer::EnsureSpritePatch()
+bool VulkanScanoutRenderer::EnsureArtworkPatch()
 {
-    if (!SpritePatchPass && !SpritePatchUnavailable)
+    if (!ArtworkPatchPass && !ArtworkPatchUnavailable)
     {
         auto pass=std::make_unique<VulkanScanoutArtworkPatch>(Context);
-        if (pass->Init()) SpritePatchPass=std::move(pass);
-        else SpritePatchUnavailable=true;
+        if (pass->Init()) ArtworkPatchPass=std::move(pass);
+        else ArtworkPatchUnavailable=true;
     }
-    return SpritePatchPass!=nullptr;
+    return ArtworkPatchPass!=nullptr;
 }
 
 VulkanScanoutRenderer::PresentationDemand VulkanScanoutRenderer::GetPresentationDemand()
@@ -4108,27 +4328,40 @@ VulkanScanoutRenderer::PresentationDemand VulkanScanoutRenderer::GetPresentation
     auto replacements=RetainedLCDRows;
     for (u32 screen=0;screen<2;++screen)
     {
+        const auto canPatch=[&] {
+            return !replacements[screen].Any() && !CaptureOverlayRows[0][screen].Any() &&
+                !CaptureOverlayRows[1][screen].Any() && !CaptureEndpointRows[screen].Any() &&
+                FragmentedRows[screen].Final.none() && FragmentedRows[screen].Current.none();
+        };
         const auto& footprint=ArtworkFootprints[screen];
-        if ((artwork&(1u<<screen)) && footprint.ProvenRows.all() &&
-            !footprint.Ordinary.Empty() && !replacements[screen].Any() &&
-            !CaptureOverlayRows[0][screen].Any() && !CaptureOverlayRows[1][screen].Any() && !CaptureEndpointRows[screen].Any() &&
-            FragmentedRows[screen].Final.none() && FragmentedRows[screen].Current.none())
+        if ((artwork&(1u<<screen)) && footprint.ProvenRows.all() && footprint.NeedsCompletedBase &&
+            !footprint.Ordinary.Empty() && canPatch())
         {
-            // Include the selected filters' finite support on both sides
-            // so neither visible footprint reaches the copy boundary.
-            constexpr int guard=16;
-            const auto patch=footprint.Transformed.Expand(guard);
-            if (!patch.Empty() && (patch.Right-patch.Left)*(patch.Bottom-patch.Top)<int(Area/2) &&
-                !patch.Intersects(footprint.Ordinary.Expand(guard)))
-                demand.ArtworkPatch[screen]=patch;
+            if (footprint.Transformed.Empty())
+            {
+                demand.SuppressedArtwork|=1u<<screen;
+            }
+            else
+            {
+                // Only the transformed scanline spans select the ordered
+                // result. Ordinary artwork may overlap them. Its priority
+                // and alpha are already resolved in that same result.
+                constexpr LocalizedArtworkCoverage::Padding padding{16,4};
+                const auto& region=footprint.Transformed;
+                const auto patch=region.Expand(padding.Guard);
+                // A single rectangle clipped on all four sides has unit
+                // weight everywhere. No completed base or blend is needed.
+                const bool coversLCD=!region.Coverage.NeedsMap() &&
+                    patch.Left==0 && patch.Top==0 && patch.Right==256 && patch.Bottom==192;
+                if (!coversLCD && EnsureArtworkPatch())
+                    demand.SetPatch(screen,patch,region.Coverage,padding);
+            }
         }
         const auto& sprites=SpriteFootprints[screen];
         // Do not take over an ordinary LCD that is already fully handled by
         // the artwork path. This branch preserves a completed-screen base
         // for companions which the strict compositor would draw unfiltered.
-        using Algorithm=RendererSettings::GLScaleAlgorithm;
-        const bool compatibleFilter=FinalAlgorithm==Algorithm::Spline36 || FinalAlgorithm==Algorithm::NNEDI3 ||
-            FinalAlgorithm==Algorithm::CuNNy4x32;
+        const bool compatibleFilter=PatchFilterEligible();
         const bool stableBase=compatibleFilter && sprites.ProvenRows.all() &&
             sprites.NeedsCompletedBase && !sprites.Bounds.Empty();
         if ((artwork&(1u<<screen)) && (sprites.InertWindow || stableBase) &&
@@ -4142,25 +4375,23 @@ VulkanScanoutRenderer::PresentationDemand VulkanScanoutRenderer::GetPresentation
             // known opaque bounds. Preserve the completed filter on adjacent
             // panel edges. Transformed or joined sources need the wider span.
             const bool tight=sprites.TileBlend && !sprites.Unaligned && !sprites.Aligned.Empty();
-            const auto patch=tight ? sprites.Aligned.Expand(1) : sprites.Bounds.Expand(sprites.TileBlend ? 4 : 12);
-            if (sprites.ProvenRows.all() && !patch.Empty() &&
-                (patch.Right-patch.Left)*(patch.Bottom-patch.Top)<int(Area/2) && !replacements[screen].Any() &&
-                !CaptureOverlayRows[0][screen].Any() && !CaptureOverlayRows[1][screen].Any() && !CaptureEndpointRows[screen].Any() &&
-                FragmentedRows[screen].Final.none() && FragmentedRows[screen].Current.none() && EnsureSpritePatch())
+            const auto& region=tight ? sprites.Aligned : sprites.Bounds;
+            const auto padding=LocalizedArtworkCoverage::GetPadding(sprites.TileBlend,tight);
+            const auto patch=region.Expand(padding.Guard);
+            if (sprites.ProvenRows.all() && !patch.Empty() && canPatch() && EnsureArtworkPatch())
             {
-                demand.SpritePatch[screen]=patch;
-                if (tight) demand.SpriteCollar[screen]=1;
+                demand.SetPatch(screen,patch,region.Coverage,padding);
                 if (sprites.MarkerRows.all())
                 {
                     const auto& m=sprites.Marker;
                     demand.MarkerPatch[screen]=LCDRect{m.X,m.Y,m.X+m.Width,m.Y+m.Height}.Expand(12);
                 }
             }
-            if (sprites.InertWindow && demand.SpritePatch[screen].Empty()) demand.SuppressedArtwork|=1u<<screen;
+            if (sprites.InertWindow && demand.ArtworkPatch[screen].Empty()) demand.SuppressedArtwork|=1u<<screen;
         }
         for (auto& half:replacements[screen].Halves)
             half=((artwork&(1u<<screen)) && !(demand.SuppressedArtwork&(1u<<screen)) &&
-                demand.ArtworkPatch[screen].Empty() && demand.SpritePatch[screen].Empty() ? ~FragmentedRows[screen].Final :
+                demand.ArtworkPatch[screen].Empty() ? ~FragmentedRows[screen].Final :
                 half&~FragmentedRows[screen].Final) | FragmentedRows[screen].Current;
     }
 
@@ -4271,21 +4502,20 @@ bool VulkanScanoutRenderer::SubmitLayerPresentation(VkDescriptorBufferInfo outpu
     if (demand.EndpointScreens)
         EndpointOverlay->Record(LayerCommand,output,demand.EndpointScreens,0,FinalUpscale.get(),Pass->GetOutput().buffer);
     CopyEnhancedLCDRows(output,demand,retainedAlreadyCopied);
-    if (!demand.SpritePatch[0].Empty() || !demand.SpritePatch[1].Empty())
+    if (!demand.ArtworkPatch[0].Empty() || !demand.ArtworkPatch[1].Empty())
     {
-        const u32 foregroundOffset=(RetainEnhancedCapture ? EnhancedWords : CaptureBase)*Scale*Scale;
-        SpritePatchPass->Begin(LayerCommand,Presentation->GetOutput(),output);
+        ArtworkPatchPass->Begin(LayerCommand,Presentation->GetOutput(),output);
         for (u32 screen=0;screen<2;++screen)
         {
-            const auto& patch=demand.SpritePatch[screen];
+            const auto& patch=demand.ArtworkPatch[screen];
             const auto& marker=demand.MarkerPatch[screen];
             const std::array<u32,4> rect=marker.Empty() ? std::array<u32,4>{} :
                 std::array<u32,4>{u32(marker.Left),u32(marker.Top),u32(marker.Right),u32(marker.Bottom)};
-            if (!patch.Empty()) SpritePatchPass->Record(LayerCommand,patch.Left,patch.Top,patch.Right,patch.Bottom,
-                rect,Scale,screen,BackBuffer,(demand.ForegroundPaneScreens&(1u<<screen)) ? foregroundOffset : 0,
-                demand.SpriteCollar[screen]);
+            if (!patch.Empty()) ArtworkPatchPass->Record(LayerCommand,patch.Left,patch.Top,patch.Right,patch.Bottom,
+                rect,Scale,screen,BackBuffer,
+                demand.PatchPadding[screen],demand.PatchCoverage[screen]);
         }
-        SpritePatchPass->End(LayerCommand);
+        ArtworkPatchPass->End(LayerCommand);
     }
     RecordMaskedEdges(output);
     CopyFragmentedLCDRows(output);
@@ -4617,7 +4847,24 @@ bool VulkanScanoutRenderer::PresentHybrid(VkDescriptorBufferInfo input, const Pr
             [](const Row& row) { return CapturePresentation::MasterActive(row.Engines[1].Brightness); })) &&
         CanRestoreCaptureLCD(prior->Screen,prior->Bank,true))
         previousMask=1u<<prior->Screen;
-    auto rows=demand.Base;
+    auto completed=demand;
+    bool sparsePatch=false;
+    for (u32 screen=0;screen<2;++screen)
+    {
+        const auto& footprint=ArtworkFootprints[screen];
+        if (demand.ArtworkPatch[screen].Empty() || !footprint.ProvenRows.all() ||
+            !FinalUpscale->SupportsFallbackRows() || !VulkanNativeLayerUpscale::PreservesUniformBackdrop(FinalAlgorithm))
+            continue;
+        // With a proven clamped BG and constant backdrop, only ordinary
+        // artwork and its filter support can need a different base. Keep
+        // the full ordered rows elsewhere, including the affine plane.
+        const auto band=footprint.Ordinary.Expand(demand.PatchPadding[screen].Guard);
+        if (band.Empty()) continue;
+        for (int y=0;y<band.Top;++y) completed.Base[screen].reset(y);
+        for (int y=band.Bottom;y<192;++y) completed.Base[screen].reset(y);
+        sparsePatch|=!completed.Base[screen].all();
+    }
+    auto rows=completed.Base;
     if (previousMask) rows[previousMask>>1u].set();
     const auto dispatchRows=Hybrid->CoverDispatchRows(rows);
     LCDRows fallbackRows;
@@ -4642,10 +4889,6 @@ bool VulkanScanoutRenderer::PresentHybrid(VkDescriptorBufferInfo input, const Pr
         }
         if (fallbackRows[screen].any()) fallbackScreens|=bit;
     }
-    if (fallbackScreens==3u ? !FinalUpscale->RenderGPU(BackBuffer,input,false,VK_NULL_HANDLE,false) :
-        !FinalUpscale->Wait()) return false;
-    if (!BeginLayerPresentation()) return false;
-    const auto& buffer=LayerImages[BackBuffer];
     auto settings=HybridSettings;
     for (u32 screen=0;screen<2;++screen)
     {
@@ -4654,7 +4897,7 @@ bool VulkanScanoutRenderer::PresentHybrid(VkDescriptorBufferInfo input, const Pr
         // Do not let the per-row strict candidate displace the final-filter
         // base that the late, localized artwork pass expects.
         const bool keepCompleted=(demand.SuppressedArtwork&(1u<<screen)) ||
-            !demand.ArtworkPatch[screen].Empty() || !demand.SpritePatch[screen].Empty();
+            !demand.ArtworkPatch[screen].Empty();
         for (u32 y=0;y<192;++y)
         {
             const auto word=screen*6+y/32, bit=1u<<(y%32);
@@ -4670,19 +4913,45 @@ bool VulkanScanoutRenderer::PresentHybrid(VkDescriptorBufferInfo input, const Pr
     };
     const u32 cleanLCD=needsClean(0) ? 0 : 1;
     settings.CleanLegacy=false;
+    const u32 paneBit=1u<<cleanLCD;
+    if (HybridSettings.CleanLegacy && needsClean(cleanLCD) && ForegroundProducts && ReconstructAffineCoverage &&
+        raster->Extent.width==256*Scale && raster->Extent.height==192*Scale &&
+        !settings.DebugTint && (endpointScreens&paneBit) && !(previousMask&paneBit) &&
+        !demand.OverlayScreens && !demand.EndpointScreens && demand.Base[cleanLCD].all() &&
+        HybridLiveRows[cleanLCD].all() && FragmentedRows[cleanLCD].Final.none() &&
+        FragmentedRows[cleanLCD].Current.none() && demand.ArtworkPatch[cleanLCD].Empty())
+    {
+        const auto patch=ForegroundPanes[cleanLCD].GetPatch();
+        if (!patch.Empty())
+        {
+            settings.PaneScreens=paneBit;
+            settings.PaneBounds={u32(patch.Left),u32(patch.Top),u32(patch.Right),u32(patch.Bottom)};
+        }
+    }
+    // Select one consistent source for the fallback, legacy and probe
+    // filters. The compositor still uses original metadata for ownership.
+    const bool usePane=settings.PaneScreens!=0;
+    if (usePane) input={native,PaneInputWords*sizeof(u32),2*Area*sizeof(u32)};
+    const bool pairedFallback=fallbackScreens==3u && !sparsePatch;
+    if (pairedFallback ? !FinalUpscale->RenderGPU(BackBuffer,input,false,VK_NULL_HANDLE,false) :
+        !FinalUpscale->Wait()) return false;
+    if (!BeginLayerPresentation()) return false;
+    const auto& buffer=LayerImages[BackBuffer];
     if (HybridSettings.CleanLegacy && Hybrid->SupportsLegacyCandidate() && !CleanLegacyUnavailable &&
         needsClean(cleanLCD) && raster->Extent.width==256*Scale && raster->Extent.height==192*Scale)
     {
         const bool allocated=CleanLegacyImage.Handle || Vulkan::CreateDeviceBuffer(Context,CleanLegacyImage,size,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         const VkDescriptorBufferInfo candidate {CleanLegacyImage.Handle,0,CleanLegacyImage.Size};
-        if (allocated && EnsureNativeStack(candidate) && NativeStackResolve->BindRaster(*raster) && Hybrid->BindLegacyCandidate(candidate))
+        auto& stack=usePane ? PaneStack : NativeStack;
+        auto& resolver=usePane ? PaneResolve : NativeStackResolve;
+        if (allocated && EnsureNativeStack(candidate,usePane) && resolver->BindRaster(*raster) && Hybrid->BindLegacyCandidate(candidate))
         {
-            NativeStack->RecordPlane(LayerCommand,cleanLCD,!HybridSettings.SourceBoundaryGuard);
-            NativeStackResolve->Record(LayerCommand,true,false,false,false,false,cleanLCD);
+            stack->RecordPlane(LayerCommand,cleanLCD,!HybridSettings.SourceBoundaryGuard);
+            resolver->Record(LayerCommand,true,false,false,false,false,cleanLCD);
             settings.CleanLegacy=true;
         }
-        else CleanLegacyUnavailable=true;
+        else if (!usePane) CleanLegacyUnavailable=true;
     }
     for (u32 screen=0;screen<2;++screen)
         if (endpointScreens&(1u<<screen))
@@ -4695,19 +4964,22 @@ bool VulkanScanoutRenderer::PresentHybrid(VkDescriptorBufferInfo input, const Pr
             settings.LiveAffineArtwork|=separate;
             // The clean pair stores just Engine A. RecordEndpoints indexes
             // physical LCDs, so position the range relative to that LCD.
-            const u32 black=separate ? LiveBlackWords-screen*Area : HybridBlackWords;
-            const u32 white=separate ? LiveWhiteWords-screen*Area : HybridWhiteWords;
+            const bool pane=(settings.PaneScreens&(1u<<screen))!=0;
+            const u32 black=pane ? PaneBlackWords-screen*Area : separate ? LiveBlackWords-screen*Area : HybridBlackWords;
+            const u32 white=pane ? PaneWhiteWords-screen*Area : separate ? LiveWhiteWords-screen*Area : HybridWhiteWords;
             const auto bytes=(screen+1)*Area*sizeof(u32);
             FinalUpscale->RecordEndpoints(LayerCommand,screen,{native,black*sizeof(u32),bytes},
                 {native,white*sizeof(u32),bytes},
                 Hybrid->GetInfo(VulkanHybridCompositor::Black),Hybrid->GetInfo(VulkanHybridCompositor::White));
         }
     auto fallback=Hybrid->GetInfo(VulkanHybridCompositor::Black); // valid descriptor when no invocation can read it
-    if (fallbackScreens==3u) fallback=FinalUpscale->GetGPUOutput(BackBuffer);
-    else if (fallbackScreens)
+    if (pairedFallback) fallback=FinalUpscale->GetGPUOutput(BackBuffer);
+    else for (u32 screen=0;screen<2;++screen)
     {
-        const u32 screen=fallbackScreens>>1u;
-        fallback=FinalUpscale->RecordFallbackRows(LayerCommand,input,screen,fallbackRows[screen]);
+        // Sparse dispatches use physical LCD indices in both the input
+        // and output, so filtering the second LCD preserves the first.
+        if (fallbackScreens&(1u<<screen))
+            fallback=FinalUpscale->RecordFallbackRows(LayerCommand,input,screen,fallbackRows[screen]);
     }
     // Retain an optional clean source alongside the composited picture.
     // The latter is still required for readers without a new sprite layer.
@@ -4748,20 +5020,17 @@ bool VulkanScanoutRenderer::PresentHybrid(VkDescriptorBufferInfo input, const Pr
     if (liveMask || retainMask) CapturePresentationBanks[BackBuffer].reset();
     Hybrid->Record(LayerCommand,settings,liveMask,previousMask,BackBuffer,
         clean.buffer ? std::optional<u32>{0u} : std::nullopt,retainMask);
-    auto completed=demand;
-    if (settings.CleanLegacy && !demand.OverlayScreens && !demand.EndpointScreens && demand.Base[cleanLCD].all() &&
-        HybridLiveRows[cleanLCD].all() && FragmentedRows[cleanLCD].Final.none() &&
-        FragmentedRows[cleanLCD].Current.none() && demand.SpritePatch[cleanLCD].Empty())
-    {
-        const auto patch=ForegroundPanes[cleanLCD].GetPatch();
-        if (!patch.Empty() && EnsureSpritePatch())
-        {
-            completed.SpritePatch[cleanLCD]=patch;
-            completed.ForegroundPaneScreens|=1u<<cleanLCD;
-        }
-    }
     if (!SubmitLayerPresentation({buffer.Handle,0,buffer.Size},completed,previousMask)) return false;
-    if (capture && completed.SpritePatch[capture->Screen].Empty())
+    if (TraceRotation())
+        Platform::Log(Platform::LogLevel::Info,
+            "Vulkan Hybrid submitted frame=%u clean=%d lcd=%u eligibleRows=%u liveRows=%u baseRows=%u "
+            "overlay=%x endpoints=%x panes=%x rect=%u,%u,%u,%u artworkPatch=%d/%d\n",
+            RotationTraceFrame,bool(settings.CleanLegacy),cleanLCD,unsigned(CleanLegacyRows[cleanLCD].count()),
+            unsigned(HybridLiveRows[cleanLCD].count()),unsigned(completed.Base[cleanLCD].count()),
+            unsigned(completed.OverlayScreens),unsigned(completed.EndpointScreens),settings.PaneScreens,
+            settings.PaneBounds[0],settings.PaneBounds[1],settings.PaneBounds[2],settings.PaneBounds[3],
+            !completed.ArtworkPatch[0].Empty(),!completed.ArtworkPatch[1].Empty());
+    if (capture && !(settings.PaneScreens&(1u<<capture->Screen)) && completed.ArtworkPatch[capture->Screen].Empty())
         HybridLCDCaptures[BackBuffer]=capture;
     if (live)
     {
@@ -4779,17 +5048,19 @@ bool VulkanScanoutRenderer::PresentHybrid(VkDescriptorBufferInfo input, const Pr
     return true;
 }
 
-bool VulkanScanoutRenderer::EnsureNativeStack(VkDescriptorBufferInfo output)
+bool VulkanScanoutRenderer::EnsureNativeStack(VkDescriptorBufferInfo output, bool pane)
 {
-    if (NativeStack) return true;
+    auto& stack=pane ? PaneStack : NativeStack;
+    auto& resolver=pane ? PaneResolve : NativeStackResolve;
+    if (stack) return true;
     const auto native=Pass->GetOutput().buffer;
     auto upscale=std::make_unique<VulkanNativeLayerUpscale>(Context,256,192,Scale,2,FinalAlgorithm);
     auto resolve=std::make_unique<VulkanNativeLayerResolve>(Context,Scale);
-    if (!upscale->Init({native,HybridMetadataWords*sizeof(u32),2*Area*sizeof(VulkanNativeLayerPixel)}) ||
+    if (!upscale->Init({native,(pane ? PaneMetadataWords : HybridMetadataWords)*sizeof(u32),2*Area*sizeof(VulkanNativeLayerPixel)}) ||
         !resolve->Init(upscale->GetInfo(),{native,HybridRowsWords*sizeof(u32),FinalControlBytes},
             {native,FinalControlOffset,FinalControlBytes},output,2)) return false;
-    NativeStack=std::move(upscale);
-    NativeStackResolve=std::move(resolve);
+    stack=std::move(upscale);
+    resolver=std::move(resolve);
     return true;
 }
 
@@ -5079,6 +5350,7 @@ void VulkanScanoutRenderer::SwapBuffers()
     PreparePresentation();
     PrepareWidePresentation();
     Renderer::SwapBuffers();
+    FrameRowsSubmitted = false;
     // The next frame may never allocate a capture. Keep the completed
     // products for readback, but collect its LCD rows from scratch.
     ResetOrdinaryFrame();
@@ -5140,6 +5412,7 @@ void VulkanScanoutRenderer::AllocCapture(u32 bank,u32 start,u32 size)
         else CopiedCaptures.Invalidate(slot);
     }
     ActiveCaptureBank=bank;
+    RemapReadbacks[bank]<<=1;
     CaptureDisplayRows.reset();
     FilteredCaptureRows=0;
     ResetOrdinaryFrame();
@@ -5170,6 +5443,11 @@ void VulkanScanoutRenderer::PublishCaptureBank(u32 bank, u32 offset, u32 writeBy
         if (chunk>last) return;
     }
     Flush();
+    // Any publication reuses the single host buffer. Retire its producer
+    // before reading it or letting another bank overwrite it.
+    const auto staged=StagedCapture;
+    StagedCapture={};
+    if (staged.size) Require(Pass->Wait(), "Vulkan capture staging wait failed");
     if (!HostCapture.Handle)
         Require(Vulkan::CreateHostBuffer(Context,HostCapture,BankBytes,VK_BUFFER_USAGE_TRANSFER_DST_BIT,VK_MEMORY_PROPERTY_HOST_CACHED_BIT),
                 "Vulkan guest capture staging allocation failed");
@@ -5178,8 +5456,12 @@ void VulkanScanoutRenderer::PublishCaptureBank(u32 bank, u32 offset, u32 writeBy
         unsigned end=first+1;
         while(end<512 && DirtyChunks[bank][end]) ++end;
         const u32 offset=first*256, bytes=(end-first)*256;
-        Require(Vulkan::ReadbackBuffer(Context,Pass->OutputBuffer(),HostCapture,CaptureBase*4+bank*BankBytes+offset,bytes),
-                "Vulkan packed capture readback failed");
+        const u32 source=CaptureBase*4+bank*BankBytes+offset;
+        if (staged.srcOffset==source && staged.size==bytes)
+            ++CaptureStageHits;
+        else
+            Require(Vulkan::ReadbackBuffer(Context,Pass->OutputBuffer(),HostCapture,source,bytes),
+                    "Vulkan packed capture readback failed");
         std::memcpy(GPU.VRAM[bank]+offset,HostCapture.Mapped,bytes);
         for (unsigned i=first;i<end;++i) GPU.VRAMDirty[bank][i/2]=true;
         ++CaptureDownloads;
@@ -5261,6 +5543,7 @@ void VulkanScanoutRenderer::NotifyCaptureBankMapping(u32 bank,u8 control)
     if (bank<4)
     {
         Flush();
+        if (DirtyChunks[bank].any()) RemapReadbacks[bank]|=1;
         PublishCaptureBank(bank);
         TrackCaptureWrites[bank]=true;
     }
@@ -5314,11 +5597,13 @@ void VulkanScanoutRenderer::RestoreCheckpointCapture()
 
 void VulkanScanoutRenderer::PostSavestate(SavestateBoundary boundary)
 {
-    if (boundary!=SavestateBoundary::Save) {
+    if (boundary==SavestateBoundary::Save) {
+        if (Wide && FrameRowsSubmitted) Wide->MarkScanoutPrefix();
+    } else {
         const auto checkpoint=CheckpointChunks;
         const auto displayed=Ready;
         const u32 drawSlot=BackBuffer;
-        Reset();
+        ResetScanout(boundary==SavestateBoundary::Load);
         // LCD buffers are renderer state, outside the savestate. Keep the
         // scanned prefix so a mid-frame load continues into the same slot.
         BackBuffer=drawSlot;

@@ -7,7 +7,7 @@
 
 namespace melonDS::ShaderCache
 {
-enum class Backend { OpenGL, Vulkan };
+enum class Backend { OpenGL, Vulkan, VulkanPipeline };
 
 // Preserve the existing Vulkan on-disk key layout.
 struct Key

@@ -820,6 +820,10 @@ int main(int argc, char** argv)
             return RunVulkanTextureMipTests(false);
         if (!strcmp(argv[i], "--test-vulkan-native-alpha-mips"))
             return RunVulkanTextureAlphaMipTests(0);
+        if (!strcmp(argv[i], "--test-vulkan-manual-af"))
+            return RunVulkanTextureAlphaMipTests(15);
+        if (!strcmp(argv[i], "--test-vulkan-hardware-af"))
+            return RunVulkanTextureAlphaMipTests(16);
         if (!strcmp(argv[i], "--test-vulkan-scaled-alpha-mips"))
             return RunVulkanTextureAlphaMipTests(1);
         if (!strcmp(argv[i], "--test-vulkan-atlas-crops"))

@@ -2333,7 +2333,7 @@ void MainWindow::onUpdateAudioVolume(int vol, int dsisync)
 void MainWindow::onUpdateAudioSettings()
 {
     // before the emuIsActive check: these are atomics and need no console
-    emuInstance->audioUpdateSpeedUpSettings();
+    emuInstance->audioUpdatePlaybackSettings();
 
     if (!emuThread->emuIsActive()) return;
     assert(emuInstance->nds != nullptr);
@@ -2341,11 +2341,7 @@ void MainWindow::onUpdateAudioSettings()
     int interp = globalCfg.GetInt("Audio.Interpolation");
     emuInstance->nds->SPU.SetInterpolation(static_cast<AudioInterpolation>(interp));
 
-    int bitdepth = globalCfg.GetInt("Audio.BitDepth");
-    if (bitdepth == 0)
-        emuInstance->nds->SPU.SetDegrade10Bit(emuInstance->nds->ConsoleType == 0);
-    else
-        emuInstance->nds->SPU.SetDegrade10Bit(bitdepth == 1);
+    emuInstance->nds->SPU.SetDegrade10Bit(static_cast<AudioBitDepth>(globalCfg.GetInt("Audio.BitDepth")));
 }
 
 void MainWindow::onAudioSettingsFinished(int res)
@@ -2720,7 +2716,13 @@ void MainWindow::onUpdateVideoSettings(bool glchange)
     if (parentwin)
         return parentwin->onUpdateVideoSettings(glchange);
 
-    auto childwins = findChildren<MainWindow *>(nullptr);
+    auto allChildwins = findChildren<MainWindow *>(nullptr);
+    QList<MainWindow *> childwins;
+    for (auto child : allChildwins)
+    {
+        if (child->getEmuInstance())
+            childwins.append(child);
+    }
 
     bool hadOGL = hasOGL;
     if (glchange)

@@ -276,7 +276,7 @@ information can also be supplied with `MELONDS_GIT_BRANCH` and
 `MELONDS_GIT_HASH`; CI supplies its build identification automatically.
 `MELONDS_VERSION_SUFFIX` can override the displayed suffix for custom builds.
 
-Before packaging:
+Check each build before publishing it.
 
 1. Run CTest for the release build, including renderer tests on a supported
    machine. Check failures rather than treating missing GL support as a pass.
@@ -285,8 +285,11 @@ Before packaging:
 3. For Windows static builds, inspect DLL imports with `objdump -p` or
    `dumpbin /DEPENDENTS`. Windows system DLLs are expected; Qt, SDL and MinGW
    runtime DLLs should not be required by the standalone executable.
-4. Check the packaged application outside the development environment, and
-   generate a SHA-256 checksum for the distributed file.
+4. Check the packaged application outside the development environment.
+   For the Windows 7 build, extract the entire ZIP on Windows 7 SP1 x64 and
+   verify that `melonDS.exe` starts and closes normally. The hosted CI runner
+   uses a newer version of Windows.
+5. Generate a SHA-256 checksum for the distributed file.
 
 CI builds and automated tests complement game testing. A successful build
 alone does not verify image quality, performance or packaging on another PC.

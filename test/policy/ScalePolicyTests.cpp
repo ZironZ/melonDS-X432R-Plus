@@ -732,18 +732,28 @@ POLICY_TEST(FilteredOBJWindowRequiresOneBackgroundOverBackdrop)
 
 POLICY_TEST(AffineLayerStackRequiresKnownWindowAndBlendOperands)
 {
-    // Tiled BG alone behind a window or paired with live BG0.
-    CHECK(SupportsAffineLayerStack(8, 8, 0, false, true, false, false));
-    CHECK(SupportsAffineLayerStack(8, 8, 0, false, false, true, false));
-    CHECK(SupportsAffineLayerStack(5, 4, 0, true, false, false, false));
-    // An affine sprite supplies either color over a text layer or the mask.
-    CHECK(SupportsAffineLayerStack(4, 0, 4, false, true, false, true));
-    CHECK(SupportsAffineLayerStack(4, 0, 4, false, false, true, false));
-    CHECK(!SupportsAffineLayerStack(4, 0, 4, false, false, true, true));
-    CHECK(!SupportsAffineLayerStack(9, 8, 0, true, true, false, false));
-    CHECK(!SupportsAffineLayerStack(9, 8, 0, true, false, false, true));
-    CHECK(!SupportsAffineLayerStack(13, 12, 0, true, false, false, false));
-    CHECK(!SupportsAffineLayerStack(8, 0, 0, false, true, false, false));
+    CHECK(SupportsWindowedAffineStack(8, 8, 0, true, false, false));
+    CHECK(SupportsWindowedAffineStack(8, 8, 0, false, true, false));
+    CHECK(SupportsWindowedAffineStack(4, 0, 4, true, false, true));
+    CHECK(SupportsWindowedAffineStack(4, 0, 4, false, true, false));
+    CHECK(!SupportsWindowedAffineStack(4, 0, 4, false, true, true));
+    CHECK(!SupportsWindowedAffineStack(8, 0, 0, false, false, false));
+
+    // Live BG0 with one affine plane retains its existing blend support.
+    // Extra tile planes and ordinary sprites require independent colors.
+    CHECK(SupportsLiveAffineStack(5, 4, 0, false, 0x144));
+    CHECK(SupportsLiveAffineStack(7, 4, 2, true, 0));
+    CHECK(SupportsLiveAffineStack(13, 12, 0, false, 0));
+    CHECK(!SupportsLiveAffineStack(13, 12, 0, false, 0x40));
+    CHECK(!SupportsLiveAffineStack(9, 8, 0, true, 0x80));
+    CHECK(!SupportsLiveAffineStack(7, 4, 2, false, 0xc0));
+    CHECK(!SupportsLiveAffineStack(7, 4, 0, false, 0)); // unknown companion
+    CHECK(!SupportsLiveAffineStack(4, 4, 0, false, 0)); // no BG0
+    CHECK(!SupportsLiveAffineStack(3, 0, 2, false, 0)); // no affine
+    CHECK(WindowPreservesLayers(0x25ffff25, 5));
+    for (int shift : {0, 8, 16, 24})
+        for (u32 permission : {1u, 4u, 32u})
+            CHECK(!WindowPreservesLayers(~(permission << shift), 5));
 
     auto inputs = MakeStrictAffineEligibleInputs();
     inputs.RequiredChannels |= static_cast<u64>(WholeSceneOutputChannel::Windows);

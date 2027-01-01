@@ -74,7 +74,7 @@ void EmuInstance::audioInit()
     audioRamp.Reset();
     audioTailRequested.store(false, std::memory_order_relaxed);
     audioTailSpent.store(false, std::memory_order_relaxed);
-    audioUpdateSpeedUpSettings();
+    audioUpdatePlaybackSettings();
     audioLowPass.Init(audioFreq);
     audioTimeStretch.Reset();
     audioStretchEngaged = false;
@@ -200,6 +200,7 @@ void EmuInstance::audioDrainSPU()
 
 void EmuInstance::audioMarkDiscontinuity()
 {
+    audioUpdateOutputSkew();
     audioTimeStretch.BeginSession();
 }
 
@@ -782,8 +783,9 @@ void EmuInstance::micCallback(void* data, Uint8* stream, int len)
 
 // atomics, so the audio settings dialog can apply these live with everything
 // running - which is what lets the cutoff be set by ear during fast-forward
-void EmuInstance::audioUpdateSpeedUpSettings()
+void EmuInstance::audioUpdatePlaybackSettings()
 {
+    audioRateControlEnabled.store(globalCfg.GetBool("Audio.DynamicRateControl"), std::memory_order_relaxed);
     audioSpeedUpLowPass.store(globalCfg.GetInt("SpeedUpLowPass"), std::memory_order_relaxed);
     audioTimeStretchEnable.store(globalCfg.GetBool("SpeedUpTimeStretch"), std::memory_order_relaxed);
     audioLowPassEnable.store(globalCfg.GetBool("SpeedUpLowPassEnable"), std::memory_order_relaxed);
@@ -800,18 +802,36 @@ void EmuInstance::audioUpdateSettings()
         nds->SPU.SetInterpolation(static_cast<AudioInterpolation>(audiointerp));
     }
 
-    audioUpdateSpeedUpSettings();
+    audioUpdatePlaybackSettings();
 
     setupMicInputData();
     if (micStarted) micOpen();
 }
 
-// from the interface settings dialog, and it has to stay there: SetOutputSkew
-// reaches blip_set_rates, which the emu thread reads with no lock, and that
-// dialog is the only settings path that pauses.
+// Only the emulation thread (or the paused interface dialog) may touch the
+// blip resampler. Never change its rate from the audio callback.
 void EmuInstance::audioUpdateOutputSkew()
 {
+    audioRateControl.Reset();
+    audioRateActive = false;
     if (nds != nullptr) nds->SPU.SetOutputSkew(audioComputeOutputSkew(targetFPS));
+}
+
+void EmuInstance::audioAdjustRate(bool normalSpeed)
+{
+    // Explicit Audio Sync already paces the producer by waiting for a low
+    // queue level. Trying to fill it at the same time would slow emulation.
+    if (!normalSpeed || !doLimitFPS || doAudioSync || !audioDevice ||
+        !audioRateControlEnabled.load(std::memory_order_relaxed))
+    {
+        if (audioRateActive) audioUpdateOutputSkew();
+        return;
+    }
+
+    auto& spu = nds->SPU;
+    spu.SetOutputSkew(audioRateControl.Update(spu.GetOutputSize(), spu.GetOutputCapacity(),
+                                              audioFreq, targetFPS));
+    audioRateActive = true;
 }
 
 void EmuInstance::audioEnable()
@@ -845,10 +865,7 @@ void EmuInstance::audioEnable()
     audioFadeOutFrom[0] = audioFadeOutFrom[1] = 0.0f;
     if (audioDevice) SDL_UnlockAudioDevice(audioDevice);
 
-    // the skew depends only on targetFPS, so it doesn't belong in the audio
-    // callback, where it raced SPU::Reset through blip_set_rates. here and in
-    // audioUpdateOutputSkew covers every time it can change.
-    if (nds != nullptr) nds->SPU.SetOutputSkew(audioComputeOutputSkew(targetFPS));
+    audioUpdateOutputSkew();
 
     if (audioDevice) SDL_PauseAudioDevice(audioDevice, 0);
     if (micStarted) micOpen();

@@ -8,12 +8,14 @@
 #include "GPU_OpenGL.h"
 #endif
 #include "GPU3D_Vulkan.h"
+#include "TextureSamplingTests.h"
 #include "NDS.h"
 #include "VulkanTextureScaler.h"
 #include "GPU3D_TexcacheMip.h"
 #include <cstdio>
 #include <memory>
 using namespace melonDS;
+using namespace melonDS::TextureSamplingTests;
 namespace {
 bool Check(bool ok,const char* why){if(!ok)std::fprintf(stderr,"Connected 3D textures: %s\n",why);return ok;}
 #ifdef OGLRENDERER_ENABLED
@@ -63,7 +65,7 @@ bool ProbeContextSource(Vulkan::Context& context,const TextureReconstructionGrou
     return ok&&maximum<=1;
 }
 #endif
-bool ConnectedTextureCases(Vulkan::Context& context,int diagnosticContextScale,bool legacy)
+bool ConnectedTextureCases(Vulkan::Context& context,int diagnosticContextScale,bool legacy,Sampling sampling)
 {
     auto nds=std::make_unique<NDS>();nds->Reset();auto& gpu=nds->GPU;
     gpu.MapVRAM_AB(0,0x83);gpu.MapVRAM_E(4,0x83);
@@ -116,7 +118,9 @@ bool ConnectedTextureCases(Vulkan::Context& context,int diagnosticContextScale,b
             const auto builds=raster.GetTextureCacheStats().ReconstructionUploads;
             for(bool connected:{false,true,false})
             {
-                RendererSettings::TextureFilterSettings filter;filter.Anisotropy=filtered?4:1;
+                RendererSettings::TextureFilterSettings filter;
+                if (filtered) Configure(filter,sampling);
+                filter.Smart2DFiltering=filter.SpriteUVInset=true;
                 filter.MipmapAlphaHandling=!legacy;filter.BinaryAlphaHandling=true;
                 RendererSettings::TextureScalingSettings source;source.Enabled=true;source.ReconstructCompatible3D=connected;
                 source.ReconstructCompatible3DEdgeContext=true;source.ReconstructCompatible3DFractionalAlpha=fractional;
@@ -132,13 +136,20 @@ bool ConnectedTextureCases(Vulkan::Context& context,int diagnosticContextScale,b
                 if(!Check(raster.GetTextureCacheStats().ReconstructionUploads>builds,"no connected texture product was built"))return false;
 #ifdef OGLRENDERER_ENABLED
                 RendererSettings settings{};settings.ScaleFactor=scale;settings.HiresCoordinates=settings.HighPrecisionTextureCoordinates=true;
-                settings.TextureFilter=filter;settings.TextureScaling=source;settings.TextureFilter.SpriteUVInset=true;
-                settings.TextureFilter.Smart2DFiltering=true;reference.SetRenderSettings(settings);int step,total;
+                settings.TextureFilter=filter;settings.TextureScaling=source;
+                reference.SetRenderSettings(settings);int step,total;
                 while(reference.NeedsShaderCompile())reference.ShaderCompileStep(step,total);reference.Render();
                 int gw,gh;std::vector<u32> gl;if(!reference.ReadWholeScene2DDebugView(0,WholeScene2DDebugView::Direct3D,gw,gh,gl)||gw!=w||gh!=h)return false;
-                for(u32 i=0;i<actual.size();++i)if((actual[i]&0xFFFCFCFCu)!=(gl[i]&0xFFFCFCFCu))
-                {std::fprintf(stderr,"Connected texture fractional=%u scale=%u filtered=%u algorithm=%u pixel=%u VK=%08x GL=%08x\n",
-                    fractional,scale,filtered,u32(algorithm),i,actual[i],gl[i]);return false;}
+                if (filtered && sampling==Sampling::Hardware)
+                {
+                    if (!CompareHardware("connected",actual,gl,w)) return false;
+                }
+                else
+                {
+                    for(u32 i=0;i<actual.size();++i)if((actual[i]&0xFFFCFCFCu)!=(gl[i]&0xFFFCFCFCu))
+                    {std::fprintf(stderr,"Connected texture fractional=%u scale=%u filtered=%u algorithm=%u pixel=%u VK=%08x GL=%08x\n",
+                        fractional,scale,filtered,u32(algorithm),i,actual[i],gl[i]);return false;}
+                }
 #endif
                 const auto uploads=raster.GetTextureCacheStats().ReconstructionUploads;
                 const auto hits=raster.GetTextureCacheStats().ReconstructionHits;raster.RenderFrame();std::vector<u32> repeated;
@@ -156,14 +167,41 @@ bool ConnectedTextureCases(Vulkan::Context& context,int diagnosticContextScale,b
                     gpu.VRAM_A[99]=authored;gpu.VRAMDirty[0][0]=true;raster.RenderFrame();
                     if(!raster.ReadRasterRGBA(w,h,repeated)||!Check(repeated==actual&&
                         uploads+1==raster.GetTextureCacheStats().ReconstructionUploads,"restored authored bytes fail exact retained-product reuse"))return false;
-                    if(!legacy)
+                }
+                if (!legacy && !fractional && algorithm==RendererSettings::GLScaleAlgorithm::Spline36)
+                {
+                    // Requesting source mips must only supersede reconstruction
+                    // at the filtered power-of-two scales in this fixture.
+                    const bool eligible=filtered && (scale==2 || scale==4);
+                    const auto before=raster.GetTextureCacheStats();
+                    source.SourceMips=true;
+                    raster.SetRenderSettings(scale,false,true,algorithm,RendererSettings::TextureAlpha::Bilinear,true,true,filter,source);
+                    raster.RenderFrame();
+                    const auto after=raster.GetTextureCacheStats();
+                    n=raster.ReadNativeRaster();
+                    if (!Check(n && std::equal(native.begin(),native.end(),n),"source mips changed native pixels") ||
+                        !raster.ReadRasterRGBA(w,h,repeated) ||
+                        !Check(after.ReconstructionUploads==before.ReconstructionUploads,"source mips rebuilt reconstruction")) return false;
+                    if (eligible)
                     {
-                        source.SourceMips=true;
-                        raster.SetRenderSettings(scale,false,true,algorithm,RendererSettings::TextureAlpha::Bilinear,true,true,filter,source);
-                        raster.RenderFrame();
-                        if(!raster.ReadRasterRGBA(w,h,repeated)||!Check(repeated==off&&
-                            uploads+1==raster.GetTextureCacheStats().ReconstructionUploads,"source mip override does not retain ordinary reconstruction fallback"))return false;
+                        if (!Check(repeated==off && after.ReconstructionHits==before.ReconstructionHits,
+                                   "eligible source mips failed to bypass reconstruction")) return false;
                     }
+                    else if (!Check(repeated==actual && after.ReconstructionHits>before.ReconstructionHits,
+                                    "ineligible source mips interrupted reconstruction reuse")) return false;
+#ifdef OGLRENDERER_ENABLED
+                    settings.TextureScaling=source;
+                    reference.SetRenderSettings(settings);
+                    while(reference.NeedsShaderCompile())reference.ShaderCompileStep(step,total);
+                    reference.Render();
+                    if (!reference.ReadWholeScene2DDebugView(0,WholeScene2DDebugView::Direct3D,gw,gh,gl) || gw!=w || gh!=h) return false;
+                    if (filtered && sampling==Sampling::Hardware)
+                    {
+                        if (!CompareHardware("source mip toggle",repeated,gl,w)) return false;
+                    }
+                    else if (!Check(std::equal(repeated.begin(),repeated.end(),gl.begin(),gl.end(),
+                        [](u32 a,u32 b){return ((a^b)&0xfffcfcfcu)==0;}),"source mip toggle differs from Compute")) return false;
+#endif
                 }
                 ++cases;
             }
@@ -227,5 +265,10 @@ int RunVulkanConnectedTextureTests(int diagnosticContextScale,bool legacy)
     if(diagnosticContextScale)return 77;
 #endif
     Vulkan::Context context;if(!context.Init())return 77;
-    return ConnectedTextureCases(context,diagnosticContextScale,legacy)?0:1;
+    return ConnectedTextureCases(context,diagnosticContextScale,legacy,Sampling::Trilinear)?0:1;
+}
+
+bool TestConnectedTextureAF(Vulkan::Context& context,Sampling sampling)
+{
+    return ConnectedTextureCases(context,0,false,sampling);
 }

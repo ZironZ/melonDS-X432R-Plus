@@ -14,8 +14,12 @@
 #endif
 #include "GPU3D_TexcacheDecode.h"
 #include "GPU3D_TextureScaleRegion.h"
+#include "CuNNyShaderMath.h"
+#include "VulkanCuNNyShaders.h"
+#include "VulkanArtCNNShaders.h"
 #include "VulkanShaderPrograms.h"
 #include "VulkanTextureScaler.h"
+#include "VulkanWindowShaders.h"
 using namespace melonDS;
 namespace {
 bool Check(bool ok,const char* message){if(!ok)std::fprintf(stderr,"Texture models: %s\n",message);return ok;}
@@ -209,8 +213,71 @@ bool Cases(const Vulkan::Context& context,RendererSettings::TextureAlpha alphaMo
 }
 }
 int RunVulkanTextureModelTests(int alphaMode,bool padTransparentRGB){
+    // GLSL matrix constructors list columns in order. Keep the accumulator
+    // outside the sum to preserve the original FP16 rounding order.
+    if (!Check(CuNNyShaders::ExpandHalfProducts("r += M4(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16) * s;") ==
+               "r += V4(1,2,3,4) * s.x + V4(5,6,7,8) * s.y + V4(9,10,11,12) * s.z + V4(13,14,15,16) * s.w;",
+               "CuNNy vector expansion preserves columns and component order"))
+        return 1;
+    // Inspect the generated programs before any driver or disk cache can hide a miss.
+    for (u32 pass = 0; pass < 6; ++pass)
+    {
+        const auto full = VulkanCuNNyShaders::Pass(pass, 4, 1, 1, true, false, false);
+        const auto half = VulkanCuNNyShaders::Pass(pass, 4, 1, 1, true, false, true);
+        const auto artwork = VulkanCuNNyShaders::Pass(pass, 4, 1, 1, true, false, true, true);
+        const auto screen = VulkanCuNNyShaders::Pass(pass, 4, 256, 192, false, false, true, true);
+        const auto layer = VulkanCuNNyShaders::Pass(pass, 4, 256, 192, true, true, true, true);
+        const bool convolution = pass >= 1 && pass <= 4;
+        const auto expanded = [](const std::string& source) {
+            return source.find(") * s0_0_0.x + V4(") != std::string::npos &&
+                   source.find("M4(") == std::string::npos;
+        };
+        if (!Check(full == VulkanCuNNyShaders::Pass(pass, 4, 1, 1, true, false, false, true) &&
+                   !expanded(half) && (half != artwork) == convolution && expanded(artwork) == convolution &&
+                   expanded(screen) == convolution && expanded(layer) == convolution,
+                   "only FP16 CuNNy Conv1..4 expand matrix products across all source types"))
+            return 1;
 #ifdef VULKAN_TEST_SHADER_PACK
-    // Test the runtime lookup before any driver or disk cache can hide a miss.
+        if (!Check(Vulkan::HasBuiltinComputeShader(full), "missing FP32 CuNNy artwork shader") ||
+            !Check(!Vulkan::HasBuiltinComputeShader(half) && !Vulkan::HasBuiltinComputeShader(artwork) &&
+                   !Vulkan::HasBuiltinComputeShader(screen) &&
+                   !Vulkan::HasBuiltinComputeShader(layer), "optional FP16 CuNNy shaders must stay out of the pack"))
+            return 1;
+#endif
+    }
+#ifdef VULKAN_TEST_SHADER_PACK
+    // Cover the screen, artwork (with either alpha policy) and RGBA8 texture
+    // warmups. The optional final resize above 2x still uses the runtime cache.
+    for (bool denoise : {false, true})
+    for (unsigned pass = 0; pass <= 10; ++pass)
+    for (unsigned scale : {2u, 4u})
+    {
+        const auto packed = [&](bool artwork, bool preserveAlpha, bool texture) {
+            return Vulkan::HasBuiltinComputeShader(
+                VulkanArtCNNShaders::Pass(pass, scale, denoise, artwork, preserveAlpha, texture));
+        };
+        if (!Check(packed(false, false, false) && packed(true, false, false) &&
+                   packed(true, true, false) && packed(true, false, true), "missing FP32 ArtCNN warmup shader"))
+            return 1;
+    }
+    if (!Check(Vulkan::HasBuiltinComputeShader(VulkanShaders::CaptureCrossfadeBlend()) &&
+               Vulkan::HasBuiltinComputeShader(VulkanShaders::ScanoutArtworkPatch()), "missing scanout shaders"))
+        return 1;
+    for (int scale = 2; scale <= RendererSettings::MaxVulkanRasterScale; ++scale)
+        for (bool expand : {false, true})
+            if (!Check(Vulkan::HasBuiltinComputeShader(VulkanShaders::PostprocessingMasterBrightness(scale, expand)),
+                       "missing postprocessing brightness shader"))
+                return 1;
+
+    const std::string vertex = Vulkan::WindowShaders::Vertex;
+    const auto fragment = Vulkan::WindowShaders::Fragment();
+    if (!Check(Vulkan::HasBuiltinShader(vertex, VK_SHADER_STAGE_VERTEX_BIT), "missing window vertex shader") ||
+        !Check(Vulkan::HasBuiltinShader(fragment, VK_SHADER_STAGE_FRAGMENT_BIT), "missing window fragment shader") ||
+        !Check(!Vulkan::HasBuiltinShader(vertex, VK_SHADER_STAGE_FRAGMENT_BIT) &&
+               !Vulkan::HasBuiltinShader(fragment, VK_SHADER_STAGE_VERTEX_BIT) &&
+               !Vulkan::HasBuiltinComputeShader(vertex) && !Vulkan::HasBuiltinComputeShader(fragment),
+               "window shader lookup must match the requested stage"))
+        return 1;
     const auto model = VulkanShaders::TextureModelAlphaRepack(false);
     const auto spline = VulkanShaders::TextureModelAlphaRepack(true);
     if (!Check(model != spline, "model and Spline36 repack must remain distinct") ||

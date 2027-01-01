@@ -6,8 +6,12 @@
 #include <QOffscreenSurface>
 #include <QOpenGLContext>
 #include "GPU_OpenGL.h"
+#include "GLTextureAF.h"
+#include "GPU3D_TexcacheOpenGL.h"
 #endif
 #include "GPU3D_Vulkan.h"
+#include "VulkanTextureAF.h"
+#include "TextureSamplingTests.h"
 #include <tuple>
 #include "NDS.h"
 #include "GPU3D_TextureSamplingPolicy.h"
@@ -21,6 +25,8 @@
 #include <memory>
 #include <cstring>
 using namespace melonDS;
+using namespace melonDS::TextureSamplingTests;
+bool TestConnectedTextureAF(Vulkan::Context& context,Sampling sampling);
 bool TestVulkanNativeFilterIntegration();
 namespace {
 bool Check(bool ok,const char* why){if(!ok)std::fprintf(stderr,"Texture inset: %s\n",why);return ok;}
@@ -357,7 +363,8 @@ bool CoordinatePrecisionCases(Vulkan::Context& context)
     }
     return true;
 }
-bool AtlasCropCases(Vulkan::Context& context,bool sourceMips=false,bool nativeOnly=false,bool strict=false)
+bool AtlasCropCases(Vulkan::Context& context,bool sourceMips=false,bool nativeOnly=false,bool strict=false,
+                    Sampling sampling=Sampling::Trilinear)
 {
     auto nds=std::make_unique<NDS>();nds->Reset();auto& gpu=nds->GPU;
     gpu.MapVRAM_AB(0,0x83);gpu.MapVRAM_E(4,0x83);
@@ -410,7 +417,9 @@ bool AtlasCropCases(Vulkan::Context& context,bool sourceMips=false,bool nativeOn
         std::vector<u32> off;
         for(bool crop:{false,true,false})
         {
-            RendererSettings::TextureFilterSettings filter;filter.Anisotropy=4;filter.MipmapAlphaHandling=true;
+            Filter filter;
+            Configure(filter,sampling);
+            filter.MipmapAlphaHandling=true;
             filter.BinaryAlphaHandling=true;filter.TopologyAwareMipHandling=true;filter.MipmapSubrectHandling=crop;
             RendererSettings::TextureScalingSettings source;source.Enabled=scaling;source.QualityAlphaHandling=quality;source.SourceMips=sourceMips;
             const auto beforeSource=raster.GetTextureCacheStats().SourceMipUploads;
@@ -436,7 +445,21 @@ bool AtlasCropCases(Vulkan::Context& context,bool sourceMips=false,bool nativeOn
             // The two cropped triangles cover 1108 pixels. A single RGB6 step
             // in up to one percent of that artwork leaves its silhouette exact.
             const u32 allowed=croppedNeural ? (algorithm==RendererSettings::GLScaleAlgorithm::CuNNy4x32 ? 1u : 11u) : 0u;
-            if(!CompareTextureRaster(actual,gl,croppedNeural?4:0,allowed,4*allowed))return false;
+            if (sampling==Sampling::Hardware)
+            {
+                if (!CompareHardware("atlas",actual,gl,w)) return false;
+                // The two cells use different palette entries. Both centers
+                // must survive and select the right retained product.
+                for (const auto* image : {&actual,&gl})
+                {
+                    const u32 left=(*image)[scale*(27*w+23)];
+                    const u32 right=(*image)[scale*(27*w+31)];
+                    if (!Check((left&0xff00ff00u)==0xff000000u && (left&0xfc) &&
+                               (right&0xff0000ffu)==0xff000000u && (right&0xfc00),
+                               "hardware AF lost or exchanged atlas cells")) return false;
+                }
+            }
+            else if(!CompareTextureRaster(actual,gl,croppedNeural?4:0,allowed,4*allowed))return false;
 #endif
             const auto uploads=raster.GetTextureCacheStats().Uploads;raster.RenderFrame();std::vector<u32> repeated;
             if(!raster.ReadRasterRGBA(w,h,repeated)||!Check(actual==repeated&&uploads==raster.GetTextureCacheStats().Uploads,"atlas products change or reupload on reuse")||
@@ -475,7 +498,8 @@ bool AtlasCropCases(Vulkan::Context& context,bool sourceMips=false,bool nativeOn
         settings.ScaleFactor=4;
         settings.HiresCoordinates=settings.HighPrecisionTextureCoordinates=true;
         auto& filter=settings.TextureFilter;
-        filter.Anisotropy=4;filter.MipmapSubrectHandling=true;filter.MipmapAlphaHandling=true;
+        Configure(filter,sampling);
+        filter.MipmapSubrectHandling=true;filter.MipmapAlphaHandling=true;
         filter.BinaryAlphaHandling=true;
         auto& policy=settings.TextureScaling;
         policy.Enabled=true;policy.FrequentChangePolicy=true;policy.SourceMips=sourceMips;
@@ -502,6 +526,11 @@ bool AtlasCropCases(Vulkan::Context& context,bool sourceMips=false,bool nativeOn
             reference.Render();
             int gw,gh;std::vector<u32> gl;
             if(!reference.ReadWholeScene2DDebugView(0,WholeScene2DDebugView::Direct3D,gw,gh,gl)||w!=gw||h!=gh)return false;
+            if (sampling==Sampling::Hardware)
+            {
+                if (!CompareHardware("changing atlas",actual,gl,w)) return false;
+                continue;
+            }
             for(size_t i=0;i<actual.size();++i)if((actual[i]&0xFFFCFCFCu)!=(gl[i]&0xFFFCFCFCu)){
                 std::fprintf(stderr,"Changing atlas frame=%u sourceMips=%u pixel=%zu VK=%08x GL=%08x\n",frame,sourceMips,i,actual[i],gl[i]);return false;
             }
@@ -798,8 +827,126 @@ bool TextureMarginCases(Vulkan::Context& context)
     std::printf("Texture margins: %u exact scenes, %u visibly changed controls; retained products, off restoration and native/guest checks passed\n",cases,changed);
     return cases==16;
 }
-// A default mip upload flushes every layer in its Compute array. Removing
-// that polygon must leave the regenerated chain in place on later cache hits.
+#ifdef OGLRENDERER_ENABLED
+// A single white texel on black makes the tap positions observable. The
+// sampler is linear at LOD zero, so these are analytic bilinear weights,
+// independent of the driver's implementation of anisotropy.
+bool CheckManualFootprints()
+{
+    const auto source="#version 430\n"+TextureAF::ManualShader(4)+R"(
+layout(local_size_x=1) in;
+layout(binding=0) uniform sampler2DArray impulse;
+layout(std430,binding=1) buffer OutputValues { float value[]; };
+float sampleImpulse(vec2 x, vec2 y, bool inset)
+{
+    return ManualSample(impulse,vec3(3.5/8.,3.5/8.,0.),x/8.,y/8.,vec2(8.),
+                        inset ? vec2(3.5/8.) : vec2(0.), inset ? vec2(6.5/8.) : vec2(0.)).r;
+}
+void main()
+{
+    vec2 y=vec2(0.,1.);
+    value[0]=sampleImpulse(vec2(1.000001,0.),y,false);
+    value[1]=sampleImpulse(vec2(2.000001,0.),y,false);
+    value[2]=sampleImpulse(vec2(1.25,0.),y,false);
+    value[3]=sampleImpulse(vec2(1.5,-1.5),vec2(0.),false);
+    value[4]=sampleImpulse(vec2(-2.,0.),y,true);
+    value[5]=sampleImpulse(vec2(0.),vec2(0.),false);
+}
+)";
+    const char* text=source.c_str();
+    const GLuint program=glCreateShaderProgramv(GL_COMPUTE_SHADER,1,&text);
+    GLint linked=0;
+    glGetProgramiv(program,GL_LINK_STATUS,&linked);
+    if (!linked)
+    {
+        char message[1024]{};
+        glGetProgramInfoLog(program,sizeof(message),nullptr,message);
+        std::fprintf(stderr,"Manual AF probe link failure %s\n",message);
+        glDeleteProgram(program);
+        return false;
+    }
+    // The test owns a fresh GL context, before the first renderer is created.
+    GLuint tex,buffer;
+    glGenTextures(1,&tex);
+    glBindTexture(GL_TEXTURE_2D_ARRAY,tex);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+    u8 pixels[64]{};
+    pixels[3*8+3]=255;
+    glTexImage3D(GL_TEXTURE_2D_ARRAY,0,GL_R8,8,8,1,0,GL_RED,GL_UNSIGNED_BYTE,pixels);
+    constexpr float expected[]={1.f,0.5f,0.6875f,0.5f,0.75f,1.f};
+    float values[std::size(expected)]{};
+    glGenBuffers(1,&buffer);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER,1,buffer);
+    glBufferData(GL_SHADER_STORAGE_BUFFER,sizeof(values),values,GL_STREAM_READ);
+    glUseProgram(program);
+    glDispatchCompute(1,1,1);
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER,0,sizeof(values),values);
+    glUseProgram(0);
+    glDeleteProgram(program);
+    glDeleteBuffers(1,&buffer);
+    glDeleteTextures(1,&tex);
+    for (size_t i=0;i<std::size(values);++i)
+    {
+        // Allow one 8-bit interpolation step, including on rotated axes.
+        if (std::abs(values[i]-expected[i])<=1.f/255.f) continue;
+        std::fprintf(stderr,"Manual AF footprint %zu returned %f, expected %f\n",i,values[i],expected[i]);
+        return false;
+    }
+    return Check(glGetError()==GL_NO_ERROR,"manual AF probe GL error");
+}
+
+bool CheckComputeSamplerAndMipIsolation()
+{
+    GLuint samplers[18];
+    glGenSamplers(18,samplers);
+    GLfloat cap=1.f;
+    const bool supported=OpenGL::HasSamplerAnisotropy();
+    if (supported) glGetFloatv(0x84FF,&cap);
+    bool valid=true;
+    for (int requested : {1,0,2,4,8,16,32,0,1})
+    {
+        RendererSettings::TextureFilterSettings settings{};
+        settings.Anisotropy=requested;
+        OpenGL::ConfigureComputeSamplers(samplers,settings);
+        for (int i=0;i<18;++i)
+        {
+            GLfloat actual=1.f;
+            if (supported) glGetSamplerParameterfv(samplers[i],0x84FE,&actual);
+            valid &= actual==(i<9 ? std::min(float(std::max(1,requested)),cap) : 1.f);
+        }
+        GLint filter=0;
+        glGetSamplerParameteriv(samplers[0],GL_TEXTURE_MIN_FILTER,&filter);
+        valid &= filter==(requested!=1 ? GL_LINEAR_MIPMAP_LINEAR : GL_NEAREST);
+    }
+    glDeleteSamplers(18,samplers);
+    if (!Check(valid && glGetError()==GL_NO_ERROR,"Compute sampler cap or reset")) return false;
+
+    TexcacheOpenGLLoader loader(true);
+    loader.SetFilterableSampling(true);
+    loader.SetFilterableMipAlphaHandling(true);
+    const GLuint texture=loader.GenerateTexture(64,64,2,1);
+    std::vector<u32> red(4096,0xff0000ffu), green(4096,0xff00ff00u), pixels(2048);
+    for (u32 custom : {0u,1u})
+    {
+        // Reuse an already queued layer for a custom chain before flushing.
+        loader.UploadTexture(texture,64,64,custom,green.data());
+        loader.UploadTextureLevel(texture,64,64,custom,0,green.data());
+        loader.UploadTextureLevel(texture,32,32,custom,1,red.data());
+        loader.UploadTexture(texture,64,64,1-custom,green.data());
+        loader.FlushPendingMipmaps();
+        glBindTexture(GL_TEXTURE_2D_ARRAY,texture);
+        glGetTexImage(GL_TEXTURE_2D_ARRAY,1,GL_RGBA,GL_UNSIGNED_BYTE,pixels.data());
+        for (u32 i=0;i<1024;++i)
+            valid &= pixels[custom*1024+i]==red[i] && pixels[(1-custom)*1024+i]==green[i];
+    }
+    loader.DeleteTexture(texture);
+    return Check(valid && glGetError()==GL_NO_ERROR,"custom mip overwritten or ordinary sibling missing");
+}
+#endif
+
+// Removing the second polygon must expose the original custom mip unchanged.
 bool MixedTextureMipArray(Vulkan::Context& context)
 {
 #ifdef OGLRENDERER_ENABLED
@@ -868,14 +1015,15 @@ bool MixedTextureMipArray(Vulkan::Context& context)
             w != gw || h != gh || !CompareTextureRaster(actual, golden, 0, 0, 0))
             return false;
         if (isolated.empty()) isolated = golden;
-        else if (count == 1 && !Check(isolated != golden, "mixed array did not alter the retained cutout"))
+        else if (count == 1 && !Check(isolated == golden, "sibling upload changed the retained cutout"))
             return false;
     }
 #endif
     return true;
 }
 
-bool NativeAlphaMipCases(Vulkan::Context& context,bool scaled=false,bool sourceMips=false,bool alphaAware=true,u32 overrides=0,bool legacy=false,bool strict=false)
+bool NativeAlphaMipCases(Vulkan::Context& context,bool scaled=false,bool sourceMips=false,bool alphaAware=true,u32 overrides=0,bool legacy=false,bool strict=false,
+                         Sampling sampling=Sampling::Trilinear)
 {
     auto nds=std::make_unique<NDS>();nds->Reset();auto& gpu=nds->GPU;
     gpu.MapVRAM_AB(0,0x83);gpu.MapVRAM_AB(1,0x8B);gpu.MapVRAM_E(4,0x83);
@@ -930,7 +1078,8 @@ bool NativeAlphaMipCases(Vulkan::Context& context,bool scaled=false,bool sourceM
             // covered separately against GL, rather than requiring a fallback.
             {
                 const u32 controlScale=3;
-                RendererSettings::TextureFilterSettings filter;filter.Anisotropy=4;
+                Filter filter;
+                Configure(filter,sampling);
                 filter.MipmapAlphaHandling=true;
                 RendererSettings::TextureScalingSettings policy;
                 raster.SetRenderSettings(controlScale,false,true,RendererSettings::GLScaleAlgorithm::Spline36,
@@ -954,7 +1103,9 @@ bool NativeAlphaMipCases(Vulkan::Context& context,bool scaled=false,bool sourceM
             std::vector{RendererSettings::GLScaleAlgorithm::Spline36})
         for(bool quality:{false,true})
         {
-            RendererSettings::TextureFilterSettings filter;filter.Anisotropy=filtered?4:1;filter.MipmapAlphaHandling=alphaAware;
+            Filter filter;
+            if (filtered) Configure(filter,sampling);
+            filter.MipmapAlphaHandling=alphaAware;
             filter.BinaryAlphaHandling=true;filter.TopologyAwareMipHandling=!sourceMips&&sourceCase==1;
             if(overrides){filter.TopologyAwareMipHandling=(overrides&1)!=0;filter.MipmapSubrectHandling=(overrides&2)!=0;}
             RendererSettings::TextureScalingSettings sourcePolicy;sourcePolicy.QualityAlphaHandling=quality;
@@ -974,6 +1125,7 @@ bool NativeAlphaMipCases(Vulkan::Context& context,bool scaled=false,bool sourceM
             raster.RenderFrame();n=raster.ReadNativeRaster();if(!Check(n&&std::equal(native.begin(),native.end(),n),"alpha-aware mips alter native raster"))return false;
             std::vector<u32> actual;int w,h;if(!raster.ReadRasterRGBA(w,h,actual))return false;
             const bool built=raster.GetTextureCacheStats().AlphaMipUploads>before;
+            if(sourceMips&&filtered&&!Check(!built,"alpha mips overrode the requested source chain"))return false;
             if(!sourceMips&&alphaAware&&filtered&&!Check(sourceCase==1?!built:built,"alpha-aware/topology fallback admission differs"))return false;
             if(sourceMips&&filtered&&!Check(raster.GetTextureCacheStats().SourceMipUploads>beforeSource,
                 "native-source mip policy did not create a retained product"))return false;
@@ -994,7 +1146,18 @@ bool NativeAlphaMipCases(Vulkan::Context& context,bool scaled=false,bool sourceM
             const bool neuralMip = unpaddedMip && algorithm == RendererSettings::GLScaleAlgorithm::CuNNy4x32;
             const bool filteredMip = unpaddedMip && filtered && scale == 3;
             const u32 maxChannel = neuralMip ? 12 : filteredMip ? 8 : 0;
-            if (!CompareTextureRaster(actual, gl, maxChannel, maxChannel ? 2 : 0, maxChannel * 2))
+            if (sampling==Sampling::Hardware)
+            {
+                // The fragmented source is below the binary cutoff at every pixel.
+                if (!CompareHardware("scaled mips",actual,gl,w,sourceCase!=1)) return false;
+                if (sourceCase!=1)
+                {
+                    const size_t center=scale*(26*w+22);
+                    if (!Check((actual[center]&gl[center]&0xfc00)!=0,
+                               "hardware AF lost the green center of the cutout")) return false;
+                }
+            }
+            else if (!CompareTextureRaster(actual, gl, maxChannel, maxChannel ? 2 : 0, maxChannel * 2))
             {
                 std::fprintf(stderr, "Texture mip raster differs: model=%u scale=%u source=%u filtered=%d alphaAware=%d quality=%d\n",
                     static_cast<u32>(algorithm), scale, sourceCase, filtered, alphaAware, quality);
@@ -1040,6 +1203,110 @@ bool NativeAlphaMipCases(Vulkan::Context& context,bool scaled=false,bool sourceM
     );
     return cases==(legacy?(sourceMips?48:72):overrides?32:sourceMips?(alphaAware?24:28):scaled?36:6);
 }
+// At level zero the inset should keep linear filtering within the red cell.
+// When minified, the odd-aligned cell has green neighbours baked into the
+// full sheet's first mip. Only the isolated mip chain is required to stay red.
+bool SpriteAtlasEdges(Vulkan::Context& context,Sampling sampling)
+{
+    auto nds=std::make_unique<NDS>();nds->Reset();
+    auto& gpu=nds->GPU;
+    gpu.MapVRAM_AB(0,0x83);gpu.MapVRAM_E(4,0x83);
+    auto* palette=reinterpret_cast<u16*>(gpu.VRAM_E);
+    palette[1]=31;palette[2]=31<<5;
+    for (int y=0;y<16;++y) for (int x=0;x<16;++x)
+        gpu.VRAM_A[y*16+x]=(x>=3 && x<11 && y>=3 && y<11) ? 1 : 2;
+    gpu.VRAMDirty[0][0]=true;gpu.VRAMDirty[4][0]=true;
+    const std::vector<u8> guest(gpu.VRAM_A,gpu.VRAM_A+256);
+    melonDS::Polygon p{};
+    Vertex v[4]{};
+    p.NumVertices=4;p.VBottom=2;p.FacingView=true;p.Attr=31u<<16;
+    p.TexParam=(4u<<26)|(1u<<20)|(1u<<23);
+    gpu.GPU3D.RenderPolygonRAM[0]=&p;gpu.GPU3D.RenderNumPolygons=1;
+    gpu.GPU3D.RenderDispCnt=1;gpu.GPU3D.RenderClearAttr2=0x7fff;
+    VulkanRenderer3D raster(gpu.GPU3D,context);
+    if (!raster.Init()) return false;
+#ifdef OGLRENDERER_ENABLED
+    InsetReference reference(*nds);
+    if (!reference.Init()) return false;
+#endif
+    for (bool magnify:{true,false})
+    for (bool flip:{false,true})
+    {
+        const int edge=magnify ? 8 : 2;
+        for (int i=0;i<4;++i)
+        {
+            p.Vertices[i]=&v[i];p.FinalW[i]=1024;p.FinalZ[i]=0x400000;
+            const bool right=i>=2, bottom=i==1 || i==2;
+            v[i].FinalPosition[0]=20+edge*right;
+            v[i].FinalPosition[1]=24+edge*bottom;
+            for (int axis=0;axis<2;++axis) v[i].HiresPosition[axis]=16*v[i].FinalPosition[axis];
+            v[i].TexCoords[0]=16*((right!=flip)?11:3);
+            v[i].TexCoords[1]=16*(bottom?11:3);
+            for (auto& c:v[i].FinalColor) c=511;
+        }
+        std::vector<u32> control,native;
+        // The inset protects level zero. Smaller mips may already contain
+        // neighbour colors, so measure that case separately.
+        for (bool inset:{false,true,false})
+        {
+            Filter filter;
+            Configure(filter,sampling);
+            filter.MipmapAlphaHandling=true;
+            filter.SpriteUVInset=inset;
+            raster.SetRenderSettings(2,false,false,RendererSettings::GLScaleAlgorithm::Spline36,
+                RendererSettings::TextureAlpha::Bilinear,false,filter.SpriteUVInset,filter);
+            raster.RenderFrame();
+            const u32* n=raster.ReadNativeRaster();
+            if (!n) return false;
+            if (native.empty()) native.assign(n,n+256*192);
+            if (!Check(std::equal(native.begin(),native.end(),n),"sprite inset changed native pixels")) return false;
+            std::vector<u32> image;
+            int w,h;
+            if (!raster.ReadRasterRGBA(w,h,image) || w!=512 || h!=384) return false;
+#ifdef OGLRENDERER_ENABLED
+            if (magnify)
+            {
+                RendererSettings settings{};
+                settings.ScaleFactor=2;
+                settings.HiresCoordinates=settings.HighPrecisionTextureCoordinates=true;
+                settings.TextureFilter=filter;
+                reference.SetRenderSettings(settings);
+                int step,total;
+                while (reference.NeedsShaderCompile()) reference.ShaderCompileStep(step,total);
+                reference.Render();
+                std::vector<u32> gl;
+                int gw,gh;
+                if (!reference.ReadWholeScene2DDebugView(0,WholeScene2DDebugView::Direct3D,gw,gh,gl) ||
+                    gw!=w || gh!=h || !CompareTextureRaster(image,gl,0,0,0)) return false;
+            }
+#endif
+            int green=0;
+            for (int y=48;y<48+2*edge;++y) for (int x=40;x<40+2*edge;++x)
+            {
+                const u32 pixel=image[y*w+x];
+                green+=(pixel&0xfc00)!=0;
+                if (!Check((pixel>>24)==0xff,"sprite lost coverage")) return false;
+                if (magnify && inset && !Check((pixel&0xfffcfcfcu)==0xff0000fcu,
+                                      "protected sprite lost coverage or sampled its neighbour")) return false;
+            }
+            if (inset)
+            {
+                if (!magnify) std::printf("Atlas minified inset only, flipped=%d, %d of %d pixels contain neighbour green\n",
+                                          flip,green,4*edge*edge);
+            }
+            else if (control.empty())
+            {
+                control=image;
+                if (magnify && !Check(green>0,"unclamped control never sampled the neighbour")) return false;
+                std::printf("Atlas %s, flipped=%d, %d of %d pixels contain neighbour green\n",
+                            magnify ? "inset off" : "minified inset off",flip,green,4*edge*edge);
+            }
+            else if (!Check(control==image,"toggle failed to restore the original samples")) return false;
+        }
+    }
+    return Check(std::equal(guest.begin(),guest.end(),gpu.VRAM_A),"sprite inset modified guest bytes");
+}
+
 bool Cases(Vulkan::Context& context,bool filtered,bool strictMulticolor=false)
 {
     auto nds=std::make_unique<NDS>();nds->Reset();auto& gpu=nds->GPU;
@@ -1123,7 +1390,7 @@ int RunVulkanTextureInsetTests()
     if(!gladLoadGL())return 77;
 #endif
     Vulkan::Context context;if(!context.Init())return 77;
-    return CoordinatePrecisionCases(context)&&Cases(context,false)?0:1;
+    return CoordinatePrecisionCases(context)&&Cases(context,false)&&SpriteAtlasEdges(context,Sampling::Trilinear)?0:1;
 }
 int RunVulkanTextureMipTests(bool strictMulticolor)
 {
@@ -1145,8 +1412,36 @@ int RunVulkanTextureAlphaMipTests(int mode)
     QOpenGLContext gl;gl.setFormat(format);if(!gl.create())return 77;
     QOffscreenSurface surface;surface.setFormat(gl.format());surface.create();if(!gl.makeCurrent(&surface))return 77;
     if(!gladLoadGL())return 77;
+    if (mode==1 && !CheckComputeSamplerAndMipIsolation()) return 1;
 #endif
     Vulkan::Context context;if(!context.Init())return 77;
+    if (mode==15 || mode==16)
+    {
+#ifndef OGLRENDERER_ENABLED
+        return 77;
+#else
+        const Sampling sampling=mode==15 ? Sampling::Manual : Sampling::Hardware;
+        if (sampling==Sampling::Manual &&
+            (!CheckManualFootprints() || !SpriteAtlasEdges(context,sampling))) return 1;
+        if (sampling==Sampling::Hardware)
+        {
+            GLfloat limit=1;
+            if (OpenGL::HasSamplerAnisotropy()) glGetFloatv(0x84ff,&limit);
+            const float vkLevel=std::min(4.f,context.MaxSamplerAnisotropy());
+            const float glLevel=std::min(4.f,limit);
+            std::printf("Requested 4x AF, Vulkan %.1fx, Compute %.1fx\n",vkLevel,glLevel);
+            if (vkLevel<=1 || glLevel<=1) return 77;
+            if (!CheckComputeSamplerAndMipIsolation() ||
+                !Check(Vulkan::AFProbe(context).Run(vkLevel)==TextureAF::Result::Passed,
+                       "Vulkan hardware AF gradient or layer probe failed") ||
+                !Check(OpenGL::ProbeAF(true,glLevel)==TextureAF::Result::Passed,
+                       "Compute hardware AF gradient or layer probe failed")) return 1;
+        }
+        return AtlasCropCases(context,false,false,false,sampling) &&
+               NativeAlphaMipCases(context,true,false,true,0,false,false,sampling) &&
+               TestConnectedTextureAF(context,sampling) ? 0 : 1;
+#endif
+    }
     if(mode==2)return AtlasCropCases(context)?0:1;
     if(mode==3)return NativeAlphaMipCases(context,true,true)?0:1;
     if(mode==4)return TextureMarginCases(context)&&TextureMarginCacheCases(context)?0:1;
@@ -1160,5 +1455,7 @@ int RunVulkanTextureAlphaMipTests(int mode)
     if(mode==10)return NativeAlphaMipCases(context,true,false,false,0,true)?0:1;
     if(mode==11)return NativeAlphaMipCases(context,true,false,true,0,true)?0:1;
     if(mode==12)return NativeAlphaMipCases(context,true,true,false,0,true)?0:1;
-    return (mode != 1 || (ScaledMipProducts(context) && MixedTextureMipArray(context)))&&NativeAlphaMipCases(context,mode==1)?0:1;
+    if (mode==1) return ScaledMipProducts(context) && MixedTextureMipArray(context) &&
+        NativeAlphaMipCases(context,true) ? 0 : 1;
+    return NativeAlphaMipCases(context)?0:1;
 }

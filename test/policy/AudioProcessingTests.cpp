@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "PolicyTestHarness.h"
+#include "SPU.h"
 #include "frontend/qt_sdl/AudioLowPass.h"
 #include "frontend/qt_sdl/AudioSpeed.h"
 #include "frontend/qt_sdl/AudioStreamRamp.h"
@@ -75,6 +76,89 @@ SyncCadence SimulateAudioSync(int callbackFrames, int renderUS)
     }
     return {frames / 20.0, missing};
 }
+}
+
+POLICY_TEST(AudioBitDepthDefaultsAndHardwareSelection)
+{
+    using namespace melonDS;
+    CHECK(DefaultAudioBitDepth == AudioBitDepth::_16Bit);
+    // Saved profiles and the Qt dropdown use these indices.
+    constexpr auto automatic = static_cast<AudioBitDepth>(0);
+    constexpr auto ten = static_cast<AudioBitDepth>(1);
+    constexpr auto sixteen = static_cast<AudioBitDepth>(2);
+    CHECK(Use10BitAudio(automatic, 0));  // DS
+    CHECK(!Use10BitAudio(automatic, 1)); // DSi
+    for (int console : {0, 1})
+    {
+        CHECK(Use10BitAudio(ten, console));
+        CHECK(!Use10BitAudio(sixteen, console));
+    }
+}
+
+POLICY_TEST(AudioRateControlBoundsAndReset)
+{
+    AudioRateControl control;
+    const double nominal = audioComputeOutputSkew(60.0);
+    for (int queued : {0, 2047})
+    {
+        control.Reset();
+        double ratio = nominal / control.Update(queued, 2047, 48000, 60.0);
+        CHECK(std::abs(ratio - 1.0) < 0.0004); // isolated stall
+        for (int frame = 0; frame < 600; ++frame)
+            ratio = nominal / control.Update(queued, 2047, 48000, 60.0);
+        CHECK(std::abs(ratio - (queued ? 0.995 : 1.005)) < 1e-10);
+        control.Reset();
+        CHECK_EQ(control.Update(624, 2048, 48000, 60.0), nominal);
+    }
+    // No headroom for a nominal frame, or the blip buffer's safe limit.
+    CHECK_EQ(control.Update(0, 512, 48000, 60.0), nominal);
+    CHECK_EQ(control.Update(0, 4095, 48000, 10.0), kMinOutputSkew);
+}
+
+POLICY_TEST(AudioRateControlTracksDisplayDrift)
+{
+    // Five minutes at the observed refresh rate, its opposite, and an exact
+    // clock match. Model the producer's bursts and 512-frame device reads.
+    for (double fps : {59.951, 60.049, 60.0})
+    {
+        for (bool enabled : {false, true})
+        {
+            AudioRateControl control;
+            const double nominal = audioComputeOutputSkew(60.0);
+            double queued = 624.0;
+            double pending = 0.0;
+            double lost = 0.0;
+            double missing = 0.0;
+            double sum = 0.0;
+            for (int frame = 0; frame < 18000; ++frame)
+            {
+                const double ratio = enabled ?
+                    nominal / control.Update(static_cast<int>(queued), 2047, 48000, 60.0) : 1.0;
+                queued += 800.0 * ratio;
+                if (queued > 2047.0)
+                {
+                    lost += queued - 2047.0;
+                    queued = 2047.0;
+                }
+                pending += 48000.0 / fps;
+                while (pending >= 512.0)
+                {
+                    missing += std::max(0.0, 512.0 - queued);
+                    queued = std::max(0.0, queued - 512.0);
+                    pending -= 512.0;
+                }
+                if (frame >= 9000) sum += ratio;
+            }
+            if (enabled)
+            {
+                CHECK_EQ(lost, 0.0);
+                CHECK_EQ(missing, 0.0);
+                CHECK(std::abs(sum / 9000.0 - 60.0 / fps) < 0.00001);
+            }
+            else if (fps < 60.0) CHECK(missing > 10000.0);
+            else if (fps > 60.0) CHECK(lost > 10000.0);
+        }
+    }
 }
 
 POLICY_TEST(AudioSyncMaintainsNormalSpeedWithBatchedCallbacks)

@@ -76,6 +76,8 @@ public:
         VkImageView ScanoutLCDRaster = VK_NULL_HANDLE;
         std::function<void(VkCommandBuffer)> PrepareScanoutSource;
         std::function<void(VkCommandBuffer,VkBuffer)> CopySavedRows;
+        VkBuffer ReadbackTarget = VK_NULL_HANDLE;
+        VkBufferCopy ReadbackRegion {};
     };
     bool Submit(VkImageView raster, const CaptureTransfers& capture);
     VkDescriptorBufferInfo GetOutput() const { return {Output.Handle,0,Output.Size}; }

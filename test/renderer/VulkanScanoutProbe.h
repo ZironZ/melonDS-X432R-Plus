@@ -10,7 +10,15 @@ namespace melonDS
 // Inspect the actual scanout resources without deriving another renderer.
 struct VulkanScanoutProbe
 {
+    static std::array<int,4> BlendedPatch(VulkanScanoutRenderer& renderer,u32 screen)
+    {
+        const auto patch=renderer.GetPresentationDemand().ArtworkPatch[screen];
+        return {patch.Left,patch.Top,patch.Right,patch.Bottom};
+    }
+
+    static bool HasSpritePlanes(const VulkanScanoutRenderer& renderer) { return bool(renderer.SpritePlanes); }
     static VulkanMoviePresentation* Movies(VulkanScanoutRenderer& renderer) { return renderer.Movies.get(); }
+    static const Vulkan::Context& Context(const VulkanScanoutRenderer& renderer) { return renderer.Context; }
     static VkPipeline PresentationPipeline(const VulkanScanoutRenderer& renderer)
     {
         return renderer.Presentation ? renderer.Presentation->Pipeline : VK_NULL_HANDLE;

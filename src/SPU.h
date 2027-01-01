@@ -19,6 +19,9 @@
 #ifndef SPU_H
 #define SPU_H
 
+#include <array>
+#include <atomic>
+
 #include "Savestate.h"
 #include "Platform.h"
 
@@ -42,6 +45,14 @@ enum class AudioBitDepth
     _10Bit,
     _16Bit,
 };
+
+inline constexpr AudioBitDepth DefaultAudioBitDepth = AudioBitDepth::_16Bit;
+
+constexpr bool Use10BitAudio(AudioBitDepth depth, int consoleType)
+{
+    return depth == AudioBitDepth::_10Bit ||
+           (depth == AudioBitDepth::Auto && consoleType == 0);
+}
 
 enum class AudioInterpolation
 {
@@ -251,6 +262,8 @@ public:
     void DrainOutput();
     void InitOutput();
     int GetOutputSize() const;
+    // Stereo frames. One slot stays empty to distinguish full from empty.
+    int GetOutputCapacity() const { return OutputBufferSize ? OutputBufferSize - 1 : 0; }
     void Sync(bool wait);
     int ReadOutput(s16* data, int samples);
     void SetOutputSampleRate(double rate);
@@ -286,7 +299,8 @@ private:
     u8 MasterVolume = 0;
     u16 Bias = 0;
     bool ApplyBias = true;
-    bool Degrade10Bit = false;
+    // The frontend can change output precision while the mixer is running.
+    std::atomic<bool> Degrade10Bit{false};
     bool Mute;
 
     std::array<SPUChannel, 16> Channels;

@@ -21,14 +21,18 @@ class GLMoviePresentation
             Texture.DeleteTexture(Array);
     }
 
-    void Configure(const RendererSettings &settings, bool compute)
+    void Configure(const RendererSettings &settings, bool compute,
+                   const TexcacheOpenGLLoader::SharedScalePrograms& sharedPrograms = {})
     {
         const auto algorithm = RendererSettings::SupportedScaleAlgorithm(
             RendererSettings::CutsceneAlgorithm(RendererSettings::ResolveCutsceneScaler(
                 settings.CutsceneScaler, settings.WholeScene2D.Algorithm)), GLAD_GL_VERSION_4_3);
-        const bool filtered = settings.TextureFilter.Anisotropy > 1;
+        const bool filtered = settings.TextureFilter.Filtered();
         const int format = !compute && settings.ReadableTextureCache ? outputFmt_RGBA8 : outputFmt_RGB6A5;
         const bool modeChanged = Detector.Configure(settings.CutsceneTextures);
+        Direct.SetSharedScalePrograms(sharedPrograms);
+        Sub.SetSharedScalePrograms(sharedPrograms);
+        Texture.SetSharedScalePrograms(sharedPrograms);
         if (!modeChanged && Scale == settings.ScaleFactor && algorithm == Direct.ScalingAlgorithm() &&
             filtered == Texture.FilterableSamplingEnabled() && format == Texture.PreferredOutputFormat())
             return;

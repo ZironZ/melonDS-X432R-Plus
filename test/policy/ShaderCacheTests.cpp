@@ -80,6 +80,33 @@ POLICY_TEST(ShaderCacheSeparateNamespacesIntegrityAndLegacySlots)
     CHECK(Read(GL, id) == data);
 }
 
+POLICY_TEST(VulkanPipelineStorageIsIndependentAndChecksIntegrity)
+{
+    Fixture f;
+    constexpr Backend pipelines = Backend::VulkanPipeline;
+    constexpr Key id{10, 12};
+    const std::vector<u8> shader{1, 2, 3}, data{4, 5, 6, 7};
+    Write(VK, id, shader.data(), shader.size());
+    CHECK(Read(pipelines, id).empty());
+    Write(pipelines, id, data.data(), data.size());
+    CHECK(Read(pipelines, id) == data);
+    CHECK(Read(VK, id) == shader);
+    const auto dir = Root / "vulkan-pipeline-cache";
+    const auto file = dir / "000000000000000c000000000000000a.bin";
+    fs::rename(file, dir / "10.bin");
+    CHECK(Read(pipelines, id).empty()); // Only SPIR-V uses legacy slots.
+    fs::rename(dir / "10.bin", file);
+    std::fstream(file, std::ios::in | std::ios::out | std::ios::binary).seekp(-1, std::ios::end).put('x');
+    CHECK(Read(pipelines, id).empty());
+    fs::resize_file(file, 2);
+    CHECK(Read(pipelines, id).empty());
+    Write(pipelines, id, data.data(), data.size());
+    CHECK(Read(pipelines, id) == data);
+    fs::resize_file(file, MaxEntryBytes + 100);
+    CHECK(Read(pipelines, id).empty());
+    CHECK(Read(VK, id) == shader);
+}
+
 POLICY_TEST(ShaderCacheReclaimsLeastRecentFilesWithoutTouchingOtherData)
 {
     Fixture f;

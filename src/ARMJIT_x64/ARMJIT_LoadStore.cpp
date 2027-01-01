@@ -647,7 +647,7 @@ s32 Compiler::Comp_MemAccessBlock(int rn, BitSet16 regs, bool store, bool preinc
         SwitchToNearCode();
     }
 
-    if (!store && regs[15])
+    if (!store && regs[15] && !usermode)
     {
         if (Num == 1)
         {
@@ -656,7 +656,7 @@ s32 Compiler::Comp_MemAccessBlock(int rn, BitSet16 regs, bool store, bool preinc
             else
                 AND(32, MapReg(15), Imm8(0xFE));
         }
-        Comp_JumpTo(MapReg(15).GetSimpleReg(), usermode);
+        Comp_JumpTo(MapReg(15).GetSimpleReg());
     }
 
     return offset;
@@ -766,6 +766,10 @@ void Compiler::A_Comp_LDM_STM()
 
     if (writeback && offset)
         ADD(32, rn, Imm32(offset));
+
+    // LDM with S and PC restores CPSR. Write back to the old register bank first.
+    if (load && usermode && regs[15])
+        Comp_JumpTo(MapReg(15).GetSimpleReg(), true);
 }
 
 void Compiler::T_Comp_MemImm()

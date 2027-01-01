@@ -27,8 +27,13 @@ GitHub-hosted machines, with virtual machines for BSD.
 ## Coverage
 
 - **Windows:** x64 and ARM64 builds, with policy and debug-export tests.
-- **Ubuntu:** x64 and ARM64 builds, with the full CTest suite. Shader and
-  renderer-lifetime tests run under Xvfb with Mesa software OpenGL.
+  A separate job builds the Windows 7 SP1 x64 package with Qt 5. It checks
+  DLL imports, extracts the ZIP and runs the video settings and JIT instance
+  tests on the hosted Windows runner.
+- **Ubuntu:** x64 and ARM64 builds run CTest under Xvfb with Mesa software
+  OpenGL. CTest excludes tests whose names start with `vulkan-`. A separate
+  Vulkan smoke test runs on both the installed executable and the packaged
+  AppImage using Mesa Lavapipe.
 - **macOS:** Intel and Apple Silicon builds, with policy and debug-export tests.
   A separate job combines the builds into a universal app and checks its
   architectures and ad hoc signature.
@@ -59,6 +64,8 @@ Packages use upstream melonDS's platform formats, with `README.md` and
 `LICENSE` alongside the application in every ZIP, without an enclosing folder:
 
 - **Windows:** a ZIP containing `melonDS.exe`.
+  For Windows 7 SP1 x64, download `melonDS-windows-7-x86_64.zip` and extract
+  the whole ZIP. The emulator needs the included DLLs and plugin folders.
 - **Linux AppImage (recommended):** a ZIP containing the `.AppImage`.
 - **Ubuntu and BSD:** a ZIP containing `melonDS`, requiring system libraries.
 - **macOS:** a ZIP containing `melonDS.app`, including a universal build.

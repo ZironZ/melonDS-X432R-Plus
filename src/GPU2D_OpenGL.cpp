@@ -61,8 +61,6 @@ namespace melonDS
 {
 
 using GL2D::glDefaultTexParams;
-using GL2D::SetUniform1iIfPresent;
-using GL2D::SetUniform2iIfPresent;
 using Platform::Log;
 using Platform::LogLevel;
 
@@ -2216,6 +2214,7 @@ GLRenderer2D::~GLRenderer2D()
 void GLRenderer2D::Reset()
 {
     WholeSceneBatchedBlend = false;
+    WindowBatchLimit = 0;
     CurrentNativeInput = FilteredNativeInput = RetainedForegroundInput = 0;
     SpriteInputRows = {};
     BGTextureRevisions = {};
@@ -2539,8 +2538,7 @@ bool GLRenderer2D::EnsureStrictAffineSupersampleTargets(int width, int height)
         return true;
     }
 
-    GLint maxTextureSize = 0;
-    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTextureSize);
+    const GLint maxTextureSize = Parent.MaxTextureSize();
     if (width > maxTextureSize || height > maxTextureSize)
         return false;
 
@@ -3536,6 +3534,29 @@ bool GLRenderer2D::IsWholeSceneHybridPresentationGuardActive(int ystart, int yen
         return false;
     }
 
+    if (GPU2D.Num &&
+        dispmode == 1 &&
+        Parent.HasMainVRAMDisplayCaptureFinalRoute() &&
+        CanUseWholeSceneCaptureOnlyHighResPath(ystart, yend))
+    {
+        bool screenSwap = false;
+        if (Parent.GetFinalPassScreenSwapForRange(ystart, yend, screenSwap))
+            return false;
+    }
+
+    if (dispmode == 1 &&
+        Parent.HasRecentMainVRAMDisplayCaptureReplacementBypass())
+    {
+        bool screenSwap = false;
+        const auto* mainRenderer = dynamic_cast<const GLRenderer2D*>(Parent.Rend2D_A.get());
+        if (mainRenderer &&
+            (((mainRenderer->DispCnt >> 16) & 0x3u) == 1) &&
+            Parent.GetFinalPassScreenSwapForRange(ystart, yend, screenSwap))
+        {
+            return false;
+        }
+    }
+
     if (!Parent.IsFinalPresentationTransitionGuardActiveForRange(ystart, yend))
         return false;
 
@@ -4141,6 +4162,22 @@ bool GLRenderer2D::HasOnlyFullDisplayCaptureFromSourceABGLayers() const
 
 bool GLRenderer2D::HasWholeSceneHighResCaptureBackedOBJReplacement(int ystart, int yend) const
 {
+    if (ystart < 0 || ystart >= yend || yend > 192 || (DispCnt & 0xE000u) != 0)
+        return false;
+
+    for (int y = ystart; y < yend; ++y)
+    {
+        const auto& row = ScanlineConfig.uScanline[y];
+        if (row.WinMask || (row.OBJWindowEnabled & 1u))
+            return false;
+
+        using namespace CapturePresentation;
+        const auto effect = ClassifyEffect(0xD0u, 32u, row.BlendCnt,
+                                           row.BlendCoef[0], row.BlendCoef[1], row.BlendCoef[2]);
+        if (Select(false, effect, Effect::None, false, false) == Product::Native)
+            return false;
+    }
+
     const VisibleOBJCaptureDebug debug = BuildVisibleOBJCaptureDebug();
     const bool fullFrameRange = ystart == 0 && yend == 192;
     const bool trackedVRAMDisplayRoute =
@@ -5407,6 +5444,47 @@ bool GLRenderer2D::CanUseWholeSceneOverlayOperatorPath() const
             CompositionMode() == RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale);
 }
 
+int GLRenderer2D::RectangularWindowBatchLimit(int line) const
+{
+    // WININ, WINOUT and the latched boundaries are already in the scanline
+    // buffer. Only join a stable text/OBJ stack over live BG0. Other paths
+    // may rebuild the base using the final window registers.
+    if (GPU2D.Num || !(DispCnt & 8u) || (DispCnt & 0x8000u) ||
+        ((DispCnt >> 16) & 3u) != 1 || (LayerEnable & 17u) != 17u || !OBJEnable ||
+        (BlendCnt & 0xc0u) || GPU.CaptureEnable || ((GPU.CaptureCnt | Parent.CaptureCnt) & 0x80000000u) ||
+        LastLine || WholeSceneCurrentFramePartialComposites || WholeSceneBatchedBlend ||
+        JoinedTextBGRows || SpriteBandCount || SpriteBandsInvalid || FirstSpriteGeneration != SpriteSourceGeneration ||
+        !WholeSceneScaleHybridStrictAffineHighRes || ScaleFactor <= 1 || ScreenW != 256 * ScaleFactor ||
+        CompositionMode() != RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale ||
+        WholeSceneScaleFragmentationFallback != RendererSettings::WholeScene2DFragmentationFallback::Off ||
+        !CanUseWholeSceneScalePath() || WholeSceneScaleDebugTint ||
+        WholeSceneDebugViewsActive.load(std::memory_order_relaxed))
+        return 0;
+
+    // Never join the tail of a window whose earlier rows we didn't check.
+    if (DispCnt & 0x6000u)
+        return WindowBatchLimit && !(GPU2D.DispCnt & 0x6000u) ? 192 : 0;
+
+    for (int bg = 1; bg < 4; ++bg)
+        if ((LayerEnable & (1u << bg)) && (LayerConfig.uBGConfig[bg].Type > 1 || (BGCnt[bg] & 64u)))
+            return 0;
+
+    int limit = 192;
+    bool affine = false;
+    for (int i = 0; i < NumSprites; ++i)
+    {
+        const auto& sprite = SpriteConfig.uOAM[i];
+        if (sprite.OBJMode || sprite.Type >= 2 || sprite.Mosaic) return 0;
+        affine |= sprite.Rotscale != ~0u;
+        // WINOUT can hide OBJ even outside the horizontal window. Include
+        // double-size bounds and the wrapped portion at the top of the LCD.
+        const int top = sprite.Position[1] & 255;
+        if (((line - top) & 255) < sprite.BoundSize[1]) return 0;
+        if (top > line) limit = std::min(limit, top);
+    }
+    return affine ? limit : 0;
+}
+
 bool GLRenderer2D::CanBatchWholeSceneBlendChanges() const
 {
     // The windowed path already batches all blend state. Without windows,
@@ -5647,6 +5725,7 @@ void GLRenderer2D::UpdateAndRender(int line)
     if (line == 0)
     {
         WholeSceneBatchedBlend = false;
+        WindowBatchLimit = 0;
         JoinedTextBGRows = false;
         BitmapRowCandidate = BitmapRowDeferred = BitmapRowRendering = false;
         BitmapRowLayer = -1;
@@ -5815,7 +5894,7 @@ void GLRenderer2D::UpdateAndRender(int line)
         bgDirty |= PendingTextBGWrites;
         PendingTextBGWrites.Clear();
         BGVRAMUploadCache.FilterUnchanged(bgvram, bgvrammask + 1, bgDirty);
-        if (bgDirty && !layer_pre_dirty && !layer_diff && !dispcnt_diff &&
+        if (bgDirty && !WindowBatchLimit && !layer_pre_dirty && !layer_diff && !dispcnt_diff &&
             !(DeferredLayerPrerenderDirty & LayerEnable) &&
             !(GPU.PaletteDirty & palmask) && !bgExtPalDirty &&
             CanDeferTextBGWrites(line, bgvram, bgvrammask + 1))
@@ -6087,11 +6166,29 @@ void GLRenderer2D::UpdateAndRender(int line)
 
     // Blend coefficients and targets already live in the scanline UBO.
     // Any texture, palette, sprite or route change still closes the range.
-    if (line > 0 && GPU.VCount == line && state_dirty_reason_mask == kWholeSceneDirtyBlend && !layer_pre_dirty &&
+    if (line > 0 && !WindowBatchLimit && GPU.VCount == line &&
+        state_dirty_reason_mask == kWholeSceneDirtyBlend && !layer_pre_dirty &&
         !SpriteDirty && !SpriteConfigDirty && !LayerConfigDirty && CanBatchWholeSceneBlendChanges())
     {
         WholeSceneBatchedBlend = true;
         comp_dirty = false;
+    }
+
+    // Keep dirty-state history and latch each window row normally. Stop at
+    // the first possible sprite intersection or any real source transition.
+    if (WindowBatchLimit || (dispcnt_diff & 0x6000u))
+    {
+        const bool spriteChange = SpriteDirty || SpriteConfigDirty ||
+            (GPU.PaletteDirty & (palmask << 1)) || objExtPalDirty.CheckRange(0, 16);
+        if (WindowBatchLimit && (line >= WindowBatchLimit || spriteChange))
+            comp_dirty = true;
+        if (line > 0 && GPU.VCount == line && state_dirty_reason_mask == kWholeSceneDirtyDispCntCompositor &&
+            !(dispcnt_diff & ~0x6000u) && !layer_pre_dirty && !LayerConfigDirty && !spriteChange)
+        {
+            WindowBatchLimit = RectangularWindowBatchLimit(line);
+            if (WindowBatchLimit) comp_dirty = false;
+        }
+        if (comp_dirty) WindowBatchLimit = 0;
     }
 
     // if needed, render sprites
@@ -6655,7 +6752,8 @@ void GLRenderer2D::VBlank()
         BitmapRowRendering = false;
         UploadCompositorScanlines(0, 192);
     }
-    if (!opaqueMovie) RenderCopiedCaptureOverlay();
+    if (!opaqueMovie && RenderCopiedCaptureOverlay() && !GPU2D.Num)
+        Parent.ShadedCompositeReady = false; // The overlay replaced the ordinary pass.
     AddWholeSceneUpdateTiming(WholeSceneUpdateTiming.VBlankComposite, ElapsedUS(phaseStart));
 
     LastSpriteLine = 0;
@@ -7536,8 +7634,7 @@ bool GLRenderer2D::EnsureEnhancedOBJTextures(int sourceScale)
     const int atlasWidth = 1024 * sourceScale;
     const int atlasHeight = 512 * sourceScale;
     const int scratchSize = 64 * sourceScale;
-    GLint maxTextureSize = 0;
-    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTextureSize);
+    const GLint maxTextureSize = Parent.MaxTextureSize();
     if (atlasWidth > maxTextureSize || atlasHeight > maxTextureSize ||
         scratchSize > maxTextureSize)
     {
@@ -7611,7 +7708,7 @@ bool GLRenderer2D::PrepareOpaqueOBJAssemblies(u32* spriteMask, int* slots,
     int scale=StrictAffineCachedSourceScale(enhancement,ScaleFactor);
     int width=std::min<int>(16,groups.size())*64*scale;
     int height=((int(groups.size())+15)/16)*64*scale;
-    GLint maxSize=0; glGetIntegerv(GL_MAX_TEXTURE_SIZE,&maxSize);
+    const GLint maxSize = Parent.MaxTextureSize();
     if (width>maxSize || height>maxSize) return false;
     if (!OpaqueOBJAssemblyTex) glGenTextures(1,&OpaqueOBJAssemblyTex);
     if (!OpaqueOBJAssemblyFB) glGenFramebuffers(1,&OpaqueOBJAssemblyFB);
@@ -7735,16 +7832,16 @@ bool GLRenderer2D::RebuildEnhancedOBJSource(
             members[i][2]=part.Size[0]; members[i][3]=part.Size[1];
         }
         glUseProgram(OpaqueOBJAssemblyShader);
-        glUniform1i(glGetUniformLocation(OpaqueOBJAssemblyShader,"Source"),0);
-        glUniform1i(glGetUniformLocation(OpaqueOBJAssemblyShader,"uMemberCount"),assembly->size());
-        glUniform2i(glGetUniformLocation(OpaqueOBJAssemblyShader,"uRootSize"),width,height);
-        glUniform4iv(glGetUniformLocation(OpaqueOBJAssemblyShader,"uMembers"),assembly->size(),&members[0][0]);
+        glUniform1i(Parent.Uniforms.Get(OpaqueOBJAssemblyShader,"Source"),0);
+        glUniform1i(Parent.Uniforms.Get(OpaqueOBJAssemblyShader,"uMemberCount"),assembly->size());
+        glUniform2i(Parent.Uniforms.Get(OpaqueOBJAssemblyShader,"uRootSize"),width,height);
+        glUniform4iv(Parent.Uniforms.Get(OpaqueOBJAssemblyShader,"uMembers"),assembly->size(),&members[0][0]);
         RenderFullscreenPass(OpaqueOBJAssemblyShader,EnhancedSpriteInputFB,64,64,SpriteTex,0);
     }
 
     glUseProgram(TransparentRGBPadShader);
     GLint sourceSizeLoc =
-        glGetUniformLocation(TransparentRGBPadShader, "uSourceSize");
+        Parent.Uniforms.Get(TransparentRGBPadShader, "uSourceSize");
     if (sourceSizeLoc >= 0)
         glUniform2i(sourceSizeLoc, width, height);
     // Bound hidden-RGB extension to the selected scaler's actual native input
@@ -7752,11 +7849,11 @@ bool GLRenderer2D::RebuildEnhancedOBJSource(
     // RGB before reconstruction; it does not alter semantic source alpha.
     const int padRadius = StrictAffineCachedSourcePaddingRadius(sourceEnhancement);
     GLint padRadiusLoc =
-        glGetUniformLocation(TransparentRGBPadShader, "uPadRadius");
+        Parent.Uniforms.Get(TransparentRGBPadShader, "uPadRadius");
     if (padRadiusLoc >= 0)
         glUniform1i(padRadiusLoc, padRadius);
     GLint precomposeBackdropLoc =
-        glGetUniformLocation(TransparentRGBPadShader,
+        Parent.Uniforms.Get(TransparentRGBPadShader,
                              "uPrecomposeBackdrop");
     if (precomposeBackdropLoc >= 0)
         glUniform1i(precomposeBackdropLoc, false);
@@ -8206,13 +8303,11 @@ void GLRenderer2D::PreserveDeferredStrictAffineHistoricalSourceEpoch(
 // draw. Each row keeps its own filter neighbourhood, including the native
 // colour and metadata taps used for coverage. Never splice just the centres.
 bool GLRenderer2D::PrepareHistoricalTextBatch(
-    u32 textMask, int sourceModelIndex, HistoricalTextBatch& batch)
+    u32 textMask, StrictAffineSourceEnhancementDecision sourceEnhancement,
+    int sourceModelIndex, HistoricalTextBatch& batch)
 {
-    constexpr auto art = StrictAffineSourceEnhancementDecision::ArtCNNCachedAffineSources;
-    constexpr int size = HistoricalTextBatch::Height;
-    constexpr int strip = HistoricalTextBatch::Strip;
-    constexpr int half = strip / 2;
-    const int scale = StrictAffineCachedSourceScale(art, ScaleFactor);
+    constexpr int size = TextBGHistory::Size, strip = TextBGHistory::Strip;
+    const int scale = StrictAffineCachedSourceScale(sourceEnhancement, ScaleFactor);
     const int margin = TextBGFilterMargin(WholeSceneScaleAlgorithm, AffineAlpha, scale);
     const auto& epochs = DeferredStrictAffineHistoricalSourceEpochs;
     // The last slot is scratch. Only use it for a run following a fully
@@ -8222,14 +8317,14 @@ bool GLRenderer2D::PrepareHistoricalTextBatch(
            !(epochs[first].NativeBGMask & textMask & ~epochs[first].EnhancedBGMask))
         ++first;
     if (first + 1 >= DeferredStrictAffineHistoricalSourceEpochCount ||
-        scale != 4 || ScaleFactor != 4 || margin <= 0 || margin >= half ||
+        !TextBGHistory::Fits(margin) ||
         BitmapRowRendering || EndpointScanlinesBound || !glCopyImageSubData)
         return false;
 
     batch.First = first;
     const int start = epochs[first].YStart;
     for (u32 i = first; i < DeferredStrictAffineHistoricalSourceEpochCount &&
-                        batch.Count < HistoricalTextBatch::Capacity; ++i)
+                        batch.Count < TextBGHistory::Capacity; ++i)
     {
         const auto& epoch = epochs[i];
         const int y = epoch.YStart;
@@ -8245,7 +8340,7 @@ bool GLRenderer2D::PrepareHistoricalTextBatch(
             if ((changed & textMask & bit) &&
                 epoch.ArtworkGeneration[k] == BGLayerArtworkGeneration[k] &&
                 IsEnhancedBGLayerCurrent(k, scale, static_cast<u32>(WholeSceneScaleAlgorithm),
-                                         false, 0, art))
+                                         false, 0, sourceEnhancement))
                 changed &= ~bit;
         }
         if (!(changed & textMask) || (changed & (changed - 1)) ||
@@ -8260,7 +8355,7 @@ bool GLRenderer2D::PrepareHistoricalTextBatch(
             source.Size[0] != size || source.Size[1] != size ||
             DeferredStrictAffineHistoricalBGLayerWidth[i][layer] != size ||
             DeferredStrictAffineHistoricalBGLayerHeight[i][layer] != size ||
-            row.BGMosaicEnable[layer] || src < half || src >= size - half)
+            row.BGMosaicEnable[layer] || !TextBGHistory::Contains(src))
             break;
         batch.Layer = layer;
         ++batch.Count;
@@ -8298,7 +8393,7 @@ bool GLRenderer2D::PrepareHistoricalTextBatch(
         const GLuint textures[] = {DeferredStrictAffineHistoricalBGLayerTex[first + j][layer],
                                    DeferredStrictAffineHistoricalBGLayerMetaTex[first + j][layer]};
         for (int a = 0; a < 2; ++a)
-            glCopyImageSubData(textures[a], GL_TEXTURE_2D, 0, 0, src - half, 0,
+            glCopyImageSubData(textures[a], GL_TEXTURE_2D, 0, 0, src - TextBGHistory::Half, 0,
                                HistoricalTextStripTex[a], GL_TEXTURE_2D, 0, 0, j * strip, 0,
                                size, strip, 1);
     }
@@ -8307,7 +8402,7 @@ bool GLRenderer2D::PrepareHistoricalTextBatch(
     glFramebufferTexture(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, HistoricalTextStripTex[0], 0);
     return ReconstructEnhancedBGSource(HistoricalBGReadFB,
         DeferredStrictAffineHistoricalEnhancedBGLayerFB[CachedHistoricalEpochs][layer],
-        size, size, false, art, sourceModelIndex, scale, false, 0);
+        size, size, false, sourceEnhancement, sourceModelIndex, scale, false, 0);
 }
 
 bool GLRenderer2D::PrepareDeferredStrictAffineHistoricalEnhancedBGs(
@@ -8317,16 +8412,17 @@ bool GLRenderer2D::PrepareDeferredStrictAffineHistoricalEnhancedBGs(
     const auto& epoch = DeferredStrictAffineHistoricalSourceEpochs[epochIndex];
     const int sourceScale = StrictAffineCachedSourceScale(sourceEnhancement, ScaleFactor);
     const u32 missing = requiredBGMask & epoch.NativeBGMask & ~enhancedMask;
-    // Keep the same scaler support as the original eager historical
-    // publication. Do not widen eligibility for other source modes.
-    if (missing && sourceEnhancement != StrictAffineSourceEnhancementDecision::ArtCNNCachedAffineSources &&
-        sourceEnhancement != StrictAffineSourceEnhancementDecision::CuNNyCachedAffineSources &&
-        sourceEnhancement != StrictAffineSourceEnhancementDecision::NNEDI3CachedAffineSources &&
-        sourceEnhancement != StrictAffineSourceEnhancementDecision::XBRZCachedAffineSources) return false;
+    if (missing && (!IsStrictAffineCachedSource(sourceEnhancement) ||
+                    sourceEnhancement == StrictAffineSourceEnhancementDecision::NativeCachedAffineSources))
+        return false;
     for (int layer = 0; layer < 4; ++layer)
     {
         const u32 bit = 1u << layer;
         if (!(missing & bit)) continue;
+        // Cold text versions outside a packed run still need the same
+        // scaler. Keep the existing fallback for non-text Spline36 maps.
+        if (sourceEnhancement == StrictAffineSourceEnhancementDecision::Spline36CachedAffineSources &&
+            LayerConfig.uBGConfig[layer].Type > 1) return false;
         const int width = DeferredStrictAffineHistoricalBGLayerWidth[epochIndex][layer];
         const int height = DeferredStrictAffineHistoricalBGLayerHeight[epochIndex][layer];
         // Reconstruction only reads colour. The compositor samples the
@@ -8356,8 +8452,7 @@ bool GLRenderer2D::EnsureEnhancedBGLayerTexture(int layer, int width,
         EnhancedBGLayerHeight[layer] == static_cast<u32>(height))
         return true;
 
-    GLint maxTextureSize = 0;
-    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTextureSize);
+    const GLint maxTextureSize = Parent.MaxTextureSize();
     if (width > maxTextureSize || height > maxTextureSize)
         return false;
 
@@ -8387,10 +8482,9 @@ bool GLRenderer2D::EnsureEnhancedBGScratchTextures(int width, int height,
         EnhancedBGScratchScale == static_cast<u32>(sourceScale))
         return true;
 
-    GLint maxTextureSize = 0;
-    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTextureSize);
-    if (width * sourceScale > maxTextureSize ||
-        height * sourceScale > maxTextureSize)
+    const GLint maxTextureSize = Parent.MaxTextureSize();
+    if (width > maxTextureSize / sourceScale ||
+        height > maxTextureSize / sourceScale)
     {
         return false;
     }
@@ -8537,21 +8631,21 @@ bool GLRenderer2D::ReconstructEnhancedBGSource(
     // ownership outside the legal affine source.
     glUseProgram(TransparentRGBPadShader);
     GLint sourceSizeLoc =
-        glGetUniformLocation(TransparentRGBPadShader, "uSourceSize");
+        Parent.Uniforms.Get(TransparentRGBPadShader, "uSourceSize");
     if (sourceSizeLoc >= 0)
         glUniform2i(sourceSizeLoc, paddedWidth, paddedHeight);
     GLint padRadiusLoc =
-        glGetUniformLocation(TransparentRGBPadShader, "uPadRadius");
+        Parent.Uniforms.Get(TransparentRGBPadShader, "uPadRadius");
     if (padRadiusLoc >= 0)
         glUniform1i(padRadiusLoc,
             StrictAffineCachedSourcePaddingRadius(sourceEnhancement, true));
     GLint precomposeBackdropLoc =
-        glGetUniformLocation(TransparentRGBPadShader,
+        Parent.Uniforms.Get(TransparentRGBPadShader,
                              "uPrecomposeBackdrop");
     if (precomposeBackdropLoc >= 0)
         glUniform1i(precomposeBackdropLoc, precomposeBackdrop);
     GLint backdropColorLoc =
-        glGetUniformLocation(TransparentRGBPadShader, "uBackdropColor");
+        Parent.Uniforms.Get(TransparentRGBPadShader, "uBackdropColor");
     if (backdropColorLoc >= 0)
         glUniform1i(backdropColorLoc, static_cast<GLint>(backdropColor));
     RenderFullscreenPass(TransparentRGBPadShader,
@@ -8957,9 +9051,9 @@ void GLRenderer2D::RenderSpritesToLayer(int ystart,
 
     glUseProgram(SpriteShader);
     if (localizedCoverage)
-        SetUniform1iIfPresent(SpriteShader, "uLocalizedCoverage", 1);
+        Parent.Uniforms.Set1i(SpriteShader, "uLocalizedCoverage", 1);
     glUniform1i(SpriteOutputScaleULoc, renderScale);
-    SetUniform1iIfPresent(SpriteShader, "uExplicitAlphaReconstruction", static_cast<int>(AffineAlpha));
+    Parent.Uniforms.Set1i(SpriteShader, "uExplicitAlphaReconstruction", static_cast<int>(AffineAlpha));
     glUniform1i(SpriteUseAssembledSourceULoc, assembledSlots != nullptr);
     if (assembledSlots)
     {
@@ -8972,7 +9066,7 @@ void GLRenderer2D::RenderSpritesToLayer(int ystart,
                 affineSourceEnhancementOnly);
     glUniform1i(SpriteUseEnhancedSourceULoc, useEnhancedSpriteSource);
     if (useEnhancedSpriteSource)
-        glUniform4iv(glGetUniformLocation(SpriteShader, "uEnhancedSpriteSourceRegions"),
+        glUniform4iv(Parent.Uniforms.Get(SpriteShader, "uEnhancedSpriteSourceRegions"),
                      NumSprites, &EnhancedOBJSourceRegions[0][0]);
     glUniform1i(SpriteEnhancedSourceScaleULoc,
                 useEnhancedSpriteSource
@@ -9147,7 +9241,7 @@ void GLRenderer2D::RenderSpritesToLayer(int ystart,
     if (affineOBJPresentationCoverageMode != 0)
         glUniform1i(SpriteAffineOBJPresentationCoverageModeULoc, 0);
     if (localizedCoverage)
-        SetUniform1iIfPresent(SpriteShader, "uLocalizedCoverage", 0);
+        Parent.Uniforms.Set1i(SpriteShader, "uLocalizedCoverage", 0);
 
     glDisable(GL_SCISSOR_TEST);
 }
@@ -9781,15 +9875,15 @@ bool GLRenderer2D::RenderOrdinaryOBJBandProducts(
         // scaler. Only meaningless RGB beneath transparent source texels is
         // extended; native source alpha and band membership stay unchanged.
         glUseProgram(TransparentRGBPadShader);
-        GLint sourceSizeLoc = glGetUniformLocation(TransparentRGBPadShader,
+        GLint sourceSizeLoc = Parent.Uniforms.Get(TransparentRGBPadShader,
                                                    "uSourceSize");
         if (sourceSizeLoc >= 0)
             glUniform2i(sourceSizeLoc, 256, 192);
-        GLint padRadiusLoc = glGetUniformLocation(TransparentRGBPadShader,
+        GLint padRadiusLoc = Parent.Uniforms.Get(TransparentRGBPadShader,
                                                  "uPadRadius");
         if (padRadiusLoc >= 0)
             glUniform1i(padRadiusLoc, padRadius);
-        GLint precomposeBackdropLoc = glGetUniformLocation(
+        GLint precomposeBackdropLoc = Parent.Uniforms.Get(
             TransparentRGBPadShader, "uPrecomposeBackdrop");
         if (precomposeBackdropLoc >= 0)
             glUniform1i(precomposeBackdropLoc, false);
@@ -9896,6 +9990,43 @@ u64 GLRenderer2D::UpdateResolvedOrdinaryOBJArtwork(const u32* includedSprites, u
     ResolvedOrdinaryOBJCheckedGeneration = SpriteSourceGeneration;
     ResolvedOrdinaryOBJCheckedOAMHash = oamHash;
     return ResolvedOrdinaryOBJArtworkGeneration;
+}
+
+bool GLRenderer2D::EnsureResolvedOrdinaryOBJNativeLayer()
+{
+    // These native attachments have the engine's lifetime. Sprite movement
+    // changes their contents, and output scaling resizes a separate texture.
+    if (ResolvedOrdinaryOBJNativeLayerFB)
+        return true;
+
+    GLuint texture = 0;
+    glGenTextures(1, &texture);
+    if (!texture) return false;
+    glBindTexture(GL_TEXTURE_2D_ARRAY, texture);
+    glDefaultTexParams(GL_TEXTURE_2D_ARRAY);
+    glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA, 256, 192, 3, 0,
+                 GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+
+    GLuint framebuffer = 0;
+    glGenFramebuffers(1, &framebuffer);
+    if (framebuffer)
+    {
+        glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+        glFramebufferTexture(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, NativeOBJDepthTex, 0);
+        const GLenum buffers[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT2};
+        for (int i = 0; i < 3; ++i)
+            glFramebufferTextureLayer(GL_FRAMEBUFFER, buffers[i], texture, 0, i);
+        glDrawBuffers(3, buffers);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE)
+        {
+            ResolvedOrdinaryOBJNativeLayerTex = texture;
+            ResolvedOrdinaryOBJNativeLayerFB = framebuffer;
+            return true;
+        }
+        glDeleteFramebuffers(1, &framebuffer);
+    }
+    glDeleteTextures(1, &texture);
+    return false;
 }
 
 bool GLRenderer2D::RenderResolvedOrdinaryOBJProduct(
@@ -10011,19 +10142,12 @@ bool GLRenderer2D::RenderResolvedOrdinaryOBJProduct(
     }
     ResolvedOrdinaryOBJValid = false;
 
-    // Retained with the cached RGBA product: band diagnostics and ordered
-    // recipes must not overwrite the native ownership used on cache hits.
-    if (!ResolvedOrdinaryOBJNativeLayerTex)
+    if (!EnsureResolvedOrdinaryOBJNativeLayer())
     {
-        glGenTextures(1, &ResolvedOrdinaryOBJNativeLayerTex);
-        glBindTexture(GL_TEXTURE_2D_ARRAY, ResolvedOrdinaryOBJNativeLayerTex);
-        glDefaultTexParams(GL_TEXTURE_2D_ARRAY);
-        glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA, 256, 192,
-                     3, 0, GL_RGBA,
-                     GL_UNSIGNED_BYTE, nullptr);
+        WholeSceneTrace.StrictAffineResolvedOBJRejectionMask |=
+            StrictAffineResolvedOBJRejectStorage;
+        return false;
     }
-    if (!ResolvedOrdinaryOBJNativeLayerFB)
-        glGenFramebuffers(1, &ResolvedOrdinaryOBJNativeLayerFB);
 
     const bool scaledSizeChanged =
         ResolvedOrdinaryOBJWidth != static_cast<u32>(scaledWidth) ||
@@ -10043,30 +10167,6 @@ bool GLRenderer2D::RenderResolvedOrdinaryOBJProduct(
     ResolvedOrdinaryOBJHeight = scaledHeight;
     if (!ResolvedOrdinaryOBJFB)
         glGenFramebuffers(1, &ResolvedOrdinaryOBJFB);
-
-    glBindFramebuffer(GL_FRAMEBUFFER, ResolvedOrdinaryOBJNativeLayerFB);
-    glFramebufferTexture(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
-                         NativeOBJDepthTex, 0);
-    const GLenum buffers[] = {
-        GL_COLOR_ATTACHMENT0,
-        GL_COLOR_ATTACHMENT1,
-        GL_COLOR_ATTACHMENT2,
-    };
-    for (int component = 0; component < 3; component++)
-    {
-        glFramebufferTextureLayer(GL_FRAMEBUFFER,
-                                  GL_COLOR_ATTACHMENT0 + component,
-                                  ResolvedOrdinaryOBJNativeLayerTex,
-                                  0,
-                                  component);
-    }
-    glDrawBuffers(3, buffers);
-    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
-    {
-        WholeSceneTrace.StrictAffineResolvedOBJRejectionMask |=
-            StrictAffineResolvedOBJRejectStorage;
-        return false;
-    }
 
     // Resolve all ordinary sprites together. OAM priority/order happens once
     // here, while affine entries remain available in the independent semantic
@@ -10089,9 +10189,9 @@ bool GLRenderer2D::RenderResolvedOrdinaryOBJProduct(
     const int padRadius = StrictAffineCachedSourcePaddingRadius(sourceEnhancement);
 
     glUseProgram(TransparentRGBPadShader);
-    SetUniform2iIfPresent(TransparentRGBPadShader, "uSourceSize", 256, 192);
-    SetUniform1iIfPresent(TransparentRGBPadShader, "uPadRadius", padRadius);
-    SetUniform1iIfPresent(TransparentRGBPadShader, "uPrecomposeBackdrop", 0);
+    Parent.Uniforms.Set2i(TransparentRGBPadShader, "uSourceSize", 256, 192);
+    Parent.Uniforms.Set1i(TransparentRGBPadShader, "uPadRadius", padRadius);
+    Parent.Uniforms.Set1i(TransparentRGBPadShader, "uPrecomposeBackdrop", 0);
     RenderFullscreenPassToTexture(TransparentRGBPadShader,
                                   NativeOrdinaryOBJPreparedTex,
                                   256,
@@ -10170,9 +10270,9 @@ void GLRenderer2D::RenderResolvedOBJMerge(GLuint semanticOBJLayerTex)
 
     glUseProgram(ResolvedOBJMergeShader);
     glUniform1i(ResolvedOBJMergeScaleULoc, ScaleFactor);
-    SetUniform1iIfPresent(ResolvedOBJMergeShader, "uPointRGB", ResolvedOrdinaryOBJKey.SourceEnhancement ==
+    Parent.Uniforms.Set1i(ResolvedOBJMergeShader, "uPointRGB", ResolvedOrdinaryOBJKey.SourceEnhancement ==
         static_cast<u32>(StrictAffineSourceEnhancementDecision::XBRZCachedAffineSources));
-    SetUniform1iIfPresent(ResolvedOBJMergeShader, "uPointAlpha", !UseLinearCachedArtworkAlpha(AffineAlpha));
+    Parent.Uniforms.Set1i(ResolvedOBJMergeShader, "uPointAlpha", !UseLinearCachedArtworkAlpha(AffineAlpha));
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D_ARRAY, semanticOBJLayerTex);
     glActiveTexture(GL_TEXTURE1);
@@ -10213,27 +10313,27 @@ void GLRenderer2D::RenderOrdinaryOBJBandPresentation(GLuint baseTex,
     glUseProgram(OrdinaryOBJBandPresentationShader);
     glBindBufferBase(GL_UNIFORM_BUFFER, 22, ScanlineConfigUBO);
     glBindBufferBase(GL_UNIFORM_BUFFER, 23, CompositorConfigUBO);
-    GLint scaleLoc = glGetUniformLocation(
+    GLint scaleLoc = Parent.Uniforms.Get(
         OrdinaryOBJBandPresentationShader, "uScaleFactor");
     if (scaleLoc >= 0)
         glUniform1i(scaleLoc, ScaleFactor);
-    GLint objPriorityLoc = glGetUniformLocation(
+    GLint objPriorityLoc = Parent.Uniforms.Get(
         OrdinaryOBJBandPresentationShader, "uOBJPriority");
     if (objPriorityLoc >= 0)
         glUniform1i(objPriorityLoc, objPriority);
-    GLint bandLayerLoc = glGetUniformLocation(
+    GLint bandLayerLoc = Parent.Uniforms.Get(
         OrdinaryOBJBandPresentationShader, "uBandLayer");
     if (bandLayerLoc >= 0)
         glUniform1i(bandLayerLoc, bandIndex);
-    GLint separateCoverageLoc = glGetUniformLocation(
+    GLint separateCoverageLoc = Parent.Uniforms.Get(
         OrdinaryOBJBandPresentationShader, "uUseSeparateCoverage");
     if (separateCoverageLoc >= 0)
         glUniform1i(separateCoverageLoc, useSeparateCoverage);
-    GLint subpixelPresentationLoc = glGetUniformLocation(
+    GLint subpixelPresentationLoc = Parent.Uniforms.Get(
         OrdinaryOBJBandPresentationShader, "uUseSubpixelPresentation");
     if (subpixelPresentationLoc >= 0)
         glUniform1i(subpixelPresentationLoc, useSubpixelPresentation);
-    GLint premultipliedPresentationLoc = glGetUniformLocation(
+    GLint premultipliedPresentationLoc = Parent.Uniforms.Get(
         OrdinaryOBJBandPresentationShader,
         "uUsePremultipliedPresentation");
     if (premultipliedPresentationLoc >= 0)
@@ -10280,29 +10380,29 @@ void GLRenderer2D::RenderOrdinaryOBJSpecialComposite(GLuint baseTex,
 
     glUseProgram(OrdinaryOBJSpecialCompositeShader);
     glBindBufferBase(GL_UNIFORM_BUFFER, 22, ScanlineConfigUBO);
-    GLint scaleLoc = glGetUniformLocation(
+    GLint scaleLoc = Parent.Uniforms.Get(
         OrdinaryOBJSpecialCompositeShader, "uScaleFactor");
     if (scaleLoc >= 0)
         glUniform1i(scaleLoc, ScaleFactor);
-    GLint objPriorityLoc = glGetUniformLocation(
+    GLint objPriorityLoc = Parent.Uniforms.Get(
         OrdinaryOBJSpecialCompositeShader, "uOBJPriority");
     if (objPriorityLoc >= 0)
         glUniform1i(objPriorityLoc, objPriority);
-    GLint subpixelLoc = glGetUniformLocation(
+    GLint subpixelLoc = Parent.Uniforms.Get(
         OrdinaryOBJSpecialCompositeShader, "uUseSubpixelPresentation");
     if (subpixelLoc >= 0)
         glUniform1i(subpixelLoc, useSubpixelPresentation);
-    GLint evaLoc = glGetUniformLocation(OrdinaryOBJSpecialCompositeShader,
+    GLint evaLoc = Parent.Uniforms.Get(OrdinaryOBJSpecialCompositeShader,
                                         "uEVA");
-    GLint evbLoc = glGetUniformLocation(OrdinaryOBJSpecialCompositeShader,
+    GLint evbLoc = Parent.Uniforms.Get(OrdinaryOBJSpecialCompositeShader,
                                         "uEVB");
     if (evaLoc >= 0)
         glUniform1i(evaLoc, EVA);
     if (evbLoc >= 0)
         glUniform1i(evbLoc, EVB);
-    GLint usePresentationLoc = glGetUniformLocation(
+    GLint usePresentationLoc = Parent.Uniforms.Get(
         OrdinaryOBJSpecialCompositeShader, "uUsePresentation");
-    GLint presentationLayerLoc = glGetUniformLocation(
+    GLint presentationLayerLoc = Parent.Uniforms.Get(
         OrdinaryOBJSpecialCompositeShader, "uPresentationLayer");
     if (usePresentationLoc >= 0)
         glUniform1i(usePresentationLoc, presentationIndex >= 0);
@@ -10792,9 +10892,9 @@ void GLRenderer2D::RenderCompositorPass(GLuint outputFB, GLuint objLayerTex,
                 xbrzPresentationOBJLayerTex != 0);
     glUniform1i(Compositor->PresentationContourPremultipliedULoc,
                 presentationContourPremultiplied);
-    SetUniform1iIfPresent(Compositor->Shader, "uExplicitAlphaReconstruction",
+    Parent.Uniforms.Set1i(Compositor->Shader, "uExplicitAlphaReconstruction",
         enhancedBGMask ? static_cast<int>(AffineAlpha) : -1);
-    SetUniform1iIfPresent(Compositor->Shader, "uExplicitLinearRGB",
+    Parent.Uniforms.Set1i(Compositor->Shader, "uExplicitLinearRGB",
         WholeSceneScaleHybridStrictAffineSourceEnhancement && UseLinearCachedArtworkRGB(
             CachedArtworkPlacement::Background, WholeSceneScaleAlgorithm == RendererSettings::GLScaleAlgorithm::XBRZ));
     glUniform1i(Compositor->BilinearAffineBGPresentationULoc,
@@ -10838,7 +10938,7 @@ void GLRenderer2D::RenderCompositorPass(GLuint outputFB, GLuint objLayerTex,
         glActiveTexture(GL_TEXTURE0 + i);
 
         if ((i == 0) && (DispCnt & (1<<3)))
-            glBindTexture(GL_TEXTURE_2D, direct3DTex ? direct3DTex : Parent.OutputTex3D);
+            glBindTexture(GL_TEXTURE_2D, direct3DTex ? direct3DTex : Parent.Display3DTexture());
         else
             glBindTexture(
                 GL_TEXTURE_2D,
@@ -10879,7 +10979,7 @@ void GLRenderer2D::RenderCompositorPass(GLuint outputFB, GLuint objLayerTex,
 
     glActiveTexture(GL_TEXTURE12);
     glBindTexture(GL_TEXTURE_2D, direct3DCoverageTex ? direct3DCoverageTex :
-                                    (direct3DTex ? direct3DTex : Parent.OutputTex3D));
+                                    (direct3DTex ? direct3DTex : Parent.Display3DTexture()));
     GLint direct3DWrapMode = LayerConfig.uBGConfig[0].Clamp ? GL_CLAMP_TO_BORDER : GL_REPEAT;
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, direct3DWrapMode);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, direct3DWrapMode);
@@ -10985,6 +11085,17 @@ void GLRenderer2D::RenderCompositorPass(GLuint outputFB, GLuint objLayerTex,
     glBindBuffer(GL_ARRAY_BUFFER, Parent.RectVtxBuffer);
     glBindVertexArray(Parent.RectVtxArray);
     glDrawArrays(GL_TRIANGLES, 0, 2*3);
+
+    // Only the complete ordinary Engine A pass has the final inputs bound
+    // here. Keep partial rows and shared native resolves unshaded.
+    if (Parent.Shaded3DReady && GPU.CaptureEnable && !GPU2D.Num &&
+        outputFB == OutputFB && ystart == 0 && yend == 192 &&
+        !Parent.LastLine && !Parent.PhysicalFinalUpscale &&
+        ((DispCnt >> 16) & 3u) == 1 && (DispCnt & 8u) && (LayerEnable & 1u) &&
+        (PreparedPresentation.Path == WholeSceneRenderPath::Current ||
+         PreparedPresentation.Path == WholeSceneRenderPath::HighResCompositor) &&
+        Parent.Display3DTexture() == Parent.OutputTex3D)
+        Parent.DrawShadedComposite(direct3DWrapMode);
 
     if (captureOverlapReady)
     {
@@ -12534,7 +12645,7 @@ void GLRenderer2D::RenderFullscreenPass(GLuint shader, GLuint outputFB, int widt
     glDisable(GL_SCISSOR_TEST);
 
     glUseProgram(shader);
-    GLint outputSizeLoc = glGetUniformLocation(shader, "uOutputSize");
+    GLint outputSizeLoc = Parent.Uniforms.Get(shader, "uOutputSize");
     if (outputSizeLoc >= 0)
         glUniform2f(outputSizeLoc, (float)width, (float)height);
 
@@ -12914,7 +13025,7 @@ void GLRenderer2D::RenderNativeResolveToTexture(GLuint targetTex,
     glBindTexture(GL_TEXTURE_2D, UpscaledExactFinalTex);
 
     glActiveTexture(GL_TEXTURE5);
-    glBindTexture(GL_TEXTURE_2D, Parent.OutputTex3D);
+    glBindTexture(GL_TEXTURE_2D, Parent.Display3DTexture());
 
     glBindBuffer(GL_ARRAY_BUFFER, Parent.RectVtxBuffer);
     glBindVertexArray(Parent.RectVtxArray);
@@ -12926,7 +13037,7 @@ void GLRenderer2D::RenderNativeResolveToTexture(GLuint targetTex,
 GLuint GLRenderer2D::ResolveDirect3DToNative(GLuint sourceTex)
 {
     if (!sourceTex)
-        sourceTex = Parent.OutputTex3D;
+        sourceTex = Parent.Display3DTexture();
 
     glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, NativeDirect3DFB);
@@ -13453,7 +13564,7 @@ void GLRenderer2D::RenderScreenCurrent(int ystart, int yend,
 {
     BeginWholeScenePresentation();
     RecordWholeScenePresentation(WholeSceneRenderPath::Current, ystart, yend,
-                                false, false, false, Parent.OutputTex3D,
+                                false, false, false, Parent.Display3DTexture(),
                                 false, currentFragmentationFallback);
     WholeSceneTrace.CurrentReason = reason;
     RenderScreenCompositorOutput(ystart, yend, 0, false, false);
@@ -13463,7 +13574,7 @@ void GLRenderer2D::RenderScreenWholeSceneLegacy(int ystart, int yend, bool clean
 {
     BeginWholeScenePresentation();
     RecordWholeScenePresentation(WholeSceneRenderPath::LegacyNativeUpscale, ystart, yend,
-                                false, false, false, Parent.OutputTex3D);
+                                false, false, false, Parent.Display3DTexture());
     auto phaseStart = std::chrono::steady_clock::now();
     RenderNativePrepass(ystart, yend);
     AddWholeSceneUpdateTiming(WholeSceneUpdateTiming.NativePrepass, ElapsedUS(phaseStart));
@@ -13484,7 +13595,7 @@ void GLRenderer2D::RenderScreenWholeSceneHighRes(int ystart, int yend)
 {
     BeginWholeScenePresentation();
     RecordWholeScenePresentation(WholeSceneRenderPath::HighResCompositor, ystart, yend,
-                                ScaleFactor > 1, false, false, Parent.OutputTex3D);
+                                ScaleFactor > 1, false, false, Parent.Display3DTexture());
     const int layerFilterMode = WholeSceneHighResLayerFilterMode();
     RenderScreenCompositorOutput(ystart, yend, layerFilterMode,
                                  layerFilterMode != 0 && WholeSceneScaleNoWrapFilterTaps,
@@ -13580,14 +13691,19 @@ bool GLRenderer2D::BoundAlignedSpriteArtwork(LocalizedOBJFootprint& footprint) c
         {
             const int row=(y+sy)&255;
             if (row>=192) continue;
+            int first=256, last=0;
             for (int sx=0;sx<w;++sx)
             {
                 if (!(pixels[sy*w+sx]&0x10000u) || x+sx<0 || x+sx>=256) continue;
-                footprint.Left=std::min(footprint.Left,x+sx);
-                footprint.Right=std::max(footprint.Right,x+sx+1);
-                footprint.Top=std::min(footprint.Top,row);
-                footprint.Bottom=std::max(footprint.Bottom,row+1);
+                first=std::min(first,x+sx);
+                last=std::max(last,x+sx+1);
             }
+            if (first>=last) continue;
+            footprint.Coverage.Include(i,first,last,row);
+            footprint.Left=std::min(footprint.Left,first);
+            footprint.Right=std::max(footprint.Right,last);
+            footprint.Top=std::min(footprint.Top,row);
+            footprint.Bottom=std::max(footprint.Bottom,row+1);
         }
     }
     return footprint.Left<footprint.Right && footprint.Top<footprint.Bottom;
@@ -13651,6 +13767,11 @@ bool GLRenderer2D::TryRenderLocalizedAffineSprites(int ystart, int yend,
     }
     if (!footprint.Include(OAM,start,192) || !(footprint.Ordinary || text)) return false;
     if (footprint.Left>=footprint.Right || footprint.Top>=footprint.Bottom) return false;
+    // Zero-strength brightness can leave target bits set. The local patch
+    // then skips both ordinary OBJ and text enhancement. Keep the full
+    // reconstruction for mixed artwork regardless of the sprite bounds.
+    if (mode>=2u && target1 && text && footprint.Ordinary &&
+        IsStrictAffineCachedSource(sourceEnhancement)) return false;
     const bool reconstructCoverage=AffineAlpha!=RendererSettings::AffineAlphaReconstruction::NativeMask;
     LocalizedOBJMarker marker;
     int markerSprite=-1;
@@ -13673,10 +13794,10 @@ bool GLRenderer2D::TryRenderLocalizedAffineSprites(int ystart, int yend,
         if (SpriteBandCount || !reconstructCoverage || !IsStrictAffineCachedSource(sourceEnhancement) ||
             !BoundAlignedSpriteArtwork(footprint)) return false;
     }
-    const int guard=tileBlend ? 1 : 12, collar=tileBlend ? 1 : 4;
+    const auto padding=LocalizedArtworkCoverage::GetPadding(tileBlend,/*aligned=*/true);
+    const auto [guard,collar]=padding;
     const int left=std::max(0,footprint.Left-guard), top=std::max(0,footprint.Top-guard);
     const int right=std::min(256,footprint.Right+guard), bottom=std::min(192,footprint.Bottom+guard);
-    if ((right-left)*(bottom-top)>=256*192/2) return false;
     const GLuint patch=Parent.ReconstructionPrograms.GetLocalizedAffinePatch();
     if (!patch) return false;
 
@@ -13827,14 +13948,21 @@ bool GLRenderer2D::TryRenderLocalizedAffineSprites(int ystart, int yend,
     glBlendEquation(GL_FUNC_ADD);
     glBlendFuncSeparate(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA,GL_ZERO,GL_ONE);
     glUseProgram(patch);
-    glUniform1i(glGetUniformLocation(patch,"uStrictImage"),0);
-    glUniform1i(glGetUniformLocation(patch,"uMarkerImage"),1);
+    glUniform1i(Parent.Uniforms.Get(patch,"uStrictImage"),0);
+    glUniform1i(Parent.Uniforms.Get(patch,"uMarkerImage"),1);
+    glUniform1i(Parent.Uniforms.Get(patch,"uCoverage"),2);
+    glUniform1i(Parent.Uniforms.Get(patch,"uCoverageScale"),footprint.Coverage.NeedsMap() ? ScaleFactor : 0);
+    if (footprint.Coverage.NeedsMap())
+    {
+        glActiveTexture(GL_TEXTURE2);
+        Parent.ReconstructionPrograms.BindSpriteCoverage(footprint.Coverage,padding);
+    }
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D,AffinePresentationUnderlayTex);
-    glUniform4i(glGetUniformLocation(patch,"uRect"),left*ScaleFactor,top*ScaleFactor,right*ScaleFactor,bottom*ScaleFactor);
-    glUniform4i(glGetUniformLocation(patch,"uMarkerRect"),mx*ScaleFactor,my*ScaleFactor,mr*ScaleFactor,mb*ScaleFactor);
-    glUniform2i(glGetUniformLocation(patch,"uExtent"),ScreenW,ScreenH);
-    glUniform1i(glGetUniformLocation(patch,"uCollar"),collar*ScaleFactor);
+    glUniform4i(Parent.Uniforms.Get(patch,"uRect"),left*ScaleFactor,top*ScaleFactor,right*ScaleFactor,bottom*ScaleFactor);
+    glUniform4i(Parent.Uniforms.Get(patch,"uMarkerRect"),mx*ScaleFactor,my*ScaleFactor,mr*ScaleFactor,mb*ScaleFactor);
+    glUniform2i(Parent.Uniforms.Get(patch,"uExtent"),ScreenW,ScreenH);
+    glUniform1i(Parent.Uniforms.Get(patch,"uCollar"),collar*ScaleFactor);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D,StrictAffineCandidateTex);
     glBindVertexArray(Parent.RectVtxArray);
@@ -13861,7 +13989,7 @@ void GLRenderer2D::RenderScreenWholeSceneStrictAffineHighRes(int ystart, int yen
                                 true,
                                 false,
                                 false,
-                                Parent.OutputTex3D);
+                                Parent.Display3DTexture());
 
     const StrictAffineSourceEnhancementDecision sourceEnhancement =
         CurrentStrictAffineSourceEnhancementDecision();
@@ -14200,6 +14328,7 @@ void GLRenderer2D::RenderScreenWholeSceneStrictAffineHighRes(int ystart, int yen
     WholeSceneTrace.StrictAffineResolvedOBJOrdinaryProductReady =
         resolvedOBJSurfaceReady;
 
+    const u64 rowEpochIdentity = StrictAffinePlanRowEpochIdentity(ystart, yend);
     auto buildSemanticCompositorRecipe =
         [&](bool includeOBJ, bool resolvedOBJ)
     {
@@ -14207,8 +14336,7 @@ void GLRenderer2D::RenderScreenWholeSceneStrictAffineHighRes(int ystart, int yen
         inputs.YStart = ystart;
         inputs.YEnd = yend;
         inputs.OutputScale = ScaleFactor;
-        inputs.RowEpochIdentity =
-            BuildWholeSceneRowEpochIdentity(ystart, yend);
+        inputs.RowEpochIdentity = rowEpochIdentity;
         inputs.EnabledBGMask = LayerEnable & 0xFu;
         inputs.EnhancedBGMask = compositorEnhancedBGMask;
         inputs.ReconstructedBGCoverageMask =
@@ -14721,7 +14849,7 @@ void GLRenderer2D::RenderScreenWholeSceneStrictAffineHighRes(int ystart, int yen
                 ystart,
                 yend,
                 operandExcludedOverlayRecipe,
-                Parent.OutputTex3D,
+                Parent.Display3DTexture(),
                 excludedOAMHash);
         WholeSceneTrace.StrictAffineOperandExcludedOverlayOAMHash =
             excludedOAMHash;
@@ -14788,7 +14916,7 @@ void GLRenderer2D::RenderScreenWholeSceneStrictAffineHighRes(int ystart, int yen
         if (fractionalWindow)
         {
             glUseProgram(Compositor->Shader);
-            SetUniform1iIfPresent(Compositor->Shader, "uWindowBackground", LayerEnable & 15u);
+            Parent.Uniforms.Set1i(Compositor->Shader, "uWindowBackground", LayerEnable & 15u);
         }
         RenderCompositorPass(StrictAffineCandidateFB,
                              semanticCompositorOBJTex,
@@ -14835,7 +14963,7 @@ void GLRenderer2D::RenderScreenWholeSceneStrictAffineHighRes(int ystart, int yen
                              affineOBJSubpixelPresentationPremultiplied,
                              semanticResolvedOBJ && !ordinaryOBJOperandPlanReady, enhancedOBJReady);
         if (fractionalWindow)
-            SetUniform1iIfPresent(Compositor->Shader, "uWindowBackground", 0);
+            Parent.Uniforms.Set1i(Compositor->Shader, "uWindowBackground", 0);
         ObserveWholeSceneOutputPlanCompositorRecipeExecution(
             WholeSceneRecipePreparation.Compositor,
             WholeSceneExecutionTrace,
@@ -15316,7 +15444,7 @@ bool GLRenderer2D::CanUseCaptureBitmap(int bank, bool overlay, int ystart, int y
 
     const u32 layers = LayerEnable & 15u;
     if (bank < 0 || bank >= 4 ||
-        (layers != (1u << 2) && layers != (1u << 3)) || (DispCnt & 0xE000u))
+        (layers != (1u << 2) && layers != (1u << 3)) || (overlay && (DispCnt & 0xE000u)))
         return false;
 
     const int layer = layers == (1u << 2) ? 2 : 3;
@@ -15343,7 +15471,10 @@ bool GLRenderer2D::CanUseCaptureBitmap(int bank, bool overlay, int ystart, int y
             if ((row.BGPrio[bgLayer] < 4) != (bgLayer == layer))
                 return false;
         const auto& m = row.BGRotscale[layer - 2];
-        if (row.WinMask || (row.OBJWindowEnabled & 1u) ||
+        // A window can stay enabled even when every region passes this
+        // bitmap unchanged. An overlay still needs the window compositor.
+        const bool windowed = (DispCnt & 0xE000u) || row.WinMask || (row.OBJWindowEnabled & 1u);
+        if ((windowed && (overlay || !WindowPreservesLayers(row.WinRegs, layers))) ||
             !CapturePresentation::IdentityBitmapRow(y, row.BGOffset[layer][0], row.BGOffset[layer][1],
                 s16(m[0]), s16(m[1]), s16(m[2]), s16(m[3]), row.BGMosaicEnable[layer]))
             return false;
@@ -16469,7 +16600,7 @@ void GLRenderer2D::PrepareFinalUpscaleNative3DInput(GLuint& direct3DTex,
                                                     GLuint& direct3DCoverageTex,
                                                     bool& highRes3D)
 {
-    direct3DTex = Parent.OutputTex3D;
+    direct3DTex = Parent.Display3DTexture();
     direct3DCoverageTex = 0;
     highRes3D = !WholeSceneScaleFinalUpscaleRender3DNative && ScaleFactor > 1;
 
@@ -16615,8 +16746,8 @@ void GLRenderer2D::RenderScreenWholeSceneOverlayOperator(int ystart, int yend)
     RenderNativePrepass(ystart, yend);
     AddWholeSceneUpdateTiming(WholeSceneUpdateTiming.NativePrepass, ElapsedUS(phaseStart));
 
-    GLuint nativeDirect3DTex = Parent.OutputTex3D;
-    GLuint highResDirect3DTex = Parent.OutputTex3D;
+    GLuint nativeDirect3DTex = Parent.Display3DTexture();
+    GLuint highResDirect3DTex = Parent.Display3DTexture();
     const bool highRes3D = !WholeSceneScaleFinalUpscaleRender3DNative && ScaleFactor > 1;
     if (highRes3D && WholeSceneDebugPoison.Source3D)
         PoisonWholeSceneDebugTexture(Parent.OutputTex3D, ScreenW, ScreenH, false);
@@ -16826,10 +16957,10 @@ void GLRenderer2D::RenderScreenWholeSceneFinalizeOverlayOperatorFullFrame(bool c
                                                                           int yend)
 {
     const bool fullFrame = ystart == 0 && yend == 192;
-    const GLuint highResDirect3DTex = Parent.OutputTex3D;
+    const GLuint highResDirect3DTex = Parent.Display3DTexture();
     GLuint nativeDirect3DTex = PreparedPresentation.NativeStage3D;
     if (nativeDirect3DTex == 0)
-        nativeDirect3DTex = Parent.OutputTex3D;
+        nativeDirect3DTex = Parent.Display3DTexture();
 
     const bool debugViews = WholeSceneDebugViewsActive.load(std::memory_order_relaxed);
     if (fullFrame && !conservativeHybrid && highResDirect3DTex && !debugViews &&
@@ -17306,7 +17437,7 @@ DeferredStrictAffinePromotionFailure GLRenderer2D::RenderDeferredScanlineStrictA
         WholeSceneExecutionTrace={};
         WholeSceneTrace.StrictAffineSourceEnhancement=sourceEnhancement;
         RecordWholeScenePresentation(WholeSceneRenderPath::StrictAffineHighRes,
-            0,192,true,false,false,Parent.OutputTex3D);
+            0,192,true,false,false,Parent.Display3DTexture());
         return Failure::None;
     }
     // The full-screen promotion below uses a single live sprite set.
@@ -17479,10 +17610,10 @@ DeferredStrictAffinePromotionFailure GLRenderer2D::RenderDeferredScanlineStrictA
     }
 
     HistoricalTextBatch batch;
-    const bool packed = historicalSourceUsed &&
-        sourceEnhancement == StrictAffineSourceEnhancementDecision::ArtCNNCachedAffineSources &&
+    const bool packed = historicalSourceUsed && cached &&
+        sourceEnhancement != StrictAffineSourceEnhancementDecision::NativeCachedAffineSources &&
         enhancedTextBGMask && enhancedTextBGMask == compositorEnhancedBGMask &&
-        PrepareHistoricalTextBatch(enhancedTextBGMask, sourceModelIndex, batch);
+        PrepareHistoricalTextBatch(enhancedTextBGMask, sourceEnhancement, sourceModelIndex, batch);
 
     bool enhancedOBJReady = false;
     if (cached && deferredPlan.OBJVisible)
@@ -17679,7 +17810,7 @@ DeferredStrictAffinePromotionFailure GLRenderer2D::RenderDeferredScanlineStrictA
             const int start = DeferredStrictAffineHistoricalSourceEpochs[batch.First].YStart;
             for (int j = 0; j < batch.Count; ++j)
                 rows.uScanline[start + j].BGOffset[batch.Layer][1] =
-                    j * HistoricalTextBatch::Strip + HistoricalTextBatch::Strip / 2;
+                    TextBGHistory::Centre(j);
             glBindBuffer(GL_UNIFORM_BUFFER, ScanlineConfigUBO);
             glBufferData(GL_UNIFORM_BUFFER, sizeof(rows), &rows, GL_STREAM_DRAW);
         }
@@ -17855,7 +17986,7 @@ DeferredStrictAffinePromotionFailure GLRenderer2D::RenderDeferredScanlineStrictA
                                 true,
                                 false,
                                 false,
-                                Parent.OutputTex3D);
+                                Parent.Display3DTexture());
     WholeSceneTrace.StrictAffineCandidateValid = true;
     return Failure::None;
 }
@@ -18040,6 +18171,7 @@ GLRenderer2D::BuildStrictAffineHighResEligibilityInputs(
     inputs.ColorEffectMode = (BlendCnt >> 6) & 0x3u;
     inputs.ColorEffectFactor = std::min<u32>(EVY, 16u);
     inputs.AlphaBlendOrdinaryOBJPrioritySafe = true;
+    bool ordinarySpritesOnly = true;
     u32 blendBGRowPriorities=0;
     for(u32 bg=0;bg<4;++bg)blendBGRowPriorities|=(BGCnt[bg]&3u)<<(bg*2u);
     if ((inputs.VisibleLayerMask & (1u << 4)) != 0)
@@ -18051,6 +18183,7 @@ GLRenderer2D::BuildStrictAffineHighResEligibilityInputs(
             const auto& source = SpriteConfig.uOAM[sprite];
             const bool ordinary =
                 source.Rotscale == static_cast<u32>(-1);
+            ordinarySpritesOnly &= ordinary && source.OBJMode == 0 && source.Type < 2 && !source.Mosaic;
             if (source.OBJMode == 1)
             {
                 if (ordinary)
@@ -18100,8 +18233,17 @@ GLRenderer2D::BuildStrictAffineHighResEligibilityInputs(
         inputs.ColorEffectMode == 0 && !GPU.CaptureEnable;
     inputs.RequiredChannels = requiredChannels;
     const bool live = inputs.Direct3DLayerMask == 1 && !GPU2D.Num && Parent.OutputTex3D;
-    if ((GPU2D.Num || !GPU.CaptureEnable) &&
-        ((DispCnt & 0xe000u) || (live && !(inputs.VisibleLayerMask & 16u))) &&
+    const u32 tiled = inputs.TiledAffineBGMask | inputs.ExtendedTiledAffineBGMask;
+    if (live)
+    {
+        inputs.OrderedAffineStack = !GPU.CaptureEnable && !(DispCnt & 0x8000u) && ordinarySpritesOnly &&
+            SupportsLiveAffineStack(backgrounds, tiled, inputs.TextTiledBGMask, inputs.HasOrdinaryOBJ, BlendCnt) &&
+            (!(DispCnt & 0x6000u) ||
+             std::all_of(ScanlineConfig.uScanline + ystart, ScanlineConfig.uScanline + yend,
+                 [&](const auto& row) { return WindowPreservesLayers(row.WinRegs, LayerEnable); }));
+        return inputs;
+    }
+    if ((GPU2D.Num || !GPU.CaptureEnable) && (DispCnt & 0xe000u) &&
         !inputs.HasBitmapAffineOBJ && !inputs.HasSemiTransparentAffineOBJ &&
         !inputs.HasUnsupportedSemiTransparentOBJ)
     {
@@ -18111,7 +18253,7 @@ GLRenderer2D::BuildStrictAffineHighResEligibilityInputs(
                 [](const auto& obj) { return obj.OBJMode != 2; }));
         if (inputs.HasOrdinaryOBJ)
         {
-            if (!window || live || (DispCnt & 0x6000u) ||
+            if (!window || (DispCnt & 0x6000u) ||
                 AffineAlpha == RendererSettings::AffineAlphaReconstruction::NativeMask ||
                 !std::all_of(ScanlineConfig.uScanline + ystart, ScanlineConfig.uScanline + yend,
                     [&](const auto& row) {
@@ -18137,11 +18279,10 @@ GLRenderer2D::BuildStrictAffineHighResEligibilityInputs(
             }
             color = false;
         }
-        const u32 affine = inputs.TiledAffineBGMask | inputs.ExtendedTiledAffineBGMask |
-            (live ? 0u : inputs.BitmapAffineBGMask);
-        inputs.OrderedAffineStack = SupportsAffineLayerStack(backgrounds, affine, inputs.TextTiledBGMask,
-            live, DispCnt & 0x6000u, window, color);
-        if (inputs.OrderedAffineStack && affine && !live)
+        const u32 affine = tiled | inputs.BitmapAffineBGMask;
+        inputs.OrderedAffineStack = SupportsWindowedAffineStack(backgrounds, affine, inputs.TextTiledBGMask,
+            DispCnt & 0x6000u, window, color);
+        if (inputs.OrderedAffineStack && affine)
         {
             const int bg = (affine & 4u) ? 2 : 3;
             for (int line = ystart + 1; line < yend; ++line)
@@ -18587,6 +18728,20 @@ u64 GLRenderer2D::BuildWholeSceneRowEpochIdentity(
     return hash == 0 ? 1 : hash;
 }
 
+u64 GLRenderer2D::StrictAffinePlanRowEpochIdentity(int ystart, int yend) const
+{
+    // The strict recipes consume the same immutable rows as the active plan.
+    // Execution can expand a partial plan to the full screen. Only the original
+    // product bounds describe the rows hashed when the plan was built.
+    const auto& product = WholeScenePlan.SelectedRepresentationProduct;
+    if (WholeScenePlan.Valid && WholeScenePlan.SelectedPath == WholeSceneRenderPath::StrictAffineHighRes &&
+        product.Valid && product.RowEpochIdentity != 0 &&
+        product.ValidYStart == ystart && product.ValidYEnd == yend)
+        return product.RowEpochIdentity;
+
+    return BuildWholeSceneRowEpochIdentity(ystart, yend);
+}
+
 WholeSceneCompositorRecipe
 GLRenderer2D::BuildStrictAffineSemanticRecipeIntent(
     int ystart,
@@ -18598,7 +18753,9 @@ GLRenderer2D::BuildStrictAffineSemanticRecipeIntent(
     facts.YStart = ystart;
     facts.YEnd = yend;
     facts.OutputScale = ScaleFactor;
-    facts.RowEpochIdentity = BuildWholeSceneRowEpochIdentity(ystart, yend);
+    facts.RowEpochIdentity = strictPathSelectedOverride
+        ? BuildWholeSceneRowEpochIdentity(ystart, yend)
+        : StrictAffinePlanRowEpochIdentity(ystart, yend);
     facts.LayerEnable = LayerEnable;
     facts.BlendCnt = BlendCnt;
     facts.TopTextBGEnabled = WholeSceneScaleHybridStrictAffineTopTextBG;

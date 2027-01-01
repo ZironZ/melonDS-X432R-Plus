@@ -2,9 +2,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "VulkanShaderPrograms.h"
 #include "VulkanCuNNyShaders.h"
+#include "VulkanArtCNNShaders.h"
 #include "VulkanWideShaderPrograms.h"
 #include "VulkanRasterShaderSource.h"
+#include "VulkanSSAO.h"
+#include "RendererSettings.h"
 #include "VulkanScanoutShader.h"
+#include "VulkanWindowShaders.h"
 #define XXH_INLINE_ALL
 #include "xxhash/xxhash.h"
 #include <shaderc/shaderc.hpp>
@@ -29,21 +33,47 @@ int main(int argc, char** argv)
     options.SetOptimizationLevel(shaderc_optimization_level_performance);
     using Key = std::pair<uint64_t, uint64_t>;
     std::map<Key, std::vector<uint32_t>> modules;
-    auto compile = [&](const char* name, const std::string& source) {
-        const auto hash = XXH3_128bits(source.data(), source.size());
+    auto compile = [&](const char* name, const std::string& source, shaderc_shader_kind kind = shaderc_compute_shader) {
+        // Match FindBuiltinShader. Identical GLSL can target different execution models.
+        const auto hash = XXH3_128bits_withSeed(source.data(), source.size(), kind);
         Key key{hash.high64, hash.low64};
         if (modules.count(key)) return;
-        auto result = compiler.CompileGlslToSpv(source, shaderc_compute_shader, name, options);
+        auto result = compiler.CompileGlslToSpv(source, kind, name, options);
         if (result.GetCompilationStatus() != shaderc_compilation_status_success)
             throw std::runtime_error(result.GetErrorMessage());
         modules[key].assign(result.cbegin(), result.cend());
     };
+    compile("Window vertex", melonDS::Vulkan::WindowShaders::Vertex, shaderc_vertex_shader);
+    compile("Window fragment", melonDS::Vulkan::WindowShaders::Fragment(), shaderc_fragment_shader);
+
+    // ArtCNN warmup uses the same FP32 stages for every scale through pass 9.
+    // Pass 10 either writes the final 2x pixels or feeds a scale-specific
+    // spline pass. Leave that spline and optional FP16 arithmetic to runtime.
+    auto artCNN = [&](bool artwork, bool textureRGBA8) {
+        using melonDS::VulkanArtCNNShaders::Pass;
+        for (bool denoise : {false, true})
+            for (unsigned pass = 0; pass <= 9; ++pass)
+                compile("ArtCNN", Pass(pass, 2, denoise, artwork, false, textureRGBA8));
+        compile("ArtCNN2x", Pass(10, 2, false, artwork, false, textureRGBA8));
+        compile("ArtCNNIntermediate", Pass(10, 3, false, artwork, false, textureRGBA8));
+    };
+    artCNN(false, false); // screens
+    artCNN(true, false);  // 2D artwork
+    artCNN(true, true);   // RGBA8 textures
+    compile("ArtCNN2xPreserveAlpha", melonDS::VulkanArtCNNShaders::Pass(10, 2, false, true, true));
+
     // Artwork extent is a push constant. Only the final pass depends on scale.
+    // Optional FP16 variants compile into the user's shader cache during warmup.
     for (unsigned pass = 0; pass <= 6; ++pass)
         compile("CuNNyArtwork", melonDS::VulkanCuNNyShaders::Pass(pass, 2, 1, 1, true, false));
     compile("CuNNyArtwork4x", melonDS::VulkanCuNNyShaders::Pass(6, 4, 1, 1, true, false));
 
     using namespace melonDS::VulkanShaders;
+    compile("CaptureCrossfade", CaptureCrossfadeBlend());
+    compile("ScanoutArtworkPatch", ScanoutArtworkPatch());
+    for (int scale = 2; scale <= melonDS::RendererSettings::MaxVulkanRasterScale; ++scale)
+        for (bool expand : {false, true})
+            compile("PostprocessingMasterBrightness", PostprocessingMasterBrightness(scale, expand));
     compile("CutsceneComposite", CutsceneComposite());
     compile("Native3DResolve", Native3DResolve());
     compile("TextureAlphaAwareMips", TextureAlphaAwareMips());
@@ -68,12 +98,13 @@ int main(int argc, char** argv)
         if (a)
         {
             using melonDS::VulkanScanoutProgram;
-            for (auto program : {VulkanScanoutProgram::Enhanced,VulkanScanoutProgram::Spline36,VulkanScanoutProgram::CachedArtwork})
+            for (auto program : {VulkanScanoutProgram::Enhanced,VulkanScanoutProgram::Spline36,VulkanScanoutProgram::CachedArtwork,
+                                 VulkanScanoutProgram::CachedArtworkNoText})
             {
                 compile("ScanoutEnhanced", melonDS::ScanoutShader(program));
                 if (program!=VulkanScanoutProgram::Spline36)
                     compile("ScanoutEnhancedNativeLCD", melonDS::ScanoutShader(program,true));
-                if (program==VulkanScanoutProgram::CachedArtwork)
+                if (melonDS::IsCachedScanout(program))
                     for (bool nativeLCD : {false,true})
                         compile("ScanoutArtworkSupersample", melonDS::ScanoutShader(program,nativeLCD,true));
             }
@@ -116,11 +147,13 @@ int main(int argc, char** argv)
                 if (mask & 1) defs.push_back("EdgeMarking");
                 if (mask & 2) defs.push_back("Fog");
                 raster(FinalPass,defs,wide);
+                raster(SSAOFinalPass(),defs,wide);
             }
             for (auto depth : {"ZBuffer","WBuffer"})
             {
                 raster(InterpSpans,{"InterpSpans",depth});
-                raster(DepthBlend,{"DepthBlend",depth});
+                raster(DepthBlend,{"DepthBlend",depth},wide);
+                raster(SSAODepthBlend(),{"DepthBlend",depth},wide);
                 raster(Rasterise,{"Rasterise",depth,"ShadowMask"},wide);
                 raster(Rasterise,{"Rasterise",depth,"NoTexture"},wide);
                 for (auto mode : {"Toon","Highlight"})

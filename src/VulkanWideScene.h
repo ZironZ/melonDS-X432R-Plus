@@ -18,7 +18,9 @@ class VulkanWideScene
 {
 public:
     VulkanWideScene(melonDS::GPU& gpu,const Vulkan::Context& context) : GPU(gpu), Context(context) {}
-    void Reset(bool releasePresentation = false);
+    enum class ResetMode { Clear, Reconfigure, Resume };
+    void Reset(ResetMode mode);
+    void MarkScanoutPrefix();
     void Wait();
     void BeginLine(u32 line);
     void BeginCapture(u32 bank,u32 start,u32 size);
@@ -74,6 +76,7 @@ private:
     std::array<u64,9> WideVRAMVersions{},WideFrameVRAMVersions{};
     u64 WideFrameMappingVersion=0;
     u32 WideObservedRows=0;
+    struct { u32 Rows, VCount, Scene; } SavedPrefix{};
     bool WideCoversReady=false,WideCoverLogged=false;
     WidePatternRows WidePatterns{};
     WidePatternPermissions BannerPermissions{};

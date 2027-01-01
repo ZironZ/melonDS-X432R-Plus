@@ -367,7 +367,7 @@ public:
 
         if (freeTextures.empty())
         {
-            const u32 layers = TextureArrayLayerCount(scaledWidth, scaledHeight);
+            const u32 layers = TexLoader.NeedsSingleLayerMips() ? 1 : TextureArrayLayerCount(scaledWidth, scaledHeight);
             const auto array = TexLoader.GenerateTexture(scaledWidth, scaledHeight, layers, scaleFactor);
             const u64 texels = u64(scaledWidth) * scaledHeight * layers;
             texArrays.push_back({array, texels});
@@ -829,7 +829,6 @@ public:
                     binaryAlpha &&
                     !useImprovedFilterableMipPath;
                 const bool useSourceScaledCPUPath =
-                    !useImprovedFilterableMipPath &&
                     TextureSourceMipScalingEnabled(TexLoader.UseSourceMipScaling(),
                         TexLoader.FilterableSamplingEnabled(),effectiveScaleFactor);
                 if (!useSourceScaledCPUPath)
@@ -1438,7 +1437,8 @@ public:
         changed |= SetFrequentChangePolicyEnabled(scaling.FrequentChangePolicy);
         changed |= SetDeferredScalingEnabled(scaling.Deferred);
         changed |= SetNativeMipFloor(scaling.NativeMipFloor);
-        changed |= SetSourceMipScaling(scaling.SourceMips);
+        changed |= SetSourceMipScaling(TextureSourceMipScalingEnabled(
+            scaling.SourceMips, filter.Filtered(), textureScaleFactor));
         changed |= SetTextureScalingEdgeExtendUnusedMargins(scaling.EdgeExtendUnusedMargins);
         changed |= SetLegacyAlphaHandling(scaling.LegacyAlphaHandling);
         changed |= SetQualityAlphaHandling(scaling.QualityAlphaHandling);
@@ -1447,7 +1447,7 @@ public:
         changed |= SetFilterableMipSubrectHandling(filter.MipmapSubrectHandling);
         changed |= SetFilterableMipAlphaHandling(filter.MipmapAlphaHandling);
         changed |= SetFilterableMipDepth(filter.MipDepth);
-        changed |= SetFilterableSampling(filter.Anisotropy > 1);
+        changed |= SetFilterableSampling(filter.Filtered());
 
         if (changed)
             Reset();
@@ -1520,6 +1520,12 @@ public:
     bool SetLegacyAlphaHandling(bool legacyAlphaHandling)
     {
         return TexLoader.SetLegacyAlphaHandling(legacyAlphaHandling);
+    }
+
+    template <typename SharedT>
+    void SetSharedScalePrograms(const SharedT& shared)
+    {
+        TexLoader.SetSharedScalePrograms(shared);
     }
 
     bool SetScaleFactor(u32 scaleFactor)

@@ -20,7 +20,9 @@
 #include "VulkanFinalUpscale.h"
 #include "VulkanFilterInput.h"
 #include "NDS.h"
-#include "VulkanTestScene.h"
+#include "SSAOTestScene.h"
+#include "SSAODepth.h"
+#include "WideMelon.h"
 #include "DirectBitmapColor.h"
 #include "LayerCompositionRules.h"
 #include "TiledBGArtworkSnapshot.h"
@@ -1644,6 +1646,194 @@ bool TestCombinedRecapture()
                 previous=std::move(expected);
             }
         }
+    }
+    return true;
+}
+
+bool TestSSAODepthPlanes()
+{
+    Vertex vertices[4]{};
+    melonDS::Polygon face{};
+    face.NumVertices = 4;
+    // A quad with a fractional screen origin. The depth doubles
+    // from left to right, so Z and reciprocal W have different midpoints.
+    for (int i = 0; i < 4; ++i)
+    {
+        const bool right = i == 1 || i == 2;
+        auto& v = vertices[i];
+        v.FinalPosition[0] = right ? 24 : 8;
+        v.FinalPosition[1] = i >= 2 ? 24 : 8;
+        for (int axis = 0; axis < 2; ++axis)
+            v.HiresPosition[axis] = v.FinalPosition[axis] * 16 + 8;
+        face.Vertices[i] = &v;
+        face.FinalZ[i] = right ? 8192 : 4096;
+    }
+    for (bool hires : {false, true})
+    {
+        const float middle = hires ? 66.0f : 64.0f;
+        face.WBuffer = false;
+        const auto z = FitSSAODepthPlane(face, 4, hires);
+        face.WBuffer = true;
+        const auto w = FitSSAODepthPlane(face, 4, hires);
+        if (!Check(z.Valid && z.Dy == 0 && z.Dx * middle + z.Constant == 6144.0f,
+                   "SSAO interpolates projected Z at raster scale") ||
+            !Check(w.Valid && w.Dy == 0 && w.Dx * middle + w.Constant == 3.0f / 16384.0f,
+                   "SSAO interpolates reciprocal W at raster scale")) return false;
+    }
+    // Both axes expanded, with a vertically centered native source.
+    for (int i = 0; i < 4; ++i)
+    {
+        vertices[i].NativeSourceValid = true;
+        vertices[i].NativeSourcePosition[1] = vertices[i].HiresPosition[1];
+        face.FinalZ[i] = 4096 + (i >= 2 ? 1024 : 0) + (i == 1 || i == 2 ? 2048 : 0);
+    }
+    face.WBuffer = false;
+    const auto wide = FitSSAODepthPlane(face, 4, true, 320, 224);
+    if (!Check(wide.Valid && wide.Dx == 25.6f && wide.Dy == 16.0f &&
+               wide.Dx * 82.5f + wide.Dy * 130.0f + wide.Constant == 5632.0f,
+               "SSAO depth follows the expanded subpixel projection")) return false;
+    face.WBuffer = true;
+    face.FinalZ[0] = 0;
+    if (!Check(!FitSSAODepthPlane(face, 4, true).Valid, "SSAO rejects zero W")) return false;
+    face.WBuffer = false;
+    for (auto& v : vertices) v.FinalPosition[1] = 8;
+    return Check(!FitSSAODepthPlane(face, 4, false).Valid, "SSAO falls back on collinear vertices");
+}
+
+// A small depth step should darken the LCD only. Toggle the preference in
+// place to catch stale descriptors, cached images and leaked capture shading.
+bool TestVulkanSSAO(bool wBuffer, int scale, bool native3D = false, bool filtered = false, bool retain = true)
+{
+    auto nds = std::make_unique<NDS>();
+    nds->Reset();
+    auto& gpu = nds->GPU;
+    gpu.SetRenderer(std::make_unique<VulkanScanoutRenderer>(*nds));
+    auto* renderer = dynamic_cast<VulkanScanoutRenderer*>(&gpu.GetRenderer());
+    if (!renderer) return false;
+    gpu.ScreensEnabled = gpu.ScreenSwap = gpu.GPU2D_A.Enabled = true;
+    gpu.GPU2D_A.DispCnt = (1u << 16) | 0x108;
+    gpu.GPU2D_A.LayerEnable = 1;
+    gpu.MapVRAM_AB(0, 0x80);
+
+    TestScenes::SSAOScene scene(gpu.GPU3D);
+    scene.SetWBuffer(wBuffer);
+
+    RendererSettings settings{};
+    settings.ScaleFactor = scale;
+    settings.VulkanHighResolutionCapture = retain;
+    settings.TextureFilter.Anisotropy = filtered ? 4 : 1;
+    settings.VulkanFinalNativeUpscale = settings.VulkanFinal3DResolve = native3D;
+    settings.WholeScene2D.FinalUpscaleRender3DNative = native3D;
+    auto& raster = VulkanScanoutProbe::Raster(*renderer);
+    std::vector<u32> reference, captured, previous, raw;
+    std::vector<u16> guest;
+    for (int strength : {-1, 100, 200, 400, 0, -1})
+    {
+        const bool enabled = strength > 0;
+        settings.SSAO = strength >= 0;
+        settings.SSAOStrength = settings.SSAO ? strength : RendererSettings::DefaultSSAOStrength;
+        renderer->SetRenderSettings(settings);
+        if (!raw.empty())
+        {
+            const auto* prior = raster.ReadNativeRaster();
+            if (!Check(prior && std::equal(raw.begin(), raw.end(), prior),
+                       "SSAO toggle keeps the previous guest image until the next draw")) return false;
+        }
+        const auto before = raster.GetRasterFrameStats();
+        const auto enhancedBefore = raster.GetPresentationRasterFrameStats();
+        renderer->Start3DRendering();
+        const bool separate = filtered || (scale > 1 && (!native3D || retain));
+        if (!Check(raster.GetRasterFrameStats().Rendered == before.Rendered + 1 &&
+                   raster.GetPresentationRasterFrameStats().Rendered == enhancedBefore.Rendered + unsigned(separate),
+                   "SSAO adds no geometry pass to native or enhanced rendering")) return false;
+        const auto capture = raster.GetNativePresentationRaster();
+        const auto display = raster.GetNativePresentationRaster(false);
+        const bool litNative = enabled && (native3D || (scale == 1 && !filtered));
+        if (!Check(capture && display && capture->Revision == display->Revision &&
+                   (capture->Image != display->Image) == litNative,
+                   "shared native submission supplies distinct unshaded and shaded images")) return false;
+        if (litNative && !separate)
+        {
+            const auto stats = raster.GetRasterFrameStats();
+            gpu.GPU3D.RenderFrameIdentical = true;
+            renderer->Start3DRendering();
+            gpu.GPU3D.RenderFrameIdentical = false;
+            const auto cached = raster.GetNativePresentationRaster(false);
+            if (!Check(cached && cached->Revision == display->Revision &&
+                       raster.GetRasterFrameStats().Reused == stats.Reused + 1 &&
+                       raster.GetRasterFrameStats().Rendered == stats.Rendered,
+                       "identical guest geometry reuses both native outputs")) return false;
+        }
+        constexpr u32 pixel = 48 * 256 + 39;
+        constexpr u32 address = 0x06800000 + 2 * pixel;
+        const bool midFrame = scale == 1 && !filtered && !WideMelon::Enabled();
+        if (midFrame) nds->ARM9Write16(address, 0x1357);
+        gpu.CaptureCnt = (1u << 31) | (3u << 20);
+        gpu.StartScanline(0);
+        nds->CancelEvent(Event_LCD);
+        for (u32 y = 0; y < 192; ++y)
+        {
+            gpu.VCount = y;
+            renderer->DrawScanline(y);
+            if (midFrame && y == 80)
+            {
+                const u16 value = nds->ARM9Read16(address);
+                if (!Check(value != 0x1357 && (value & 31) && (guest.empty() || value == guest[pixel]),
+                           "ARM9 sees the unshaded contact edge before capture completes")) return false;
+            }
+        }
+        gpu.StartScanline(192);
+        nds->CancelEvent(Event_LCD);
+        renderer->SwapBuffers();
+        renderer->SyncVRAMCapture(0, 0, 3, true, false);
+        void *top = nullptr, *bottom = nullptr;
+        int width = 0, height = 0;
+        if (!Check(renderer->GetPresentationFramebuffers(&top, &bottom, width, height) &&
+                   top && width == WideMelon::Width() * scale && height == WideMelon::Height() * scale,
+                   "SSAO LCD available")) return false;
+        const auto* pixels = static_cast<const u32*>(top);
+        const std::vector<u32> lcd(pixels, pixels + width * height);
+        std::vector<u32> bank;
+        if (((scale > 1 && retain) || filtered) && !Check(renderer->ReadWholeScene2DDebugView(0, WholeScene2DDebugView::CaptureOutput256Bank0,
+                width, height, bank, nullptr, nullptr) && bank.size() == 256u * 192 * scale * scale,
+                "SSAO enhanced capture available")) return false;
+        const auto* vram = reinterpret_cast<const u16*>(gpu.VRAM_A);
+        const auto* native = raster.ReadNativeRaster();
+        if (!Check(native != nullptr, "SSAO native readback available")) return false;
+        if (raw.empty()) raw.assign(native, native + 256 * 192);
+        if (!Check(std::equal(raw.begin(), raw.end(), native) &&
+                   std::equal(raw.begin() + 256 * 48, raw.begin() + 256 * 49, raster.GetLine(48)),
+                   "SSAO preserves packed native 3D pixels and line reads")) return false;
+        if (reference.empty())
+        {
+            reference = lcd;
+            captured = bank;
+            guest.assign(vram, vram + 256 * 192);
+            if (!Check(std::any_of(guest.begin(), guest.end(), [](u16 v) { return (v & 31) != 0; }),
+                       "SSAO control captures visible scene pixels")) return false;
+        }
+        if (strength >= 200 && !Check(scene.HalfStrength(reference, previous, lcd),
+                                     "Doubling SSAO strength doubles the LCD shadow")) return false;
+        if (enabled) previous = lcd;
+        if (!Check(enabled ? scene.HasContactShadow(reference, lcd, scale) : reference == lcd,
+                   "SSAO reaches the center and expanded LCD margin") ||
+            !Check(bank == captured && std::equal(guest.begin(), guest.end(), vram),
+                   "SSAO preserves enhanced and guest captures")) return false;
+    }
+    return true;
+}
+
+bool TestExpandedSSAO()
+{
+    const auto saved = WideMelon::CurrentConfiguration();
+    for (auto view : {WideMelon::Configuration{342, 192}, WideMelon::Configuration{320, 224}})
+    {
+        view.Target = WideMelon::Both;
+        WideMelon::ApplyConfiguration(view);
+        const bool ok = TestVulkanSSAO(false, 2) && TestVulkanSSAO(true, 2) &&
+                        TestVulkanSSAO(false, 1) && TestVulkanSSAO(true, 1);
+        WideMelon::ApplyConfiguration(saved);
+        if (!ok) return false;
     }
     return true;
 }
@@ -3421,6 +3611,14 @@ int RunVulkanHighResolutionTests()
         const auto* pixels = raster.ReadNativeRaster();
         if (!Check(pixels != nullptr, "native reference is readable")) return 1;
         const std::vector<u32> native(pixels, pixels + 256 * 192);
+        VkPhysicalDeviceLimits constrained {};
+        constrained.maxStorageBufferRange=512u*1024*1024;
+        constrained.maxImageDimension2D=8192;
+        constrained.maxComputeWorkGroupSize[0]=constrained.maxComputeWorkGroupSize[1]=1024;
+        constrained.maxComputeWorkGroupInvocations=256;
+        if (!Check(VulkanRenderer3D::MaxRasterScale(constrained,256,192)==8,"tile invocation limit")) return 1;
+        constrained.maxComputeWorkGroupSize[1]=8;
+        if (!Check(VulkanRenderer3D::MaxRasterScale(constrained,256,192)==4,"tile Y axis limit")) return 1;
         const int maximum = VulkanRenderer3D::MaxRasterScale(properties.limits, 256, 192);
         for (int scale : {5, 6, 8, 10, 11, 12, 15, 16, 2})
         {
@@ -3449,7 +3647,10 @@ int RunVulkanHighResolutionTests()
     }
     // Exercise actual display/capture and retained texture consumers, not only
     // the isolated enhanced raster.
-    return TestCaptureTextures(context, 5, false) && TestCaptureTextures(context, 10, true) &&
+    return TestSSAODepthPlanes() && TestVulkanSSAO(false, 1) && TestVulkanSSAO(true, 1) &&
+        TestVulkanSSAO(false, 1, false, true) && TestVulkanSSAO(false, 2) && TestVulkanSSAO(true, 2) &&
+        TestVulkanSSAO(false, 2, true) && TestVulkanSSAO(true, 2, true, false, false) && TestExpandedSSAO() &&
+        TestCaptureTextures(context, 5, false) && TestCaptureTextures(context, 10, true) &&
         TestCaptureTextures(context, VulkanRenderer3D::MaxRasterScale(properties.limits,256,192), true, true) ? 0 : 1;
 }
 

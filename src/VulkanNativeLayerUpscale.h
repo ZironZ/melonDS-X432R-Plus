@@ -28,7 +28,7 @@ public:
     VkDescriptorBufferInfo GetForegroundInfo()const{return {Foreground.Handle,0,Foreground.Size};}
     RendererSettings::GLScaleAlgorithm GetAlgorithm()const{return Algorithm;}
     u32 GetLayerCount()const{return Layers;}
-    bool PreservesUniformBackdrop() const;
+    static bool PreservesUniformBackdrop(RendererSettings::GLScaleAlgorithm algorithm);
 private:
     void RecordRange(VkCommandBuffer command,bool legacy,u32 firstLayer,u32 count)const;
     const Vulkan::Context& Context;

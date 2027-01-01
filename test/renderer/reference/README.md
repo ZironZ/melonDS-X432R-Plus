@@ -1,8 +1,8 @@
 # Frozen renderer references
 
 `ScreenFS-before-shared-sharpen.glsl` is the production `kScreenFS` fragment
-shader extracted verbatim from `src/frontend/qt_sdl/main_shaders.h` before the
-shared sharpening-kernel refactor, at source revision `2f6e2266`.
+shader extracted verbatim from `src/frontend/qt_sdl/main_shaders.h` in
+`v0.3.2`, before the shared sharpening-kernel refactor.
 
 Copyright 2016–2026 melonDS team. Distributed under GPL-3.0-or-later, like its
 source file; see the repository license. SHA256 of this extracted shader is

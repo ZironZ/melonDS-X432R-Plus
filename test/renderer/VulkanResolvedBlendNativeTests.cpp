@@ -5,6 +5,7 @@
 #include "GPU2D.h"
 #include "NDS.h"
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -15,11 +16,61 @@
 using namespace melonDS;
 namespace {
 bool Check(bool ok,const char* what){if(!ok)std::fprintf(stderr,"Resolved blend native: %s\n",what);return ok;}
+
+constexpr u32 AffineOffset = 93; // BG3 horizontal origin in DS 8.8 coordinates
+constexpr u32 RearOBJ = 3, MosaicFlag = 5, ActiveMosaic = 6;
+
+// Each eight-texel tile is solid on the left and clear on the right.
+// The mask cache quantizes bilinear coverage to eight bits before scanout
+// samples it again at the affine position. A uniform native pair is exact.
+double StripeCoverage(u32 x, u32 scale, u32 offset)
+{
+    const auto solid = [](int texel) { return (u32(texel) & 4u) == 0; };
+    const auto cached = [&](u32 sample)
+    {
+        const double pos = (sample + 0.5) / scale - 0.5;
+        const int left = int(std::floor(pos));
+        const double frac = pos - left;
+        return std::round(255 * (solid(left) * (1 - frac) + solid(left + 1) * frac)) / 255;
+    };
+    const double shift = offset / 256.0;
+    const int left = int(std::floor((x + 0.5) / scale + shift - 0.5));
+    if (solid(left) == solid(left + 1)) return solid(left);
+    const double pos = x + shift * scale;
+    const u32 base = u32(pos);
+    const double frac = pos - base;
+    return cached(base) * (1 - frac) + cached(base + 1) * frac;
+}
+
+// Evaluate the four binary visibility cases independently. BG1 is red,
+// BG3 green and the backdrop blue. Apply EVA/EVB in RGB6 before weighting.
+u32 BlendReference(u32 x, u32 scale, bool backdropTarget, bool rearSprite = false)
+{
+    const double text = StripeCoverage(x, scale, 0);
+    const double affine = StripeCoverage(x, scale, AffineOffset);
+    const double both = text * affine, textOnly = text * (1 - affine);
+    const double affineOnly = (1 - text) * affine, neither = (1 - text) * (1 - affine);
+    constexpr u32 full = 62, eva = full * 8 / 16, evb = full * 5 / 16;
+    const auto expand = [](double value)
+    {
+        const u32 channel = u32(std::round(value));
+        return (channel << 2) | (channel >> 4);
+    };
+    // A priority-3 white sprite replaces the blue backdrop under both
+    // backgrounds. It is never selected as an EVB operand in this fixture.
+    const bool blendThrough = backdropTarget && !rearSprite;
+    const double white = rearSprite ? neither * full : 0;
+    const u32 red = expand(both * eva + textOnly * (blendThrough ? eva : full) + white);
+    const u32 green = expand(both * evb + affineOnly * full + white);
+    const u32 blue = expand(neither * full + textOnly * (blendThrough ? evb : 0));
+    return 0xff000000u | (red << 16) | (green << 8) | blue;
+}
+
 bool Run(bool backdropOnly=false,bool combined=false){
     auto nds=std::make_unique<NDS>();nds->Reset();auto& gpu=nds->GPU;
     gpu.SetRenderer(std::make_unique<VulkanScanoutRenderer>(*nds));auto& renderer=gpu.GetRenderer();
     u32 admitted=0,rejected=0;
-    for(u32 scale:{2u,4u})for(u32 mode=0;mode<6;++mode){
+    for(u32 scale:{2u,4u})for(u32 mode=0;mode<=ActiveMosaic;++mode){
         // These positive backdrop scenes isolate admitted material types.
         // Rejected preparation can still use ordinary fractional BG coverage;
         // admission exclusions are checked independently by the policy suite.
@@ -33,6 +84,7 @@ bool Run(bool backdropOnly=false,bool combined=false){
             const bool enhance=variant%3!=0;
             settings.VulkanHighResolutionCapture=enhance;
             settings.VulkanFinalNativeUpscale=settings.VulkanFinal3DResolve=enhance;
+            settings.VulkanFinalUpscaleAlgorithm=RendererSettings::GLScaleAlgorithm::Spline36;
             settings.VulkanSceneMode=RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale;
             auto& policy=settings.WholeScene2D;
             policy.HybridStrictAffineHighRes=enhance;
@@ -58,7 +110,7 @@ bool Run(bool backdropOnly=false,bool combined=false){
                 gpu.WritePalette<u16>(offset+4,0x03E0);gpu.WritePalette<u16>(offset+0x202,0x7FFF);
                 auto* oam=reinterpret_cast<u16*>(gpu.OAM+engine*0x400);
                 for(u32 i=0;i<128;++i)oam[i*4]=0x200;
-                if(mode){oam[0]=40|(mode==4?0x400:mode==5?0x1000:0);oam[1]=32;oam[2]=(mode==3?3u:mode==2?1u:0u)<<10;}
+                if(mode){oam[0]=40|(mode==4?0x400:mode>=MosaicFlag?0x1000:0);oam[1]=32;oam[2]=(mode==RearOBJ?3u:mode==2?1u:0u)<<10;}
             }
             renderer.Start3DRendering();
             gpu.CaptureCnt=(1u<<31)|(3u<<20)|(3u<<16);
@@ -71,9 +123,11 @@ bool Run(bool backdropOnly=false,bool combined=false){
                     for(u32 i=0;i<2;++i){auto& engine=i?gpu.GPU2D_B:gpu.GPU2D_A;
                         engine.Enabled=true;engine.ForcedBlank=false;engine.DispCnt=(1u<<16)|1|((backdropOnly?8u:10u)<<8)|(mode?1u<<12:0);
                         engine.LayerEnable=(backdropOnly?8:10)|(mode?16:0);engine.OBJEnable=mode!=0;
+                        // Mode 5 sets the OBJ mosaic bit at 1x1. Mode 6 enables a 2x1 block.
+                        engine.OBJMosaicSize[0] = mode == ActiveMosaic ? 1 : 0;
                         engine.BGCnt[1]=4|0x80|1;engine.BGXPos[1]=engine.BGYPos[1]=0;
                         engine.BGCnt[3]=0x1000|12|2|0x2000;
-                        engine.BGXRefInternal[1]=93;engine.BGYRefInternal[1]=y*256;
+                        engine.BGXRefInternal[1]=AffineOffset;engine.BGYRefInternal[1]=y*256;
                         engine.BGRotA[1]=engine.BGRotD[1]=256;engine.BGRotB[1]=engine.BGRotC[1]=0;
                         engine.BlendCnt=armHiddenBG ? 0x2842 : backdropOnly||variant/3==1 ? 0 : variant<3 ? 0x2842 : 0x0842;
                         engine.EVA=8;engine.EVB=5;engine.EVY=0;
@@ -122,34 +176,39 @@ bool Run(bool backdropOnly=false,bool combined=false){
             if (!backdropOnly && variant/3!=1) {
                 if (variant%3==1) blended=enhanced;
                 else {
-                    bool filtered=false;
+                    const bool backdropTarget = variant == 2;
+                    std::vector<u32> reference(8 * scale);
+                    for (u32 x = 0; x < reference.size(); ++x)
+                        reference[x] = BlendReference(x, scale, backdropTarget);
+                    bool filtered[2]{};
                     for (u32 p=0;p<enhanced.size();++p) {
                         const auto x=p%width/scale,y=p/width%height/scale;
-                        // The ordinary sprite's bilinear coverage reaches one texel
-                        // beyond its 8x8 box.
-                        if (mode && x>=31 && x<41 && y>=39 && y<49) continue;
-                        // Only text supplies red. Each tile repeats four red
-                        // and four clear texels. Integrate the completed EVA=8
-                        // result (31) at the subpixel center of this step.
-                        // An intervening, translucent or mosaic OBJ blocks the
-                        // proof on its rows. Unequal targets keep binary RGB.
-                        u32 expected=blended[p];
-                        if (variant==2 && !(mode>=3 && y>=40 && y<48)) {
-                            const u32 pos=(p%width)%(4*scale);
-                            const u32 distance=std::min(pos,4*scale-1-pos);
-                            const u32 inside=std::min(2*scale,scale+2*distance+1);
-                            const u32 weight=(x&4) ? 2*scale-inside : inside;
-                            const u32 red=(31*weight+scale)/(2*scale);
-                            expected=0xff000000u|(((red<<2)|(red>>4))<<16);
-                        }
-                        const u32 channels=variant>=6 ? 0xffffffffu : 0xffff0000u;
+                        const u32 screen = p / (width * height);
+                        // Keep the rear sprite's solid interior. The bilinear
+                        // fringe needs a separate sprite coverage calculation.
+                        const bool rearSprite = mode == RearOBJ && x>=33 && x<39 && y>=41 && y<47;
+                        if (mode && !rearSprite && x>=31 && x<41 && y>=39 && y<49) continue;
+                        // Equal rear targets allow the green/blue underlay to
+                        // be filtered as one opaque source. Only red is then
+                        // independent of its RGB filter. Rear, translucent and
+                        // mosaic sprites prevent that shortcut on their rows.
+                        const bool spriteRow = y >= 40 && y < 48;
+                        const bool separate = !backdropTarget || (spriteRow && mode >= RearOBJ);
+                        const bool binary = separate && mode == ActiveMosaic;
+                        const u32 column = (p % width) % reference.size();
+                        const u32 expected = rearSprite ? BlendReference(column, scale, backdropTarget, true) :
+                                             binary ? blended[p] : reference[column];
+                        const u32 channels = separate ? 0xffffffffu : 0xffff0000u;
                         if ((enhanced[p]^expected)&channels) {
-                            std::fprintf(stderr,"Blend model=%u xy=%u,%u expected=%08x actual=%08x\n",mode,x,y,expected,enhanced[p]);
+                            std::fprintf(stderr,"Blend %ux mode=%u variant=%u screen=%u pixel=%u,%u expected=%08x actual=%08x\n",
+                                scale,mode,variant,screen,p%width,p/width%height,expected,enhanced[p]);
                             return false;
                         }
-                        filtered|=((enhanced[p]^blended[p])&0xffffu)!=0;
+                        filtered[screen]|=((enhanced[p]^blended[p])&0xffffu)!=0;
                     }
-                    if (variant==2 && !Check(filtered,"equivalent rear targets lost filtered coverage")) return false;
+                    const bool expectFilter = backdropTarget || mode != ActiveMosaic;
+                    if (!Check(filtered[0] == expectFilter && filtered[1] == expectFilter,
+                               "unexpected BG filtering or mosaic fallback")) return false;
                 }
                 continue;
             }
@@ -158,9 +217,8 @@ bool Run(bool backdropOnly=false,bool combined=false){
             for(u32 screen=0;screen<2;++screen)for(u32 y=40*scale;y<48*scale;++y)for(u32 x=0;x<256*scale;++x){
                 const u32 p=screen*width*height+y*width+x;changed[screen]+=enhanced[p]!=uncovered[p];
             }
-            // With no BG alpha equation, a semitransparent OBJ (4) can
-            // use ordered coverage. A mosaic OBJ (5) excludes that path.
-            const bool eligible=mode!=5;
+            // Only an active mosaic block excludes ordered coverage.
+            const bool eligible=mode!=ActiveMosaic;
             for(u32 screen=0;screen<2;++screen)if(!Check(eligible?changed[screen]!=0:changed[screen]==0,"ordered coverage or mosaic fallback is not exercised on each engine")){
                 std::fprintf(stderr,"scale=%u mode=%u screen=%u changed=%u\n",scale,mode,screen,changed[screen]);return false;
             }
@@ -168,7 +226,7 @@ bool Run(bool backdropOnly=false,bool combined=false){
             std::printf("Composition native backdrop=%u combined=%u %ux OBJ mode=%u: exact both-engine native/guest; screen0=%u screen1=%u enhanced pixels changed\n",backdropOnly,combined,scale,mode,changed[0],changed[1]);
         }
     }
-    return Check(admitted==(backdropOnly||combined?6u:10u)&&rejected==(combined||backdropOnly?0u:2u),"native blend fixtures must exercise their admitted and rejected OBJ states");
+    return Check(admitted==(backdropOnly||combined?6u:12u)&&rejected==(combined||backdropOnly?0u:2u),"native blend fixtures must exercise their admitted and rejected OBJ states");
 }
 }
 int RunVulkanResolvedBlendNativeTests(){

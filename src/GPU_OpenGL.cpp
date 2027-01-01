@@ -75,8 +75,8 @@ bool IsFullWholeSceneSourcePath(WholeSceneRenderPath path)
 #include "OpenGL_shaders/CaptureGuestEditsFS.h"
 
 
-GLRenderer::GLRenderer(melonDS::NDS& nds, bool compute, bool enhancedCompositor)
-    : Renderer(nds.GPU), InitialEnhancedCompositor(enhancedCompositor)
+GLRenderer::GLRenderer(melonDS::NDS& nds, bool compute, bool enhancedCompositor, bool cnnHalf, bool cuNNyVectors)
+    : Renderer(nds.GPU), InitialEnhancedCompositor(enhancedCompositor), ReconstructionPrograms(cnnHalf, cuNNyVectors)
 {
     AuxInputBuffer[0] = new u16[256 * 256];
     AuxInputBuffer[1] = new u16[256 * 192];
@@ -101,6 +101,8 @@ GLRenderer::GLRenderer(melonDS::NDS& nds, bool compute, bool enhancedCompositor)
     memset(PhysicalFinalNativeInputPath, 0, sizeof(PhysicalFinalNativeInputPath));
     FinalCaptureSourceDebug = {};
     RouteGuard = {};
+    MainVRAMDisplayReplacementActiveThisFrame = false;
+    MainVRAMDisplayResumeGuardBypassFrames = 0;
     Output3DSerial = 0;
     Output3DSceneHash = 0;
     memset(MainVRAMDisplayExactProductEvent, 0, sizeof(MainVRAMDisplayExactProductEvent));
@@ -118,6 +120,13 @@ GLRenderer::GLRenderer(melonDS::NDS& nds, bool compute, bool enhancedCompositor)
     glTexParameteri(target, GL_TEXTURE_WRAP_T, wrap); \
     glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_NEAREST); \
     glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+
+GLint GLRenderer::MaxTextureSize()
+{
+    if (CachedMaxTextureSize <= 0)
+        glGetIntegerv(GL_MAX_TEXTURE_SIZE, &CachedMaxTextureSize);
+    return CachedMaxTextureSize;
+}
 
 bool GLRenderer::Init()
 {
@@ -295,11 +304,13 @@ bool GLRenderer::Init()
 
     glGenTextures(1, &CaptureOutput256Tex);
     glBindTexture(GL_TEXTURE_2D_ARRAY, CaptureOutput256Tex);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_LEVEL, 0);
     glTexParams(GL_TEXTURE_2D_ARRAY, GL_REPEAT);
     glGenFramebuffers(4, CaptureOutput256FB);
 
     glGenTextures(1, &CaptureOutput128Tex);
     glBindTexture(GL_TEXTURE_2D_ARRAY, CaptureOutput128Tex);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_LEVEL, 0);
     glTexParams(GL_TEXTURE_2D_ARRAY, GL_REPEAT);
     glGenFramebuffers(16, CaptureOutput128FB);
 
@@ -443,6 +454,21 @@ bool GLRenderer::Init()
     if (!Rend2D_B->Init()) return false;
     if (!Rend3D->Init()) return false;
 
+    const TexcacheOpenGLLoader::SharedScalePrograms sharedPrograms {
+        rend2DA->Spline36Shader,
+        rend2DA->RGBAToYUVAShader,
+        rend2DA->ArtCNNYUVAToRGBA2xShader,
+        rend2DA->AlphaReplaceShader,
+        rend2DA->MidpointAlphaShader,
+        rend2DA->XBRZPreprocessShader,
+        rend2DA->XBRZFreescaleShader,
+        &ReconstructionPrograms,
+    };
+    if (IsCompute)
+        static_cast<ComputeRenderer3D*>(Rend3D.get())->SetSharedScalePrograms(sharedPrograms);
+    else
+        static_cast<GLRenderer3D*>(Rend3D.get())->SetSharedScalePrograms(sharedPrograms);
+
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     return true;
 }
@@ -450,7 +476,12 @@ bool GLRenderer::Init()
 GLRenderer::~GLRenderer()
 {
     ClearCheckpointCapture();
-    if (Movies && GPU.MovieObserver == &Movies->Detector) GPU.MovieObserver = nullptr;
+    if (Movies)
+    {
+        if (GPU.MovieObserver == &Movies->Detector) GPU.MovieObserver = nullptr;
+        Movies.reset();
+    }
+    Rend3D.reset();
     glDeleteProgram(FPShader);
     glDeleteProgram(WideShader);
     glDeleteProgram(WideVerticalShader);
@@ -460,6 +491,9 @@ GLRenderer::~GLRenderer()
     glDeleteFramebuffers(1, &WideScratchFB);
     glDeleteBuffers(1, &WidePatternUBO);
     glDeleteBuffers(1, &WideWindowUBO);
+    glDeleteTextures(1, &ShadedTex3D);
+    glDeleteTextures(1, &ShadedWideTex3D);
+    glDeleteTextures(1, &ShadedCompositeTex);
     glDeleteTextures(2, WideOutputTex);
     glDeleteFramebuffers(2, WideOutputFB);
     glDeleteTextures(4, WideCaptureTex);
@@ -528,6 +562,7 @@ GLRenderer::~GLRenderer()
 // Reset drops the abandoned timeline before a restored scene is rasterized.
 void GLRenderer::Clear3DOutput()
 {
+    Shaded3DReady = false;
     if (!ScreenW || !OutputTex3D)
         return;
 
@@ -582,6 +617,7 @@ void GLRenderer::Reset()
     CaptureBankSeedPending.fill(false);
     CaptureEdits.fill({});
     if (auto* shadow = LCDRouteShadow::Current()) shadow->ResetGLProducts();
+    CapturePagesReady = 0;
     memset(CaptureOutput256Valid, 0, sizeof(CaptureOutput256Valid));
     HighResDisplayCaptureEventSerial = 0;
     Output3DSerial = 0;
@@ -605,6 +641,8 @@ void GLRenderer::Reset()
     DisplayCaptureRows.fill({});
     FinalPassInvalidCaptureReseed = false;
     RouteGuard = {};
+    MainVRAMDisplayReplacementActiveThisFrame = false;
+    MainVRAMDisplayResumeGuardBypassFrames = 0;
     PhysicalPresentationLedger = {};
     PhysicalPresentationSequence = 0;
     PhysicalPresentationFrame = 0;
@@ -627,6 +665,15 @@ void GLRenderer::ResetWholeSceneFrameTiming()
     VRAMDisplayWriteDebug.DisplayDirtyYEnd = 0;
     FinalPassInvalidCaptureReseed = false;
     RouteGuard.BeginFrame();
+    if (MainVRAMDisplayReplacementActiveThisFrame)
+    {
+        MainVRAMDisplayResumeGuardBypassFrames = 2;
+        MainVRAMDisplayReplacementActiveThisFrame = false;
+    }
+    else if (MainVRAMDisplayResumeGuardBypassFrames > 0)
+    {
+        --MainVRAMDisplayResumeGuardBypassFrames;
+    }
     memset(PhysicalFinalNativeRowValid, 0, sizeof(PhysicalFinalNativeRowValid));
     PhysicalFinalNativeValidRows = 0;
     PhysicalFinalPostprocessApplied = false;
@@ -748,12 +795,102 @@ void GLRenderer::PostSavestate(SavestateBoundary boundary)
     if (boundary == SavestateBoundary::Load)
     {
         CaptureBankSeedPending.fill(true);
+        // At frame end the GPU has already prefetched row zero. Reset
+        // discarded that renderer-owned data, which isn't in the state.
+        if (GPU.VCount == 262) DrawSprites(0);
         // The frontend can load a state while Compute's programs are still compiling.
         RestoreRasterAfterCompile = NeedsShaderCompile();
         if (!RestoreRasterAfterCompile) Start3DRendering();
     }
 }
 
+
+GLuint GLRenderer::Display3DTexture() const
+{
+    if (!Shaded3DReady) return OutputTex3D;
+    if (!GPU.CaptureEnable) return ShadedTex3D;
+
+    // Use the same latched control as DoCapture. A register change can
+    // flush the previous rows before the new control takes effect.
+    const auto sources = DisplayCaptureLayout::DecodeSources(CaptureCnt);
+    if (!sources.ReadsA()) return ShadedTex3D;
+    // Direct capture normally reads OutputTex3D, but it can borrow the
+    // physical postprocess path's native 3D resolve.
+    if (sources.Direct3D &&
+        !(PhysicalFinalUpscale && DisplayCaptureLayout::IsFullSourceAOnly(CaptureCnt)))
+        return ShadedTex3D;
+    return OutputTex3D;
+}
+
+GLuint GLRenderer::DisplayWide3DTexture() const
+{
+    // Match the LCD center on passes that must fall back to raw capture.
+    if (ShadedWideTex3D && Shaded3DReady && (ShadedCompositeReady || Display3DTexture() == ShadedTex3D))
+        return ShadedWideTex3D;
+    return WideOutputTex3D;
+}
+
+void GLRenderer::DrawShadedComposite(GLint wrapMode)
+{
+    // The ordinary compositor just drew the unshaded capture input.
+    // Reuse its bound layers, windows, blend state and geometry for the LCD.
+    glActiveTexture(GL_TEXTURE0);
+    const bool allocate = !ShadedCompositeTex;
+    if (allocate)
+    {
+        glGenTextures(1, &ShadedCompositeTex);
+        glBindTexture(GL_TEXTURE_2D, ShadedCompositeTex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, ScreenW, ScreenH, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    }
+    glFramebufferTexture(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, ShadedCompositeTex, 0);
+    if (!allocate || glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE)
+    {
+        // Only the BG0 color changes. Coverage still comes from the original raster.
+        glBindTexture(GL_TEXTURE_2D, ShadedTex3D);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrapMode);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrapMode);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        ShadedCompositeReady = true;
+    }
+    else
+    {
+        glDeleteTextures(1, &ShadedCompositeTex);
+        ShadedCompositeTex = 0;
+    }
+    glBindTexture(GL_TEXTURE_2D, OutputTex3D);
+    glActiveTexture(GL_TEXTURE17);
+    glFramebufferTexture(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, OutputTex2D[0], 0);
+}
+
+void GLRenderer::ConfigureShaded3D(bool enabled, int scale)
+{
+    if (enabled == (ShadedTex3D != 0) && (!enabled || scale == WideSourceScale))
+        return;
+    Shaded3DReady = false;
+    GPU.GPU3D.RenderFrameIdentical = false;
+    glDeleteTextures(1, &ShadedTex3D);
+    glDeleteTextures(1, &ShadedWideTex3D);
+    ShadedTex3D = ShadedWideTex3D = 0;
+    glDeleteTextures(1, &ShadedCompositeTex);
+    ShadedCompositeTex = 0;
+    ShadedCompositeReady = false;
+    if (!enabled) return;
+
+    const auto allocate = [scale](GLuint& texture, int width, int height)
+    {
+        glGenTextures(1, &texture);
+        glBindTexture(GL_TEXTURE_2D, texture);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width * scale, height * scale, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    };
+    allocate(ShadedTex3D, 256, 192);
+    if (WideMelon::Enabled())
+        allocate(ShadedWideTex3D, WideMelon::Width(), WideMelon::Height());
+    Log(LogLevel::Info, "OpenGL: enabling display-only SSAO at %dx\n", scale);
+}
 
 void GLRenderer::SetRenderSettings(RendererSettings& settings)
 {
@@ -767,18 +904,6 @@ void GLRenderer::SetRenderSettings(RendererSettings& settings)
     ClearCopiedCaptures();
     settings.ApplyComputeShaderSupport(GLAD_GL_VERSION_4_3);
     SetScaleFactor(settings.ScaleFactor);
-    const bool cutscenes = settings.CutsceneScaler > 0 && settings.ScaleFactor > 1 &&
-        settings.WholeScene2D.Enabled && settings.WholeScene2D.Mode ==
-            RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale;
-    MovieTexturesEnabled = cutscenes && settings.CutsceneTextures;
-    if (cutscenes) {
-        if (!Movies) Movies = std::make_unique<GLMoviePresentation>(IsCompute);
-        Movies->Configure(settings, IsCompute);
-        GPU.MovieObserver = &Movies->Detector;
-    } else if (Movies) {
-        if (GPU.MovieObserver == &Movies->Detector) GPU.MovieObserver = nullptr;
-        Movies.reset();
-    }
     PhysicalFinalUpscale =
         settings.WholeScene2D.Enabled &&
         settings.WholeScene2D.Mode == RendererSettings::WholeScene2DScaleMode::FinalNativeUpscale &&
@@ -795,6 +920,13 @@ void GLRenderer::SetRenderSettings(RendererSettings& settings)
         scale3D = 1;
     }
 
+    const float strength = settings.EffectiveSSAOStrength();
+    if (SSAOStrength != strength)
+    {
+        SSAOStrength = strength;
+        GPU.GPU3D.RenderFrameIdentical = false;
+    }
+    ConfigureShaded3D(strength > 0.0f, scale3D);
     if (WideSourceScale != scale3D)
     {
         WideSourceScale = scale3D;
@@ -818,6 +950,28 @@ void GLRenderer::SetRenderSettings(RendererSettings& settings)
         auto rend3d = dynamic_cast<GLRenderer3D *>(Rend3D.get());
         rend3d->SetRenderSettings(scale3D, settings.BetterPolygons, settings.ReadableTextureCache,
                                   settings.MSAA, settings.TextureFilter, settings.TextureScaling);
+    }
+    const bool cutscenes = settings.CutsceneScaler > 0 && settings.ScaleFactor > 1 &&
+        settings.WholeScene2D.Enabled && settings.WholeScene2D.Mode ==
+            RendererSettings::WholeScene2DScaleMode::ConservativeHybridUpscale;
+    MovieTexturesEnabled = cutscenes && settings.CutsceneTextures;
+    if (cutscenes) {
+        if (!Movies) Movies = std::make_unique<GLMoviePresentation>(IsCompute);
+        const TexcacheOpenGLLoader::SharedScalePrograms sharedPrograms {
+            a.Spline36Shader,
+            a.RGBAToYUVAShader,
+            a.ArtCNNYUVAToRGBA2xShader,
+            a.AlphaReplaceShader,
+            a.MidpointAlphaShader,
+            a.XBRZPreprocessShader,
+            a.XBRZFreescaleShader,
+            &ReconstructionPrograms,
+        };
+        Movies->Configure(settings, IsCompute, sharedPrograms);
+        GPU.MovieObserver = &Movies->Detector;
+    } else if (Movies) {
+        if (GPU.MovieObserver == &Movies->Detector) GPU.MovieObserver = nullptr;
+        Movies.reset();
     }
 }
 
@@ -871,6 +1025,7 @@ void GLRenderer::SetScaleFactor(int scale)
     glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA, 256*ScaleFactor, 256*ScaleFactor, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
     CaptureEdits.fill({});
     if (auto* shadow = LCDRouteShadow::Current()) shadow->ResetGLProducts();
+    CapturePagesReady = 0;
     memset(CaptureOutput256Valid, 0, sizeof(CaptureOutput256Valid));
 
     for (int i = 0; i < 4; i++)
@@ -1110,6 +1265,7 @@ void GLRenderer::DrawScanline(u32 line)
             if (dispmode == 2)
             {
                 auto& binding = DisplayCaptureRows[line];
+                binding.displayBank = static_cast<s8>(vrambank);
                 binding.acceptsScreenImage = GPU.VCount == line;
                 if (const auto layout = GPU.GetVRAMDisplayCapture(row))
                 {
@@ -1731,8 +1887,8 @@ void main()
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_BLEND);
     glUseProgram(CrossfadeShader);
-    glUniform4ui(glGetUniformLocation(CrossfadeShader, "cuts"), blend.Cuts[0], blend.Cuts[1], blend.Cuts[2], ScaleFactor);
-    glUniform2ui(glGetUniformLocation(CrossfadeShader, "weights"), blend.Initial, blend.Alternate);
+    glUniform4ui(Uniforms.Get(CrossfadeShader, "cuts"), blend.Cuts[0], blend.Cuts[1], blend.Cuts[2], ScaleFactor);
+    glUniform2ui(Uniforms.Get(CrossfadeShader, "weights"), blend.Initial, blend.Alternate);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, CrossfadeTex[0]);
     glActiveTexture(GL_TEXTURE1);
@@ -2068,7 +2224,7 @@ void GLRenderer::RenderScreen(int ystart, int yend)
 
     // Keep the existing per-engine scaled final pass populated. Display capture
     // and non-postprocess fallbacks still depend on OutputTex2D semantics.
-    GLuint scaledMainInput = OutputTex2D[0];
+    GLuint scaledMainInput = ShadedCompositeReady ? ShadedCompositeTex : OutputTex2D[0];
     GLuint scaledSubInput = OutputTex2D[1];
     for (auto &p : MoviePlanes) p = {};
     if (Movies && !GPU.CaptureEnable)
@@ -2169,6 +2325,7 @@ void GLRenderer::RenderScreen(int ystart, int yend)
             scaledMainInput = replacementTex;
             scaledMainInputReplacesVRAMDisplay = true;
             scaledMainVRAMDisplayBank = static_cast<int>(displayBank);
+            MainVRAMDisplayReplacementActiveThisFrame = true;
             RecordFinalVRAMDisplayTraceAccepted(displayBank,
                                                 replacementTex,
                                                 replacementUsedEpoch);
@@ -2320,10 +2477,12 @@ void GLRenderer::VBlank()
 {
     const auto phaseStart = std::chrono::steady_clock::now();
 
+    ShadedCompositeReady = false;
     Rend2D_A->VBlank();
     Rend2D_B->VBlank();
 
     RenderScreen(LastLine, 192);
+    ShadedCompositeReady = false;
     for (auto& movie : OpaqueMovies) movie = {};
 
     if (GPU.CaptureEnable)
@@ -2664,6 +2823,10 @@ void GLRenderer::DoCapture(int ystart, int yend)
         // A later readback of overwritten texels cannot repair that old scanout.
         const u32 first = dstoffset * 64 + ystart * dstwidth / 256;
         const u32 end = dstoffset * 64 + (yend * dstwidth + 255) / 256;
+        // The core also checks completion and ownership. Track backing
+        // storage independently so a reload cannot expose empty GL layers.
+        for (u32 row = first; row < end; row += 64 - (row & 63))
+            CapturePagesReady |= 1u << (dstblock*4 + ((row/64)&3));
         const int allocation = (dstblock << 2) | dstoffset;
         for (int y = 0; y < int(DisplayCaptureRows.size()); ++y)
         {
@@ -2812,6 +2975,8 @@ void GLRenderer::AllocCapture(u32 bank, u32 start, u32 len)
     Crossfade.Capture(bank, start, len, GPU.CaptureCnt);
     if (bank < 4)
     {
+        for (u32 i=0; i<(len ? len : 1); ++i)
+            CapturePagesReady &= ~(1u << (bank*4 + ((start+i)&3)));
         SeedCaptureBankFromVRAM(bank, start, len);
         ApplyCaptureGuestEdits(bank);
         CompletedCaptureReadback[bank] = 0;
@@ -2957,6 +3122,8 @@ void GLRenderer::NotifyVRAMWrite(u32 bank, u32 offset, u32 bytes, bool changed)
     WideCapture[bank] = {};
     WideFeedbackSerial[bank] = 0;
     MainVRAMDisplayExactProductEvent[bank] = {};
+    if (offset < MainVRAMDisplayCaptureVisibleBytes)
+        HighResDisplayCapture256Event[bank] = {};
 
     auto& epoch = MainVRAMDisplayEpoch[bank];
     if (!epoch.Valid)
@@ -3194,7 +3361,7 @@ void GLRenderer::SyncVRAMCapture(u32 bank, u32 start, u32 len, bool complete, bo
         u32 pos = start;
         for (u32 i = 0; i < len;)
         {
-            u32 end = pos + len;
+            u32 end = pos + (len - i);
             if (end > 4)
                 end = 4;
 
@@ -3444,6 +3611,25 @@ bool GLRenderer::CanUseMainVRAMDisplayHighResCaptureReplacement(u32 displayBank,
         return false;
     }
 
+    const bool allRowsDisplayBank = std::all_of(
+        DisplayCaptureRows.begin(), DisplayCaptureRows.end(),
+        [displayBank](const DisplayCaptureBinding& row)
+        {
+            return row.acceptsScreenImage && row.displayBank == static_cast<s8>(displayBank);
+        });
+    if (!allRowsDisplayBank)
+    {
+        if (rejectReason)
+            *rejectReason = 3;
+        return false;
+    }
+    const bool allRowsCaptureMapped = std::all_of(
+        DisplayCaptureRows.begin(), DisplayCaptureRows.end(),
+        [displayBank](const DisplayCaptureBinding& row)
+        {
+            return row.allocation == static_cast<s8>(displayBank * 4);
+        });
+
     const auto* rendA = dynamic_cast<const GLRenderer2D*>(Rend2D_A.get());
     if (!rendA ||
         !rendA->WholeSceneScaleRequested ||
@@ -3521,6 +3707,7 @@ bool GLRenderer::CanUseMainVRAMDisplayHighResCaptureReplacement(u32 displayBank,
     exactEventInputs.EventSourceRenderedFullWholeScene =
         exactEvent->SourceRenderedFullWholeScene;
     const bool exactFullEventProductUsable =
+        allRowsCaptureMapped &&
         CanUseMainVRAMDisplayExactEventReplacement(exactEventInputs);
 
     if (trace)
@@ -3799,7 +3986,41 @@ void GLRenderer::ClassifyHighResDisplayCaptureEvent(const sLastDisplayCaptureDeb
         event.SourceTextBGFullEquivalent =
             direct3DWithTextBGFullEquivalent || direct3DWithTextBGAndOBJFullEquivalent;
 
-        if (event.SourceTextBGFullEquivalent)
+        // Also accept full-frame ConservativeHybridUpscale Engine A captures
+        // combining 3D with non-captured 2D BGs (including indexed/direct
+        // bitmaps) for FullEquivalent display holds only — never as a pure
+        // 3D Background3DUnderlay.
+        bool hybridNonCapturedFullEquivalent =
+            sourceAOnly &&
+            sourcePath == GLRenderer2D::WholeSceneRenderPath::ConservativeHybridUpscale &&
+            event.SourceRenderedFullWholeScene &&
+            event.SourceDirect3DVisible &&
+            (visibleBGLayers & (1u << 0)) != 0;
+        for (int layer = 0; hybridNonCapturedFullEquivalent && layer < 4; layer++)
+        {
+            if (!(visibleBGLayers & (1u << layer)))
+                continue;
+
+            const u32 type = sourceRenderer->LayerConfig.uBGConfig[layer].Type;
+            if (layer == 0)
+                hybridNonCapturedFullEquivalent = type == 6;
+            else
+                hybridNonCapturedFullEquivalent = type <= 5;
+        }
+        if (hybridNonCapturedFullEquivalent && event.SourceOBJVisible)
+        {
+            for (int i = 0; i < sourceRenderer->NumSprites; ++i)
+            {
+                const u32 spriteType = sourceRenderer->SpriteConfig.uOAM[i].Type;
+                if (spriteType == 3 || spriteType == 4)
+                {
+                    hybridNonCapturedFullEquivalent = false;
+                    break;
+                }
+            }
+        }
+
+        if (event.SourceTextBGFullEquivalent || hybridNonCapturedFullEquivalent)
         {
             event.SourceKind = HighResCaptureSourceKind::CleanEngineA2DOutput;
             event.ProductMask = HighResCaptureProductFullEquivalent;

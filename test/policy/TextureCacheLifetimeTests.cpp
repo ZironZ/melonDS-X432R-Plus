@@ -153,3 +153,11 @@ POLICY_TEST(TexturePaletteStaleKeysDoNotDoubleReleaseLayers)
     CHECK_EQ(cache.Keys.size(), 16u);
     cache.CheckDraws();
 }
+
+POLICY_TEST(TexturePromotionFailureDelayIsBounded)
+{
+    CHECK_EQ(TexturePromotion::RetryDelay(1),2u);
+    CHECK_EQ(TexturePromotion::RetryDelay(2),4u);
+    CHECK_EQ(TexturePromotion::RetryDelay(6),64u);
+    CHECK_EQ(TexturePromotion::RetryDelay(999),64u);
+}

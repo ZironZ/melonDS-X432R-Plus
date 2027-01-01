@@ -64,6 +64,38 @@ inline double audioComputeOutputSkew(double targetFPS)
     return std::max(targetFPS / INTERNAL_FRAME_RATE, kMinOutputSkew);
 }
 
+// Sample the queue just before each emulated frame. Reserve space for that
+// frame's audio, then split the remaining capacity between underrun and
+// overflow headroom. The audio callback drains the queue in discrete bursts.
+class AudioRateControl
+{
+public:
+    static constexpr double MaxCorrection = 0.005;
+
+    void Reset() { correction = 0.0; }
+
+    double Update(int queued, int capacity, int sampleRate, double targetFPS)
+    {
+        const double nominal = audioComputeOutputSkew(targetFPS);
+        const double target = (capacity - sampleRate / (INTERNAL_FRAME_RATE * nominal)) * 0.5;
+        if (target <= 0.0)
+        {
+            Reset();
+            return nominal;
+        }
+
+        // A quarter-second low-pass filter suppresses callback timing jitter.
+        // Limit each observation so a single delayed frame has little effect.
+        const double error = std::clamp((target - queued) / target, -1.0, 1.0);
+        correction += (MaxCorrection * error - correction) / (1.0 + 0.25 * targetFPS);
+        // The SPU takes an input clock ratio. Lower it to produce more samples.
+        return std::max(kMinOutputSkew, nominal / (1.0 + correction));
+    }
+
+private:
+    double correction = 0.0;
+};
+
 // how much input each output frame consumes. driven by measured arrival rather
 // than the requested speed, which the host may not achieve. the FIFO-fill term
 // only steers the level: a larger ratio drains faster.

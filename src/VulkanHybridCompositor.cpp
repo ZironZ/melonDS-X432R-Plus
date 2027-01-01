@@ -64,7 +64,7 @@ bool VulkanHybridCompositor::Init(VkDescriptorBufferInfo layers,VkDescriptorBuff
         bindings[bindingCount++] = {12,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
     const VkDescriptorSetLayoutCreateInfo si{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,nullptr,0,bindingCount,bindings};
     if(vkCreateDescriptorSetLayout(device,&si,nullptr,&SetLayout)!=VK_SUCCESS)return false;
-    const VkPushConstantRange constants{VK_SHADER_STAGE_COMPUTE_BIT,0,26*sizeof(u32)};
+    const VkPushConstantRange constants{VK_SHADER_STAGE_COMPUTE_BIT,0,30*sizeof(u32)};
     const VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,nullptr,0,1,&SetLayout,1,&constants};
     if(vkCreatePipelineLayout(device,&li,nullptr,&Layout)!=VK_SUCCESS)return false;
     const VkDescriptorPoolSize sizes[]{{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,bindingCount-1},{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1}};
@@ -150,15 +150,16 @@ void VulkanHybridCompositor::Record(VkCommandBuffer command,const Settings& sett
     assert(!captureBackdrop || ((liveMask == 1u || liveMask == 2u) && !(previousMask & liveMask) && RasterRetentionSupported));
     // Suppressed 3D uses the regular layer-space overlay operator. Raw capture
     // overlays instead sample a presentation-space raster with premultiplied colour.
-    const u32 overlayFlags = (liveMask << 7) | (previousMask << 9) | (parity << 11) | (retainPresentationMask << 13) | (u32(useLayerSpace) << 15) |
+    const u32 overlayFlags = (settings.PaneScreens << 19) | (liveMask << 7) | (previousMask << 9) | (parity << 11) | (retainPresentationMask << 13) | (u32(useLayerSpace) << 15) |
                              (u32(settings.LiveAffineArtwork) << 18);
     const u32 flags=u32(settings.WindowEdgeAssist)|(u32(settings.Target2AlphaBlendAssist)<<1)|
         (u32(settings.NativeEffectGuard)<<2)|(u32(settings.Foreground2DBase)<<3)|(u32(settings.LegacyUnderlay)<<4)|(u32(settings.CleanLegacy&&LegacyBound)<<5)|(u32(settings.DebugTint)<<6)|overlayFlags|(u32(captureBackdrop.has_value())<<12);
     vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,Pipeline);
     vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_COMPUTE,Layout,0,1,&Set,0,nullptr);
-    std::array<u32,26> params {flags, captureBackdrop.value_or(0)};
+    std::array<u32,30> params {flags, captureBackdrop.value_or(0)};
     std::copy(settings.FinalRows.begin(),settings.FinalRows.end(),params.begin()+2);
     std::copy(settings.FilteredRows.begin(),settings.FilteredRows.end(),params.begin()+14);
+    std::copy(settings.PaneBounds.begin(),settings.PaneBounds.end(),params.begin()+26);
     vkCmdPushConstants(command,Layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(params),params.data());
     const auto dispatch=Context.GetDispatchBase();
     if (!dispatch || (settings.ReplacedRows[0].none() && settings.ReplacedRows[1].none()))

@@ -662,6 +662,8 @@ GLRenderer2D::VisibleOBJCaptureDebug GLRenderer2D::BuildVisibleOBJCaptureDebug()
     // Type 4 addresses a 256-wide bitmap on an eight-pixel grid. Each
     // mask covers eight LCD rows. Never count duplicated tiles twice.
     std::array<u32, 24> coverage {};
+    std::array<std::array<u32, 4>, 24> priorityCoverage {};
+    int occludedNonCaptureCount = 0;
     bool identity = true;
 
     for (int i = 0; i < NumSprites; i++)
@@ -688,7 +690,37 @@ GLRenderer2D::VisibleOBJCaptureDebug GLRenderer2D::BuildVisibleOBJCaptureDebug()
         }
         else
         {
-            debug.NonCaptureSpriteCount++;
+            // OAM is scanned in hardware priority tie-break order. Only earlier
+            // opaque full-alpha capture bitmap sprites with equal or higher
+            // priority (p <= sprite.BGPrio) can hide a non-window sprite's
+            // entire footprint, and only when the captured scene is proved
+            // opaque (CleanEngineA2DOutput).
+            bool hiddenByEarlierCapture = false;
+            if (sprite.OBJMode != 2)
+            {
+                const int cellX0 = x0 / 8;
+                const int cellX1 = (x1 + 7) / 8;
+                const int cellY0 = y0 / 8;
+                const int cellY1 = (y1 + 7) / 8;
+                const u32 xMask = (~0u << cellX0) & (~0u >> (32 - cellX1));
+                const u32 prio = sprite.BGPrio & 3u;
+                hiddenByEarlierCapture = true;
+                for (int row = cellY0; row < cellY1; ++row)
+                {
+                    u32 above = 0;
+                    for (u32 p = 0; p <= prio; ++p)
+                        above |= priorityCoverage[row][p];
+                    if ((above & xMask) != xMask)
+                    {
+                        hiddenByEarlierCapture = false;
+                        break;
+                    }
+                }
+            }
+            if (hiddenByEarlierCapture)
+                occludedNonCaptureCount++;
+            else
+                debug.NonCaptureSpriteCount++;
             continue;
         }
 
@@ -716,8 +748,14 @@ GLRenderer2D::VisibleOBJCaptureDebug GLRenderer2D::BuildVisibleOBJCaptureDebug()
             (matrix && !CapturePresentation::IdentityMatrix(matrix[0], matrix[1], matrix[2], matrix[3])))
             identity = false;
         else
+        {
+            const u32 prio = sprite.BGPrio & 3u;
             for (int row = y / 8; row < std::min(192, y + sprite.Size[1]) / 8; ++row)
+            {
                 coverage[row] |= span;
+                priorityCoverage[row][prio] |= span;
+            }
+        }
         minX = std::min(minX, x0);
         minY = std::min(minY, y0);
         maxX = std::max(maxX, x1);
@@ -745,6 +783,7 @@ GLRenderer2D::VisibleOBJCaptureDebug GLRenderer2D::BuildVisibleOBJCaptureDebug()
     debug.CurrentSourceAOnly = sourceAOnlyCount == debug.CaptureSpriteCount;
     debug.CurrentFullSourceA = fullSourceACount == debug.CaptureSpriteCount;
 
+    bool opaqueComposedCaptureScene = false;
     if (debug.Bank >= 0 && !debug.MixedBank)
     {
         const auto& event = Parent.HighResDisplayCapture256Event[debug.Bank];
@@ -758,7 +797,14 @@ GLRenderer2D::VisibleOBJCaptureDebug GLRenderer2D::BuildVisibleOBJCaptureDebug()
             debug.EventValid &&
             (event.ProductMask & GLRenderer::HighResCaptureProductFullEquivalent) &&
             Parent.HighResDisplayCaptureFullTex[debug.Bank] != 0;
+        opaqueComposedCaptureScene =
+            debug.EventValid &&
+            event.RejectReason == GLRenderer::HighResCaptureRejectReason::None &&
+            event.SourceKind == GLRenderer::HighResCaptureSourceKind::CleanEngineA2DOutput &&
+            (event.ProductMask & GLRenderer::HighResCaptureProductFullEquivalent) != 0;
     }
+    if (occludedNonCaptureCount > 0 && !opaqueComposedCaptureScene)
+        debug.NonCaptureSpriteCount += occludedNonCaptureCount;
 
     if (debug.RejectReason != 0)
         return debug;

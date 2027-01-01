@@ -93,7 +93,7 @@ u64 GLRenderer2D::CompositorInputRevision(bool foreground, int first, int end)
             if (foreground)
             {
                 if (!Parent.Output3DSerial) return 0;
-                AppendInput(InputScratch, Parent.OutputTex3D);
+                AppendInput(InputScratch, Parent.Display3DTexture());
                 AppendInput(InputScratch, Parent.Output3DSerial);
             }
             continue;

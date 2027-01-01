@@ -46,6 +46,10 @@ public:
     void SetRenderSettings(int scale, bool betterpolygons, bool readableTextureCache, bool msaa,
                            const RendererSettings::TextureFilterSettings& textureFilter,
                            const RendererSettings::TextureScalingSettings& textureScaling) noexcept;
+    void SetSharedScalePrograms(const TexcacheOpenGLLoader::SharedScalePrograms& shared)
+    {
+        Texcache.SetSharedScalePrograms(shared);
+    }
     void SetBetterPolygons(bool betterpolygons) noexcept;
     void SetScaleFactor(int scale) noexcept;
     void SetReadableTextureCache(bool readableTextureCache) noexcept;
@@ -136,6 +140,7 @@ private:
     u32* SetupVertex(const Polygon* poly, int vid, const Vertex* vtx, u32 vtxattr, u32 texlayer, u32 texwidth, u32 texheight,
                      bool forceNearestTexture, const TextureSamplingBounds& texBounds,
                      const TextureSpriteUVInsetBounds& spriteUVInsetBounds,
+                     const std::array<s32, 2>& uvOffset,
                      u32* vptr) const;
     void BuildPolygons(RendererPolygon* polygons, int npolys, int captureinfo[16]);
     void SetupPolygonTexture(const RendererPolygon* poly) const;
@@ -159,11 +164,18 @@ private:
 
     GLuint RenderShader[2] {};
     GLint RenderModeULoc = 0;
+    GLint RenderModeLocations[2] {};
+    GLint WideMaskScaleULoc[2] {};
     GLuint CurShaderID = -1;
     GLint TextureNormalizeULoc[2] {};
     GLint BinaryAlphaTextureULoc[2] {};
     GLuint FinalPassEdgeShader {};
     GLuint FinalPassFogShader {};
+    GLuint SSAOShaderProgram {}, SSAOFramebuffer {};
+    GLint SSAOWBufferLoc {}, SSAOClearDepthLoc {}, SSAOScaleLoc {}, SSAOStrengthLoc {};
+    bool SSAO = false;
+    bool PrepareSSAO();
+    void DrawSSAO();
 
     // std140 compliant structure
     struct
@@ -205,7 +217,8 @@ private:
     // * bit9: W-buffering (?)
 
     GLuint VertexBufferID {};
-    u32 VertexBuffer[10240 * 9] {};
+    // A clipped scenery strip may need five corners plus the fan center.
+    u32 VertexBuffer[2048 * 6 * 9] {};
     u32 NumVertices {};
 
     GLuint VertexArrayID {};
@@ -223,6 +236,8 @@ private:
     int MSAASamples = 1;
     int TextureScaleFactor = 1;
     RendererSettings::TextureFilterSettings TextureFilter {};
+    int ManualTaps = 0;
+    float DriverAnisotropy = 0;
     RendererSettings::TextureScalingSettings TextureScaling {};
     int ScreenW {}, ScreenH {};
 

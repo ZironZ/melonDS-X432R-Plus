@@ -770,6 +770,7 @@ JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[]
             else
             {
                 IrregularCycles = comp == NULL;
+                const u32 previousCycles = ConstantCycles;
 
                 FixupBranch skipExecute;
                 if (cond < 0xE)
@@ -789,13 +790,18 @@ JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[]
 
                 if (cond < 0xE)
                 {
-                    if (IrregularCycles || (CurInstr.BranchFlags & branch_FollowCondTaken))
+                    // A conditional ALU write to PC pays its normal fetch on
+                    // both paths, even though the refill is conditional.
+                    const bool needsFetch = IrregularCycles && ConstantCycles == previousCycles;
+                    if (needsFetch || (CurInstr.BranchFlags & branch_FollowCondTaken))
                     {
                         FixupBranch skipNop = B();
                         SetJumpTarget(skipExecute);
 
-                        if (IrregularCycles)
+                        if (needsFetch)
                             Comp_AddCycles_C(true);
+                        if (comp == NULL)
+                            SaveCycles(); // LoadCycles below also runs on the skipped path.
 
                         Comp_BranchSpecialBehaviour(false);
 
@@ -847,10 +853,12 @@ void Compiler::Comp_AddCycles_C(bool forceNonConstant)
         NDS.ARM7MemTimings[CurInstr.CodeCycles][Thumb ? 1 : 3]
         : ((R15 & 0x2) ? 0 : CurInstr.CodeCycles);
 
+    // Regular instructions pay the fetch cost even when their condition fails.
+    // A skipped branch or other variable-cost instruction pays it only here.
     if (forceNonConstant)
-        ConstantCycles += cycles;
-    else
         ADD(RCycles, RCycles, cycles);
+    else
+        ConstantCycles += cycles;
 }
 
 void Compiler::Comp_AddCycles_CI(u32 numI)
@@ -862,21 +870,6 @@ void Compiler::Comp_AddCycles_CI(u32 numI)
         : ((R15 & 0x2) ? 0 : CurInstr.CodeCycles)) + numI;
 
     if (Thumb || CurInstr.Cond() == 0xE)
-        ConstantCycles += cycles;
-    else
-        ADD(RCycles, RCycles, cycles);
-}
-
-void Compiler::Comp_AddCycles_CI(u32 c, ARM64Reg numI, ArithOption shift)
-{
-    IrregularCycles = true;
-
-    s32 cycles = (Num ?
-        NDS.ARM7MemTimings[CurInstr.CodeCycles][Thumb ? 0 : 2]
-        : ((R15 & 0x2) ? 0 : CurInstr.CodeCycles)) + c;
-
-    ADD(RCycles, RCycles, cycles);
-    if (Thumb || CurInstr.Cond() >= 0xE)
         ConstantCycles += cycles;
     else
         ADD(RCycles, RCycles, cycles);

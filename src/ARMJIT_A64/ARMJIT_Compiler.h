@@ -123,7 +123,6 @@ public:
 
     void Comp_AddCycles_C(bool forceNonConstant = false);
     void Comp_AddCycles_CI(u32 numI);
-    void Comp_AddCycles_CI(u32 c, Arm64Gen::ARM64Reg numI, Arm64Gen::ArithOption shift);
     void Comp_AddCycles_CD();
     void Comp_AddCycles_CDI();
 
@@ -188,6 +187,7 @@ public:
 
     s32 Comp_MemAccessBlock(int rn, BitSet16 regs, bool store, bool preinc, bool decrement, bool usermode, bool skipLoadingRn);
 
+    void Comp_MulCycles(Arm64Gen::ARM64Reg multiplier, bool sign, u32 baseCycles, bool S);
     void Comp_Mul_Mla(bool S, bool mla, Arm64Gen::ARM64Reg rd, Arm64Gen::ARM64Reg rm, Arm64Gen::ARM64Reg rs, Arm64Gen::ARM64Reg rn);
 
     void Comp_Compare(int op, Arm64Gen::ARM64Reg rn, Op2 op2);

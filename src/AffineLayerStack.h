@@ -30,16 +30,29 @@ constexpr bool SeparateWindowSpans(int left, int right, int otherLeft, int other
     return right + 2 <= otherLeft || otherRight + 2 <= left;
 }
 
-// Admit one transformed source family. Window sprites provide binary
-// permissions, never a colour operand. Mixed ordinary HUDs need their own
-// reconstruction and must stay on the completed-layer path.
-inline bool SupportsAffineLayerStack(u32 backgrounds, u32 tiled, u32 text,
-    bool live, bool rectangular, bool objectWindow, bool colorSprites)
+// LatchWindowScanline fills disabled regions with ones. Require every
+// region (including outside) to pass all enabled layers and effects.
+constexpr bool WindowPreservesLayers(u32 permissions, u32 layers)
+{
+    const u32 required = ((layers & 31u) | 32u) * 0x01010101u;
+    return (permissions & required) == required;
+}
+
+// Live BG0 supplies the raster. Every companion must have an independent
+// source and known ordering. Only the original single-tile route has a
+// proven second operand for DS effects. Sprite material is checked at latch.
+constexpr bool SupportsLiveAffineStack(u32 backgrounds, u32 tiled, u32 text,
+                                       bool ordinarySprites, u32 blend)
+{
+    if (!tiled || backgrounds != (1u | tiled | text)) return false;
+    return !(blend & 0xc0u) || (!ordinarySprites && !text && !(tiled & (tiled - 1)));
+}
+
+// Window sprites provide binary permissions, never a colour operand.
+constexpr bool SupportsWindowedAffineStack(u32 backgrounds, u32 tiled, u32 text,
+    bool rectangular, bool objectWindow, bool colorSprites)
 {
     const bool oneTile = tiled && !(tiled & (tiled - 1));
-    if (live)
-        return !rectangular && !objectWindow && !colorSprites && oneTile &&
-            backgrounds == (1u | tiled);
     if (!rectangular && !objectWindow) return false;
     if (oneTile && backgrounds == tiled) return !colorSprites;
     return backgrounds == text && !(text & (text - 1)) &&
